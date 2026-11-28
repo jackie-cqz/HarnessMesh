@@ -118,6 +118,17 @@ try{
  assert(JSON.stringify(attention)==='["blocked","waiting"]','需要你 does not show only the waiting and blocked lines: '+attention);
  await view(page).locator('[data-progress-filter="all"]').click();
  checks.push('attention-filter');
+ // A report still working an hour later may have stopped; a board that had
+ // to leave lines out says so. Rendered from a board as the daemon sends it.
+ stage='stale and omitted';
+ await page.evaluate(()=>{const board=progressState.board,line=board.threads.find(t=>t.title==='Fix the checkout total');line.state='working';line.updated_at=Date.now()/1000-3600;board.omitted=3;renderProgress();});
+ const stale=row(page,'Fix the checkout total');
+ assert(await stale.locator('.progress-meta .warn').textContent()==='可能停了','A report silent for an hour is not marked 可能停了');
+ assert(await row(page,'Deploy the API').locator('.progress-meta .warn').count()===0,'A blocked line is marked 可能停了');
+ assert((await view(page).locator('.progress-omitted').textContent()).includes('较早的 3 条没有列出'),'Left-out lines are not said');
+ await page.evaluate(()=>refreshProgress(true));
+ await until(async()=>await view(page).locator('.progress-omitted').count()===0&&await row(page,'Fix the checkout total').getAttribute('data-state')==='done',15,'The page did not read the board again');
+ checks.push('stale-marked','omitted-said');
  for(const [name,options] of [['light',{}],['dark',{colorScheme:'dark'}],['narrow',{viewport:{width:360,height:780}}]]){
   stage=`layout ${name}`;
   const shot=name==='light'?page:await open(options);
