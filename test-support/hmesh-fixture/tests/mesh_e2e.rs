@@ -2756,3 +2756,286 @@ async fn large_and_streamed_tool_calls_stay_readable_and_few() {
         );
     }
 }
+
+async fn board(owner: &Owner) -> hmesh_core::progress::ProgressBoard {
+    owner.get_with_timeout("/local/progress", 20).await.unwrap()
+}
+fn thread_of(
+    board: &hmesh_core::progress::ProgressBoard,
+    session: Uuid,
+) -> hmesh_core::progress::ProgressThread {
+    board
+        .threads
+        .iter()
+        .find(|t| t.session_id == Some(session))
+        .cloned()
+        .unwrap_or_else(|| panic!("no thread for {session}: {:#?}", board.threads))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_turn_of_a_session_updates_its_progress_thread() {
+    use hmesh_core::progress::*;
+    let root = tempfile::tempdir().unwrap();
+    let a = init(root.path(), "solo");
+    let agent = register_named(&a, &root.path().join("project"), "fixture");
+    let daemon = Daemon::start(&a.dir);
+    daemon.ready().await;
+    let owner = daemon.owner();
+    // A session that has not started says nothing.
+    let quiet = open(&owner, json!({"agent_id":agent})).await;
+    assert!(
+        board(&owner)
+            .await
+            .threads
+            .iter()
+            .all(|t| t.session_id != Some(quiet.session_id))
+    );
+
+    // A finished turn: its answer, its plan, what it changed and what failed.
+    let asked = open(&owner, json!({"agent_id":agent,"message":"fixture:stream"})).await;
+    turn_done(&owner, asked.session_id, 1).await;
+    let thread = thread_of(&board(&owner).await, asked.session_id);
+    assert_eq!(thread.source, ProgressSource::Session);
+    assert_eq!(thread.state, ProgressState::Done);
+    assert_eq!(thread.agent, "fixture");
+    assert_eq!(thread.title, "fixture:stream");
+    assert!(
+        thread
+            .summary
+            .starts_with("Fixed The test failed because add subtracted"),
+        "{}",
+        thread.summary
+    );
+    assert_eq!(thread.detail.prompt.as_deref(), Some("fixture:stream"));
+    assert_eq!(
+        (thread.detail.plan_done, thread.detail.plan_total),
+        (Some(3), Some(3))
+    );
+    assert_eq!(thread.detail.files_changed, 3, "{:?}", thread.detail.files);
+    assert!(
+        thread.detail.files.contains(&"src/lib.rs".to_owned()),
+        "{:?}",
+        thread.detail.files
+    );
+    assert_eq!(thread.detail.failed_steps, 2);
+    assert_eq!(thread.detail.turns, Some(1));
+    // It was at work before it was done.
+    assert!(
+        thread
+            .history
+            .iter()
+            .any(|e| e.state == ProgressState::Working && e.summary == "正在处理：fixture:stream"),
+        "{:?}",
+        thread.history
+    );
+
+    // Waiting for a permission, then done once answered.
+    let asked = open(
+        &owner,
+        json!({"agent_id":agent,"message":"fixture:permission"}),
+    )
+    .await;
+    until(&owner, asked.session_id, |s, _| {
+        s.status == SessionStatus::WaitingPermission
+    })
+    .await;
+    let thread = thread_of(&board(&owner).await, asked.session_id);
+    assert_eq!(thread.state, ProgressState::Waiting);
+    assert_eq!(thread.summary, "等待工具授权：fixture:permission");
+    answer(&owner, asked.session_id, true).await;
+    turn_done(&owner, asked.session_id, 1).await;
+    let thread = thread_of(&board(&owner).await, asked.session_id);
+    assert_eq!(thread.state, ProgressState::Done);
+    assert_eq!(thread.summary, "Permission granted: notes.txt edited.");
+
+    // An agent that dies mid-turn leaves its thread blocked.
+    let crashed = open(&owner, json!({"agent_id":agent,"message":"fixture:crash"})).await;
+    turn_done(&owner, crashed.session_id, 0).await;
+    let thread = until_thread(&owner, crashed.session_id, |t| {
+        t.state == ProgressState::Blocked
+    })
+    .await;
+    assert!(!thread.summary.is_empty());
+
+    // Closing a session closes its thread; a hidden session is left out.
+    let _: SessionRecord = owner
+        .post(
+            &format!("/local/sessions/{}/close", crashed.session_id),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    until_thread(&owner, crashed.session_id, |t| {
+        t.state == ProgressState::Closed
+    })
+    .await;
+
+    // An agent's own report, grouped by its client and folder.
+    let reported: ProgressThread = owner
+        .post(
+            "/local/progress",
+            &json!({"client":"claude-code","folder":"/Users/someone/code/shop","state":"working","prompt":"fix the login page\nand more"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reported.source, ProgressSource::Report);
+    assert_eq!(reported.project.as_deref(), Some("shop"));
+    assert_eq!(reported.title, "fix the login page");
+    assert_eq!(reported.summary, "正在处理：fix the login page");
+    let long = "word ".repeat(300);
+    let done: ProgressThread = owner
+        .post(
+            "/local/progress",
+            &json!({"client":"claude-code","folder":"/Users/someone/code/shop","state":"done","summary":long,"links":[
+                {"label":"PR","url":"https://github.com/example/shop/pull/7"},
+                {"label":"bad","url":"javascript:alert(1)"},
+                {"label":"login","url":"https://user:secret@example.com/"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        done.thread_id, reported.thread_id,
+        "the same client and folder are one thread"
+    );
+    assert_eq!(done.state, ProgressState::Done);
+    assert_eq!(done.summary.chars().count(), MAX_PROGRESS_SUMMARY_CHARS);
+    assert_eq!(done.links.len(), 1);
+    assert_eq!(done.links[0].url, "https://github.com/example/shop/pull/7");
+    assert_eq!(
+        done.history.last().map(|e| e.state),
+        Some(ProgressState::Working)
+    );
+    for bad in [
+        json!({"state":"closed","summary":"x"}),
+        json!({"state":"done","summary":"x","thread":"no spaces allowed"}),
+        json!({"state":"done","summary":"x","unknown":1}),
+    ] {
+        assert!(
+            owner
+                .post::<_, Value>("/local/progress", &bad)
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+async fn until_thread(
+    owner: &Owner,
+    session: Uuid,
+    done: impl Fn(&hmesh_core::progress::ProgressThread) -> bool,
+) -> hmesh_core::progress::ProgressThread {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let board = board(owner).await;
+        if let Some(thread) = board.threads.iter().find(|t| t.session_id == Some(session))
+            && done(thread)
+        {
+            return thread.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "thread of {session} never got there: {:#?}",
+            board.threads
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paired_computers_see_each_others_progress_and_strangers_do_not() {
+    use hmesh_core::progress::*;
+    let root = tempfile::tempdir().unwrap();
+    let a = init(root.path(), "a");
+    let b = init(root.path(), "b");
+    let c = init(root.path(), "c");
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        Store::open(&from.dir.join("state.sqlite3"))
+            .unwrap()
+            .trust_peer(&to.card)
+            .unwrap();
+    }
+    let agent_b = register_named(&b, &root.path().join("project-b"), "worker");
+    let da = Daemon::start(&a.dir);
+    let db = Daemon::start(&b.dir);
+    let dc = Daemon::start(&c.dir);
+    da.ready().await;
+    db.ready().await;
+    dc.ready().await;
+    let (owner_a, owner_b) = (da.owner(), db.owner());
+    let on_b = open(
+        &owner_b,
+        json!({"agent_id":agent_b,"message":"fixture:reply"}),
+    )
+    .await;
+    turn_done(&owner_b, on_b.session_id, 1).await;
+    let _: ProgressThread = owner_b
+        .post("/local/progress", &json!({"client":"codex","folder":"/srv/api","state":"blocked","summary":"needs a database password"}))
+        .await
+        .unwrap();
+    let _: ProgressThread = owner_a
+        .post("/local/progress", &json!({"client":"claude-code","folder":"/home/me/web","state":"working","summary":"styling"}))
+        .await
+        .unwrap();
+    // node-a sees its own thread and both of node-b's, each with its computer.
+    let seen = board(&owner_a).await;
+    assert_eq!(seen.node_id, a.card.node_id);
+    let from_b: Vec<&ProgressThread> = seen
+        .threads
+        .iter()
+        .filter(|t| t.node_id == b.card.node_id)
+        .collect();
+    assert_eq!(from_b.len(), 2, "{:#?}", seen.threads);
+    assert!(
+        from_b
+            .iter()
+            .any(|t| t.session_id == Some(on_b.session_id) && t.state == ProgressState::Done)
+    );
+    assert!(
+        from_b
+            .iter()
+            .any(|t| t.state == ProgressState::Blocked && t.project.as_deref() == Some("api"))
+    );
+    assert!(
+        seen.threads
+            .iter()
+            .any(|t| t.node_id == a.card.node_id && t.project.as_deref() == Some("web"))
+    );
+    let peer = seen
+        .peers
+        .iter()
+        .find(|p| p.node_id == b.card.node_id)
+        .unwrap();
+    assert_eq!(peer.status, "ok");
+    // A computer it is not paired with reads nothing.
+    let as_c = hmesh_transport::Client::new(
+        &Instance::load(&c.dir).unwrap(),
+        &a.card.endpoint,
+        &a.card.fingerprint,
+        false,
+        false,
+    )
+    .unwrap();
+    // Its certificate is refused before any request is read.
+    let refused = as_c.get::<Value>("/hmesh/v1/progress").await.unwrap_err();
+    assert!(
+        matches!(
+            refused.code,
+            ErrorCode::PermissionDenied | ErrorCode::PeerUnreachable | ErrorCode::Unauthenticated
+        ),
+        "{refused:?}"
+    );
+    // With node-b gone, node-a still shows its own and says why node-b is missing.
+    db.stop().await;
+    let seen = board(&owner_a).await;
+    assert!(seen.threads.iter().all(|t| t.node_id == a.card.node_id));
+    assert!(!seen.threads.is_empty());
+    let peer = seen
+        .peers
+        .iter()
+        .find(|p| p.node_id == b.card.node_id)
+        .unwrap();
+    assert_eq!(peer.status, "unreachable", "{peer:?}");
+    dc.stop().await;
+}

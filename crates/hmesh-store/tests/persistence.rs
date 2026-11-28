@@ -422,7 +422,7 @@ fn schema_two_upgrade_preserves_historical_task_records() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        12
+        hmesh_store::SCHEMA_VERSION
     );
 }
 
@@ -616,4 +616,54 @@ fn archive_preserves_all_events_cursors_and_future_sequence_numbers() {
         store.events(task.task_id, 0).unwrap().len(),
         before.len() + 1
     );
+}
+
+#[test]
+fn progress_threads_are_kept_newest_first_and_within_limits() {
+    use hmesh_core::progress::*;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+    let thread = |id: usize, at: i64| ProgressThread {
+        thread_id: format!("report:{id}"),
+        node_id: uuid::Uuid::nil(),
+        source: ProgressSource::Report,
+        agent: "a".into(),
+        client: None,
+        session_id: None,
+        project: None,
+        title: "t".into(),
+        state: ProgressState::Working,
+        summary: format!("s{id}"),
+        detail: ProgressDetail::default(),
+        links: vec![],
+        reported: None,
+        created_at: at,
+        updated_at: at,
+        history: vec![],
+    };
+    let now = 2_000_000_000;
+    // A thread untouched for over a month is forgotten.
+    store
+        .put_progress_thread(&thread(0, now - 40 * 24 * 3600))
+        .unwrap();
+    for i in 1..=hmesh_store::MAX_PROGRESS_THREADS + 5 {
+        store
+            .put_progress_thread(&thread(i, now + i as i64))
+            .unwrap();
+    }
+    let kept = store.progress_threads(1000).unwrap();
+    assert_eq!(kept.len(), hmesh_store::MAX_PROGRESS_THREADS);
+    assert_eq!(
+        kept[0].thread_id,
+        format!("report:{}", hmesh_store::MAX_PROGRESS_THREADS + 5)
+    );
+    assert!(store.progress_thread("report:0").unwrap().is_none());
+    assert!(store.progress_thread("report:1").unwrap().is_none());
+    // Updating keeps one row per thread.
+    let mut again = thread(400, now + 9999);
+    again.thread_id = kept[1].thread_id.clone();
+    store.put_progress_thread(&again).unwrap();
+    let kept = store.progress_threads(1000).unwrap();
+    assert_eq!(kept.len(), hmesh_store::MAX_PROGRESS_THREADS);
+    assert_eq!(kept[0].summary, "s400");
 }

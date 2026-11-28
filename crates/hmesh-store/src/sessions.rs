@@ -277,6 +277,19 @@ impl Store {
             .transpose()
         })
     }
+    /// The sequence number of the session's latest event of `kind`.
+    pub fn last_session_event_seq(&self, id: Uuid, kind: &str) -> Result<Option<u64>> {
+        self.read(|c| {
+            let seq: Option<i64> = c
+                .query_row(
+                    "SELECT max(seq) FROM session_events WHERE session_id=?1 AND kind=?2",
+                    params![id.to_string(), kind],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            Ok(seq.map(|s| s as u64))
+        })
+    }
     pub fn session_events(&self, id: Uuid, after: u64, limit: usize) -> Result<Vec<SessionEvent>> {
         self.read(|c| {
             let mut q = c

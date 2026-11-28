@@ -11,6 +11,7 @@ mod onboarding;
 mod pairing;
 pub mod passcode;
 mod preflight;
+mod progress;
 mod relay;
 mod relays;
 mod service_test;
@@ -566,6 +567,7 @@ pub fn router(state: AppState) -> Router {
         .merge(discovery::routes())
         .merge(preflight::routes())
         .merge(sessions::routes())
+        .merge(progress::routes())
         .merge(pairing::routes())
         .merge(passcode::routes())
         .merge(nearby::routes())

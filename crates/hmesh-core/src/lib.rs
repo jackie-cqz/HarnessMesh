@@ -10,6 +10,7 @@ pub mod agents;
 pub mod development;
 mod git_version;
 pub mod managed;
+pub mod progress;
 pub mod projects;
 mod relay;
 pub use relay::{
