@@ -2960,14 +2960,16 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
     })
     .await;
     // A closed session takes no more reports.
-    assert!(
-        owner
-            .post::<_, Value>(
-                "/local/progress",
-                &json!({"state":"done","summary":"late","session":crashed.session_id}),
-            )
-            .await
-            .is_err()
+    let late = owner
+        .post::<_, Value>(
+            "/local/progress",
+            &json!({"state":"done","summary":"late","session":crashed.session_id}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (late.code, late.message.as_str()),
+        (ErrorCode::InvalidInput, "the session is closed")
     );
     let _: Value = owner
         .post(
