@@ -125,7 +125,7 @@ try{
  const stale=row(page,'Fix the checkout total');
  assert(await stale.locator('.progress-meta .warn').textContent()==='可能停了','A report silent for an hour is not marked 可能停了');
  assert(await row(page,'Deploy the API').locator('.progress-meta .warn').count()===0,'A blocked line is marked 可能停了');
- assert((await view(page).locator('.progress-omitted').textContent()).includes('较早的 3 条没有列出'),'Left-out lines are not said');
+ assert((await view(page).locator('.progress-omitted').textContent()).includes('另有 3 条没有列出'),'Left-out lines are not said');
  await page.evaluate(()=>refreshProgress(true));
  await until(async()=>await view(page).locator('.progress-omitted').count()===0&&await row(page,'Fix the checkout total').getAttribute('data-state')==='done',15,'The page did not read the board again');
  checks.push('stale-marked','omitted-said');

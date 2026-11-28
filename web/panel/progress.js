@@ -149,7 +149,7 @@ function renderProgress(){
   }
   parts.push(section);
  }
- if(board.omitted>0)parts.push(el('p','list-note progress-omitted',`为了一次读得完，较早的 ${board.omitted} 条没有列出。`));
+ if(board.omitted>0)parts.push(el('p','list-note progress-omitted',`一次放不下，另有 ${board.omitted} 条没有列出（先省已关闭的会话，再省最久没更新的）。`));
  parts.push(...progressPeerSections(board));
  if(threads.some(t=>t.source==='report'))parts.push(el('p','list-note progress-foot','标「自报」的是外部 Agent 自己报上来的：名字、目录和进展都由它自己说。'));
  box.replaceChildren(...parts);filters.scrollLeft=scrolled;
