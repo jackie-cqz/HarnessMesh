@@ -509,19 +509,21 @@ fn fitting(mut threads: Vec<ProgressThread>, budget: usize) -> (Vec<ProgressThre
             .then(b.updated_at.cmp(&a.updated_at))
             .then(a.thread_id.cmp(&b.thread_id))
     });
+    // Kept in that order until one does not fit: what is left out is
+    // always the closed and the least recently updated.
+    let total = threads.len();
     let mut left = budget;
     let mut kept = vec![];
-    let mut omitted = 0;
     for mut thread in threads {
         thread.history.clear();
         let size = serde_json::to_vec(&thread).map_or(usize::MAX, |b| b.len() + 1);
-        if size <= left {
-            left -= size;
-            kept.push(thread);
-        } else {
-            omitted += 1;
+        if size > left {
+            break;
         }
+        left -= size;
+        kept.push(thread);
     }
+    let omitted = total - kept.len();
     (kept, omitted)
 }
 
@@ -718,6 +720,23 @@ mod tests {
         assert!(kept.iter().all(|t| t.state == ProgressState::Working));
         assert_eq!(kept[0].thread_id, "t399");
         assert!(kept.windows(2).all(|w| w[0].updated_at > w[1].updated_at));
+        // A big recent thread that does not fit is not passed over for a
+        // smaller, older one.
+        let mixed = vec![
+            thread("new", ProgressState::Working, 3, 1000),
+            thread("big", ProgressState::Working, 2, 100_000),
+            thread("old", ProgressState::Working, 1, 10),
+        ];
+        let (kept, omitted) = fitting(mixed, 10_000);
+        assert_eq!(
+            (
+                kept.iter()
+                    .map(|t| t.thread_id.as_str())
+                    .collect::<Vec<_>>(),
+                omitted
+            ),
+            (vec!["new"], 2)
+        );
     }
 
     #[test]
