@@ -16,8 +16,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Threads one board shows from each computer.
-const BOARD_THREADS: usize = 200;
 /// Bytes of threads this computer hands a paired one: well under the 1 MiB
 /// one reply may carry.
 const SHARED_BYTES: usize = 384 * 1024;
@@ -370,6 +368,9 @@ pub fn report(
     if let Some(session) = session {
         // Inside a session: noted on the session's own thread.
         let record = s.store.session(session)?;
+        if record.status == SessionStatus::Closed {
+            return Err(MeshError::input("the session is closed"));
+        }
         let entry = ProgressEntry {
             at,
             state: report.state,
@@ -492,15 +493,15 @@ fn own_threads(s: &AppState) -> Result<Vec<ProgressThread>> {
         .collect();
     let node = s.instance.card.node_id;
     Ok(s.store
-        .progress_threads(BOARD_THREADS)?
+        .progress_threads(hmesh_store::MAX_PROGRESS_THREADS)?
         .into_iter()
         .filter(|t| t.node_id == node && !t.session_id.is_some_and(|id| hidden.contains(&id)))
         .collect())
 }
 
 /// Threads as they leave this computer, without their history: the most
-/// current that fit in `budget` bytes, open work before closed sessions and
-/// newest first. Also says how many were left out.
+/// recent that fit in `budget` bytes, closed sessions only after every
+/// other thread. Also says how many were left out.
 fn fitting(mut threads: Vec<ProgressThread>, budget: usize) -> (Vec<ProgressThread>, usize) {
     threads.sort_by(|a, b| {
         (a.state == ProgressState::Closed)
@@ -602,7 +603,6 @@ async fn board(
                         .threads
                         .into_iter()
                         .filter(|t| t.node_id == node)
-                        .take(BOARD_THREADS)
                         .collect(),
                     share,
                 );
