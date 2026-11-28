@@ -23,7 +23,7 @@ daemon 在这些时候更新会话的工作线：
 
 每轮结束时还记下：计划完成了几步（agent 发了计划时）、改了哪些文件（最多列 8 个）、失败了几步、一共几轮。
 
-会话里的 agent 也可以自己调 `mesh_report` 补一句（例如「等财务确认」）。这句话记在这个会话的工作线上，标明是 agent 自己说的；下一轮开始时清掉。HarnessMesh 给每个会话的 agent 进程设了 `HMESH_SESSION_ID`，所以在会话里手动跑 `hmesh report` 也记在这个会话上；钩子（下面的 `--from`）在会话里什么都不做，因为 daemon 已经在记了。
+会话里的 agent 也可以自己调 `mesh_report` 补一句（例如「等财务确认」）。这句话和它给的链接记在这个会话的工作线上，标明是 agent 自己说的；下一轮开始时清掉。HarnessMesh 给每个会话的 agent 进程设了 `HMESH_SESSION_ID`，所以在会话里手动跑 `hmesh report`、或者 agent 调你自己配的 `hmesh mcp` 的 `mesh_report`，也都记在这个会话上；钩子（下面的 `--from`）在会话里什么都不做，因为 daemon 已经在记了。
 
 ## 外部 agent
 
@@ -61,7 +61,7 @@ daemon 在这些时候更新会话的工作线：
 | `StopFailure` | 卡住，进展是错误类型和详情（例如 `rate_limit: 429`） |
 | `Notification`（等授权、等回答） | 等你 |
 
-`hmesh report --from claude-code` 从 stdin 读 Claude Code 交给钩子的事件，只用事件里自带的字段（`cwd`、`prompt`、`last_assistant_message`、`error`），不读对话记录文件。它从不往 stdout 写东西（`UserPromptSubmit` 的 stdout 会被加进对话），出了错只写 stderr，并且总是退出 0，最多 4 秒。`|| true` 是再保一层：机器上的 `hmesh` 太旧、不认识 `report` 时，也不会挡住你的提问（Claude Code 把退出码 2 当作拒绝这次提问）。
+`hmesh report --from claude-code` 从 stdin 读 Claude Code 交给钩子的事件，只用事件里自带的字段（`cwd`、`prompt`、`last_assistant_message`、`error`），不读对话记录文件。工作线按 Claude Code 启动时所在的目录归（钩子环境里的 `CLAUDE_PROJECT_DIR`，没有时用事件的 `cwd`），所以 agent 进了子目录也还是同一行。它从不往 stdout 写东西（`UserPromptSubmit` 的 stdout 会被加进对话），出了错只写 stderr，并且总是退出 0，最多 4 秒。`|| true` 是再保一层：机器上的 `hmesh` 太旧、不认识 `report` 时，也不会挡住你的提问（Claude Code 把退出码 2 当作拒绝这次提问）。
 
 ### Codex：notify
 
@@ -100,7 +100,7 @@ hmesh report --state blocked --summary "staging 数据库连不上，等运维�
 
 配对即可见，和 agent 列表一样：配对的电脑能读到这台电脑的工作线（隐藏的会话除外），这台电脑也能读到它们的。每台电脑只替自己说话：别的电脑交来的线里，不是它自己的一概不收。
 
-读每台电脑最多等 3 秒，读不到不影响本机的结果，只在页面上标出来：
+读每台电脑最多等 3 秒，读不到不影响本机的结果。一台电脑最多交出约 384 KiB 的工作线，一页进展最多约 768 KiB，由各台电脑平分；放不下时先留进行中的、最新的，页面写明少列了几条。这样线再多，也不会超过一次读取的上限（1 MiB）。读不到的电脑只在页面上标出来：
 
 | 标记 | 意思 |
 |---|---|
@@ -112,7 +112,7 @@ hmesh report --state blocked --summary "staging 数据库连不上，等运维�
 
 - 外部 agent 的名字、目录和说的话都是它**自报**的，面板会标「自报」。
 - 所有文字都限长：进展 400 字，标题 160 字，名字 64 字；链接最多 4 个，只收 `http`、`https`，带密码的链接丢掉。
-- 写入前会把这台电脑上 agent 的密钥和模型服务密钥替换掉。agent 写的话仍可能含敏感内容，请别让 agent 在进展里写密码。
+- 写入前会把这台电脑上 agent 的密钥和模型服务密钥替换掉，然后才截短：钩子交上来的进展比保留的长（最多 4000 字），密钥落在截断处也会整个去掉。agent 写的话仍可能含敏感内容，请别让 agent 在进展里写密码。
 - 面板只把进展当纯文本显示，不当 HTML，也不会转给别的 agent。
 - 每台电脑最多留 300 条工作线，30 天没更新的自动删掉。
 

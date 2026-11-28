@@ -15,6 +15,9 @@ pub const SESSION_ENV: &str = "HMESH_SESSION_ID";
 
 /// Characters of a summary kept per thread.
 pub const MAX_PROGRESS_SUMMARY_CHARS: usize = 400;
+/// Characters of a summary a reporter sends: more than is kept, so the
+/// computer takes secrets out before it cuts the rest.
+pub const MAX_REPORTED_SUMMARY_CHARS: usize = 4000;
 /// Characters of a title, a prompt line or a file name.
 pub const MAX_PROGRESS_TITLE_CHARS: usize = 160;
 /// Characters of an agent, client or project name.
@@ -228,6 +231,11 @@ pub fn progress_text(text: &str, limit: usize) -> String {
 /// A one-paragraph summary of an agent's answer: Markdown markers and code
 /// blocks left out, lines joined, cut to the summary limit.
 pub fn progress_summary(text: &str) -> String {
+    progress_summary_within(text, MAX_PROGRESS_SUMMARY_CHARS)
+}
+
+/// [`progress_summary`], cut to `limit` characters instead.
+pub fn progress_summary_within(text: &str, limit: usize) -> String {
     let mut lines = vec![];
     let mut in_code = false;
     for line in text.lines() {
@@ -250,11 +258,11 @@ pub fn progress_summary(text: &str) -> String {
         if !plain.is_empty() {
             lines.push(plain);
         }
-        if lines.join(" ").chars().count() > MAX_PROGRESS_SUMMARY_CHARS {
+        if lines.join(" ").chars().count() > limit {
             break;
         }
     }
-    progress_text(&lines.join(" "), MAX_PROGRESS_SUMMARY_CHARS)
+    progress_text(&lines.join(" "), limit)
 }
 
 #[cfg(test)]

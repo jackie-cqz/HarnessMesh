@@ -315,16 +315,36 @@ pub struct OwnerBackend {
     data_dir: PathBuf,
     /// The session this server belongs to, when HarnessMesh started it.
     session: Option<Uuid>,
+    /// The session HarnessMesh runs the agent that started this server in,
+    /// when the agent also has its own `hmesh mcp` configured: its reports
+    /// speak for that session too. Nothing else changes for this server.
+    inside: Option<Uuid>,
     /// Delegated sessions whose computer could not be reached. Waiting on
     /// them again returns the same clear error instead of hanging.
     unreachable: Mutex<HashSet<Uuid>>,
 }
 impl OwnerBackend {
+    /// Acting for the owner. Started by an agent inside a session
+    /// HarnessMesh runs (`HMESH_SESSION_ID`), its reports note that session.
     pub fn load(directory: &Path) -> anyhow::Result<Self> {
-        Instance::load(directory)?;
+        let inside = std::env::var(hmesh_core::progress::SESSION_ENV)
+            .ok()
+            .and_then(|id| Uuid::parse_str(id.trim()).ok());
+        Self::load_inside(directory, inside)
+    }
+    /// Acting for the owner, reporting for `inside` when that session is
+    /// open on this computer.
+    pub fn load_inside(directory: &Path, inside: Option<Uuid>) -> anyhow::Result<Self> {
+        let instance = Instance::load(directory)?;
+        let inside = inside.filter(|id| {
+            Store::open(&instance.dir.join("state.sqlite3"))
+                .and_then(|store| store.session(*id))
+                .is_ok_and(|record| record.status.is_open())
+        });
         Ok(Self {
             data_dir: directory.to_path_buf(),
             session: None,
+            inside,
             unreachable: Mutex::new(HashSet::new()),
         })
     }
@@ -339,6 +359,7 @@ impl OwnerBackend {
         Ok(Self {
             data_dir: directory.to_path_buf(),
             session: Some(session),
+            inside: None,
             unreachable: Mutex::new(HashSet::new()),
         })
     }
@@ -666,7 +687,8 @@ impl OwnerBackend {
             ToolCall::Report(args) => {
                 // A session HarnessMesh runs reports on its own thread; any
                 // other agent by its client and the folder it was started in.
-                let folder = match self.session {
+                let session = self.session.or(self.inside);
+                let folder = match session {
                     Some(_) => None,
                     None => std::env::current_dir().ok().map(|dir| {
                         std::fs::canonicalize(&dir)
@@ -685,7 +707,7 @@ impl OwnerBackend {
                     state: args.state,
                     summary: args.summary,
                     links: args.links,
-                    session: self.session,
+                    session,
                 };
                 let thread: ProgressThread = client.post("/local/progress", &report).await?;
                 Ok(json!({

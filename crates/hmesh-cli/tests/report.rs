@@ -26,6 +26,7 @@ async fn hmesh(dir: &Path, cwd: &Path, args: &[&str], input: &str, env: &[(&str,
         .args(args)
         .current_dir(cwd)
         .env_remove(SESSION_ENV)
+        .env_remove("CLAUDE_PROJECT_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -162,10 +163,28 @@ async fn hooks_report_each_turn_and_never_get_in_the_agents_way() {
     assert_eq!(claude[0].state, ProgressState::Done);
     assert_eq!(claude[0].summary, "Fixed The total now includes tax.");
     assert_eq!(claude[0].title, "Fix the checkout total");
-    assert_eq!(
-        claude[0].history.last().unwrap().state,
-        ProgressState::Working
-    );
+    // It was at work before: kept with the thread, left off the board.
+    let kept = hmesh_store::Store::open(&dir.join("state.sqlite3"))
+        .unwrap()
+        .progress_thread(&claude[0].thread_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.history.last().unwrap().state, ProgressState::Working);
+
+    // The agent changed into a subfolder: Claude Code still names the
+    // folder it was started in, and the work stays on its line.
+    let deeper = shop.join("src");
+    std::fs::create_dir(&deeper).unwrap();
+    let moved = hmesh(
+        &dir,
+        &deeper,
+        &["report", "--from", "claude-code"],
+        &json!({"hook_event_name":"UserPromptSubmit","cwd":deeper,"prompt":"Fix the checkout total","source":"user"}).to_string(),
+        &[("CLAUDE_PROJECT_DIR", &shop_text)],
+    )
+    .await;
+    assert_eq!(moved.code, 0, "{}", moved.stderr);
+    assert_eq!(thread(&board(&instance).await, "claude-code").len(), 1);
 
     let failed = hmesh(
         &dir,

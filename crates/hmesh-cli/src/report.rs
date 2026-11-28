@@ -74,10 +74,22 @@ fn base(client: &str, agent: &str, cwd: Option<&str>, state: ProgressState) -> P
     }
 }
 
+/// An answer's words, more than the computer keeps: it cuts them only after
+/// taking out the secrets it knows, so no part of one is left behind here.
+fn summary(answer: &str) -> String {
+    progress_summary_within(answer, MAX_REPORTED_SUMMARY_CHARS)
+}
+
 /// What a Claude Code hook event says about the work, or `None` for an event
 /// that says nothing worth showing.
-pub fn from_claude_code(event: &Value) -> Option<ProgressReport> {
-    let cwd = event["cwd"].as_str();
+///
+/// The work is filed under `project_dir` (Claude Code's `CLAUDE_PROJECT_DIR`)
+/// when given: the folder Claude Code was started in, where its MCP servers
+/// run too, even after the agent changed into a subfolder.
+pub fn from_claude_code(event: &Value, project_dir: Option<&str>) -> Option<ProgressReport> {
+    let cwd = project_dir
+        .filter(|dir| !dir.trim().is_empty())
+        .or(event["cwd"].as_str());
     let report = |state| base("claude-code", "Claude Code", cwd, state);
     let last = event["last_assistant_message"].as_str().unwrap_or("");
     match event["hook_event_name"].as_str()? {
@@ -100,7 +112,7 @@ pub fn from_claude_code(event: &Value) -> Option<ProgressReport> {
             } else {
                 ProgressState::Done
             });
-            report.summary = progress_summary(last);
+            report.summary = summary(last);
             Some(report)
         }
         "StopFailure" => {
@@ -133,7 +145,7 @@ pub fn from_codex(event: &Value) -> Option<ProgressReport> {
         return None;
     }
     let mut report = base("codex", "Codex", event["cwd"].as_str(), ProgressState::Done);
-    report.summary = progress_summary(event["last-assistant-message"].as_str().unwrap_or(""));
+    report.summary = summary(event["last-assistant-message"].as_str().unwrap_or(""));
     report.prompt = event["input-messages"]
         .as_array()
         .and_then(|messages| {
@@ -192,7 +204,9 @@ pub async fn hook(dir: &Path, from: Hook, payload: Option<&str>) {
             })?,
         };
         let report = match from {
-            Hook::ClaudeCode => from_claude_code(&event),
+            Hook::ClaudeCode => {
+                from_claude_code(&event, std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref())
+            }
             Hook::Codex => from_codex(&event),
         };
         if let Some(report) = report {
@@ -236,9 +250,33 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn from_claude_code_test(event: &Value) -> Option<ProgressReport> {
+        from_claude_code(event, None)
+    }
+
+    #[test]
+    fn the_folder_claude_code_started_in_files_the_work() {
+        let event = json!({"hook_event_name":"Stop","cwd":"/nowhere/shop/src/deep"});
+        let filed = from_claude_code(&event, Some("/nowhere/shop")).unwrap();
+        assert_eq!(filed.folder.as_deref(), Some("/nowhere/shop"));
+        let fallback = from_claude_code(&event, Some(" ")).unwrap();
+        assert_eq!(fallback.folder.as_deref(), Some("/nowhere/shop/src/deep"));
+    }
+
+    #[test]
+    fn a_long_answer_is_left_for_the_computer_to_cut() {
+        let long = "word ".repeat(2000);
+        let done = from_claude_code_test(
+            &json!({"hook_event_name":"Stop","cwd":"/x","last_assistant_message":long}),
+        )
+        .unwrap();
+        assert!(done.summary.chars().count() > MAX_PROGRESS_SUMMARY_CHARS);
+        assert_eq!(done.summary.chars().count(), MAX_REPORTED_SUMMARY_CHARS);
+    }
+
     #[test]
     fn claude_code_hooks_say_what_the_turn_did() {
-        let start = from_claude_code(&json!({
+        let start = from_claude_code_test(&json!({
             "hook_event_name":"UserPromptSubmit","session_id":"s","cwd":"/nowhere/shop",
             "prompt":"Fix the checkout\nmore detail","source":"user"
         }))
@@ -251,13 +289,13 @@ mod tests {
         assert_eq!(start.client.as_deref(), Some("claude-code"));
         assert_eq!(start.folder.as_deref(), Some("/nowhere/shop"));
 
-        let woke = from_claude_code(&json!({
+        let woke = from_claude_code_test(&json!({
             "hook_event_name":"UserPromptSubmit","cwd":"/x","prompt":"<task-notification>","source":"system"
         }))
         .unwrap();
         assert_eq!(woke.prompt, None);
 
-        let done = from_claude_code(&json!({
+        let done = from_claude_code_test(&json!({
             "hook_event_name":"Stop","cwd":"/x","stop_hook_active":false,
             "last_assistant_message":"## Done\n\nThe **checkout** works."
         }))
@@ -265,20 +303,20 @@ mod tests {
         assert_eq!(done.state, ProgressState::Done);
         assert_eq!(done.summary, "Done The checkout works.");
 
-        let busy = from_claude_code(&json!({
+        let busy = from_claude_code_test(&json!({
             "hook_event_name":"Stop","cwd":"/x","background_tasks":[{"id":"b"}]
         }))
         .unwrap();
         assert_eq!(busy.state, ProgressState::Working);
 
-        let failed = from_claude_code(&json!({
+        let failed = from_claude_code_test(&json!({
             "hook_event_name":"StopFailure","cwd":"/x","error":"rate_limit","error_details":"429 Too Many Requests"
         }))
         .unwrap();
         assert_eq!(failed.state, ProgressState::Blocked);
         assert_eq!(failed.summary, "rate_limit: 429 Too Many Requests");
 
-        let asks = from_claude_code(&json!({
+        let asks = from_claude_code_test(&json!({
             "hook_event_name":"Notification","cwd":"/x","notification_type":"permission_prompt",
             "message":"Claude needs your permission to use Bash"
         }))
@@ -290,7 +328,7 @@ mod tests {
             json!({"hook_event_name":"PreToolUse","tool_name":"Bash"}),
             json!({"no":"event"}),
         ] {
-            assert_eq!(from_claude_code(&quiet), None);
+            assert_eq!(from_claude_code_test(&quiet), None);
         }
     }
 
