@@ -785,4 +785,40 @@ mod tests {
             "unreachable"
         );
     }
+
+    #[test]
+    fn a_report_without_a_key_is_grouped_by_client_and_folder() {
+        let report = |client: &str, folder: &str| ProgressReport {
+            thread: None,
+            client: Some(client.into()),
+            agent: None,
+            folder: Some(folder.into()),
+            title: None,
+            prompt: None,
+            state: ProgressState::Done,
+            summary: String::new(),
+            links: vec![],
+            session: None,
+        };
+        let key = |r: &ProgressReport| report_key(r).unwrap();
+        assert_eq!(
+            key(&report("codex", "/w/shop")),
+            key(&report("codex", "/w/shop"))
+        );
+        assert_ne!(
+            key(&report("codex", "/w/shop")),
+            key(&report("claude-code", "/w/shop"))
+        );
+        assert_ne!(
+            key(&report("codex", "/w/shop")),
+            key(&report("codex", "/x/shop"))
+        );
+        let mut given = report("codex", "/w/shop");
+        given.thread = Some("release:2.1".into());
+        assert_eq!(key(&given), "release:2.1");
+        for bad in ["", "two words", "../x", &"k".repeat(129)] {
+            given.thread = Some(bad.into());
+            assert!(report_key(&given).is_err(), "{bad:?}");
+        }
+    }
 }

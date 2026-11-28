@@ -43,6 +43,7 @@ const KNOWN_FEATURES: &[&str] = &[
     "pairing-nearby-v1",
     "session-commands-v1",
     "agent-projects-v1",
+    "progress-v1",
     "peer-addresses-v1",
     "trusted-networks-v1",
     "peer-finding-v1",
@@ -328,6 +329,24 @@ pub async fn run(
             }),
         )
         .route(
+            "/assets/progress.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/panel/progress.js"),
+                )
+            }),
+        )
+        .route(
+            "/assets/progress.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../../../web/panel/progress.css"),
+                )
+            }),
+        )
+        .route(
             "/assets/inbox.js",
             get(|| async {
                 (
@@ -375,6 +394,7 @@ pub async fn run(
         .route("/api/sessions/{id}/mark", post(mark_session))
         .route("/api/sessions", get(sessions).post(open_session))
         .route("/api/sessions/summary", get(session_summary))
+        .route("/api/progress", get(progress))
         .route("/api/sessions/{id}/events", get(session_events))
         .route("/api/sessions/{id}/prompt", post(session_prompt))
         .route("/api/sessions/{id}/config", post(session_config))
@@ -515,7 +535,7 @@ fn runtime_view(status: Option<&Value>) -> Value {
             "network":status.and_then(|s|s["network"].as_str()).filter(|v|matches!(*v,"loopback"|"tailscale")),
             "api_features":features
         },
-        "capabilities":{"task_workflow":task_workflow,"task_preflight":task_preflight,"development_workflows":development_workflows,"sessions":sessions,"project_collaboration":project_collaboration,"agent_settings":running && features.contains(&"agent-settings-v1"),"agent_service_test":running && features.contains(&"agent-service-test-v1"),"session_commands":running && features.contains(&"session-commands-v1"),"agent_own_login":running && features.contains(&"agent-own-login-v1"),"agent_service_relay":running && features.contains(&"agent-service-relay-v1"),"pairing":running && features.contains(&"pairing-auto-complete-v1"),"projects":running && features.contains(&"agent-projects-v1"),"folder_picker":running && features.contains(&"agent-projects-v1") && crate::folder_picker::picker(None).is_some(),"pairing_nearby":running && features.contains(&"pairing-nearby-v1"),"peer_addresses":running && features.contains(&"peer-addresses-v1"),"trusted_networks":running && features.contains(&"trusted-networks-v1"),"peer_finding":running && features.contains(&"peer-finding-v1"),"relays":running && features.contains(&"relay-v1")},
+        "capabilities":{"task_workflow":task_workflow,"task_preflight":task_preflight,"development_workflows":development_workflows,"sessions":sessions,"project_collaboration":project_collaboration,"agent_settings":running && features.contains(&"agent-settings-v1"),"agent_service_test":running && features.contains(&"agent-service-test-v1"),"session_commands":running && features.contains(&"session-commands-v1"),"agent_own_login":running && features.contains(&"agent-own-login-v1"),"agent_service_relay":running && features.contains(&"agent-service-relay-v1"),"pairing":running && features.contains(&"pairing-auto-complete-v1"),"projects":running && features.contains(&"agent-projects-v1"),"folder_picker":running && features.contains(&"agent-projects-v1") && crate::folder_picker::picker(None).is_some(),"pairing_nearby":running && features.contains(&"pairing-nearby-v1"),"peer_addresses":running && features.contains(&"peer-addresses-v1"),"trusted_networks":running && features.contains(&"trusted-networks-v1"),"peer_finding":running && features.contains(&"peer-finding-v1"),"relays":running && features.contains(&"relay-v1"),"progress":running && features.contains(&"progress-v1")},
         "mode":mode,"upgrade":{"required":upgrade_required,"steps":steps,"automatic":false}
     })
 }
@@ -1050,6 +1070,24 @@ async fn sessions(State(s): State<Panel>) -> Json<Value> {
 async fn session_summary(State(s): State<Panel>) -> Json<Value> {
     let sessions = s.client.get::<Value>("/local/sessions").await;
     Json(json!({"observed_at":now(),"sessions":result(sessions)}))
+}
+/// What every agent on this computer and its paired ones is doing. A paired
+/// computer that could not be read is named with its kind of problem only:
+/// the page says it in its own words, without the error's details.
+async fn progress(State(s): State<Panel>) -> Json<Value> {
+    let board = s
+        .client
+        .get::<Value>("/local/progress")
+        .await
+        .map(|mut board| {
+            for peer in board["peers"].as_array_mut().into_iter().flatten() {
+                if let Some(peer) = peer.as_object_mut() {
+                    peer.remove("message");
+                }
+            }
+            board
+        });
+    Json(json!({"observed_at":now(),"progress":result(board)}))
 }
 /// Session errors carry the daemon's explanation; it is shown as text.
 fn session_reply(value: Result<Value, MeshError>) -> Response {

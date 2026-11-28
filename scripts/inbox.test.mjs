@@ -109,3 +109,16 @@ test('a response already in flight before a daemon restart cannot repopulate old
  ctx.state.runtime.daemon.pid=11;ctx.inboxModel();finish({data:{task:task('fixed','WAITING_INPUT'),observed_at:200}});
  await pending;assert.equal(state.taskObservations.size,0);assert.equal(ctx.inboxModel()[0].status,'RUNNING');
 });
+
+test('an agent that reports it waits or is stuck needs attention, without counting as an approval',()=>{
+ const {model}=context();
+ const rows=model({progressObserved:120,progress:[
+  {thread_id:'report:a',node_id:'local',source:'report',agent:'Claude Code',project:'shop',title:'Fix login',state:'waiting',summary:'Which tax rate applies?',updated_at:100},
+  {thread_id:'report:b',node_id:'remote',source:'report',agent:'Codex',title:'CI',state:'blocked',summary:'',updated_at:90},
+ ]});
+ assert.deepEqual(rows.map(row=>[row.id,row.kind,row.category,row.needsOwner,row.statusLabel,row.title]),[
+  ['report:a','progress','attention',false,'Agent 在等你','Which tax rate applies?'],
+  ['report:b','progress','attention',false,'Agent 卡住了','CI'],
+ ]);
+ assert.equal(rows[0].observedAt,120);
+});

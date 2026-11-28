@@ -1,0 +1,44 @@
+/* 进展: one row per piece of work, grouped by computer, then project. */
+.progress-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 18px}
+.progress-filters{display:flex;flex-wrap:nowrap;gap:3px;min-width:0;max-width:100%;overflow-x:auto}
+.progress-filters button{white-space:nowrap}
+#progress-refresh{flex-shrink:0;white-space:nowrap}
+.progress-stale-note{font-size:12px;color:var(--amber-strong);margin:0 0 16px}
+.progress-computer-note{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin:6px 0 0}
+.progress-computer-note::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--amber);flex-shrink:0}
+.progress-computer{margin:0 0 26px}
+.progress-computer-name{display:flex;align-items:baseline;gap:8px;font-size:14px;font-weight:600;margin:0 0 4px}
+.progress-computer-name small{font-size:11px;font-weight:400;color:var(--muted)}
+.progress-project{font-size:11px;font-weight:500;color:var(--muted);margin:14px 0 8px;overflow-wrap:anywhere}
+.progress-list{display:grid;gap:8px}
+.progress-row{display:flex;gap:16px;justify-content:space-between;align-items:flex-start;border:1px solid var(--line);border-radius:10px;background:var(--card);padding:14px 18px;min-width:0}
+/* Waiting for you or unable to go on: a thin edge in the state's colour. */
+/* Drawn inside the border so every row's text keeps one left edge. */
+.progress-row[data-state=waiting]{box-shadow:inset 3px 0 0 var(--amber)}
+.progress-row[data-state=blocked]{box-shadow:inset 3px 0 0 var(--destructive)}
+.progress-row[data-state=closed]{opacity:.72}
+.progress-row.focused{border-color:var(--foreground)}
+.progress-row-main{min-width:0;flex:1}
+.progress-row-heading{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;min-width:0}
+.progress-state{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;white-space:nowrap}
+.progress-state::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}
+.progress-state.live{color:var(--foreground)}
+.progress-state.good{color:var(--emerald)}
+.progress-state.warn{color:var(--amber-strong)}
+.progress-state.bad{color:var(--destructive)}
+.progress-state.muted{color:var(--muted)}
+.progress-agent{font-size:12px;font-weight:600}
+.progress-tag{font-size:10px;color:var(--muted);border:1px solid var(--line);padding:0 5px;border-radius:3px;line-height:16px}
+.progress-title{font-size:12px;color:var(--foreground-soft);overflow-wrap:anywhere;min-width:0}
+.progress-summary{font-size:13px;line-height:1.6;margin:8px 0 2px;overflow-wrap:anywhere;white-space:pre-wrap}
+.progress-said{font-size:12px;line-height:1.6;margin:6px 0 2px;color:var(--foreground-soft);overflow-wrap:anywhere;white-space:pre-wrap}
+.progress-said .progress-state{margin-right:2px}
+.progress-meta{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:11px;color:var(--muted);margin:6px 0 0}
+.progress-meta .warn{color:var(--amber-strong)}
+.progress-meta .bad{color:var(--destructive)}
+.progress-link{color:var(--foreground);text-decoration:underline;text-decoration-color:var(--border);text-underline-offset:3px;overflow-wrap:anywhere}
+.progress-link::after{content:" ↗";color:var(--muted)}
+.progress-link:hover{text-decoration-color:currentColor}
+.progress-row-actions{flex-shrink:0}
+.progress-foot{margin-top:4px}
+@media(max-width:700px){.progress-row{flex-direction:column;padding:12px 14px;gap:10px}.progress-filters button{padding:7px 9px}.progress-row .button{max-width:100%}}
