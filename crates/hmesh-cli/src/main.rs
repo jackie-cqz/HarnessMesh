@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use hmesh_core::progress::{ProgressReport, ProgressState, progress_client};
 use hmesh_core::*;
 use hmesh_daemon::{
     ArtifactGrant, PairApproval, PairTarget, RemoteTask, VerificationRequest, VerifyRequest,
@@ -14,6 +15,7 @@ mod folder_picker;
 mod maintenance;
 mod panel;
 mod relay;
+mod report;
 mod setup;
 mod startup;
 mod storage;
@@ -117,6 +119,45 @@ enum Commands {
         /// Initialize an empty local instance if needed and own a Daemon only when not running.
         #[arg(long)]
         start_daemon: bool,
+    },
+    /// Tell the panel's 进展 page where an agent's work stands. Hooks run it
+    /// after every turn with --from; it then never fails the agent.
+    Report {
+        /// working, waiting, blocked or done.
+        #[arg(long, value_parser = ["working", "waiting", "blocked", "done"], required_unless_present = "from")]
+        state: Option<String>,
+        /// One sentence: what is done, what is next, what is in the way.
+        #[arg(long, default_value = "")]
+        summary: String,
+        /// What the work is about; defaults to the request or the summary.
+        #[arg(long)]
+        title: Option<String>,
+        /// What the person asked, when a turn starts.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Keep reports with the same key on one line; by default the client
+        /// and folder decide.
+        #[arg(long)]
+        thread: Option<String>,
+        /// The reporting program, e.g. claude-code.
+        #[arg(long)]
+        client: Option<String>,
+        /// The agent's name as you know it; defaults to the client.
+        #[arg(long)]
+        agent: Option<String>,
+        /// The folder the work is in; defaults to the current folder.
+        #[arg(long)]
+        folder: Option<PathBuf>,
+        /// A web link (label=URL or URL); repeat for more.
+        #[arg(long = "link")]
+        links: Vec<String>,
+        /// Read the event of an agent's hook: claude-code (on stdin) or codex
+        /// (the notify JSON, as the last argument).
+        #[arg(long, value_parser = ["claude-code", "codex"], conflicts_with_all = ["state", "summary", "title", "prompt", "thread", "client", "agent", "folder", "links"])]
+        from: Option<String>,
+        /// The event Codex passes its notify program.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        payload: Option<String>,
     },
     /// Serve the HarnessMesh MCP tools over stdio for any agent (Claude Code, Codex, Pi, …).
     Mcp {
@@ -920,7 +961,16 @@ fn main() -> ExitCode {
 }
 
 async fn run() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // A hook that cannot even be read still lets the agent go on: Claude
+        // Code would refuse the prompt on exit status 2.
+        Err(error) if hook_invocation(std::env::args()) => {
+            eprintln!("hmesh report: {}", error.to_string().trim());
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => error.exit(),
+    };
     let json_output = cli.json;
     let report_execution = matches!(
         &cli.command,
@@ -978,6 +1028,16 @@ async fn run() -> ExitCode {
     }
 }
 
+/// `hmesh … report --from …`: run by an agent's hook.
+fn hook_invocation(args: impl Iterator<Item = String>) -> bool {
+    let args: Vec<String> = args.skip(1).collect();
+    args.iter().position(|a| a == "report").is_some_and(|at| {
+        args[at + 1..]
+            .iter()
+            .any(|a| a == "--from" || a.starts_with("--from="))
+    })
+}
+
 async fn execute(cli: Cli) -> Result<Option<Value>> {
     let explicit_dir = cli.data_dir.is_some();
     let dir = cli.data_dir.unwrap_or_else(|| {
@@ -986,6 +1046,18 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".harnessmesh")
     });
+    if let Commands::Report {
+        from: Some(from),
+        payload,
+        ..
+    } = &cli.command
+    {
+        // A hook: whatever happens, the agent goes on.
+        if let Some(hook) = report::Hook::parse(from) {
+            report::hook(&dir, hook, payload.as_deref()).await;
+        }
+        return Ok(None);
+    }
     if dir
         .components()
         .next()
@@ -1020,6 +1092,50 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
         )?;
         let installed = hmesh_runtime::agent_install::install(&instance.dir, kind).await?;
         return Ok(Some(serde_json::to_value(installed)?));
+    }
+    if let Commands::Report {
+        state,
+        summary,
+        title,
+        prompt,
+        thread,
+        client,
+        agent,
+        folder,
+        links,
+        payload,
+        ..
+    } = &cli.command
+    {
+        if payload.is_some() {
+            return Err(MeshError::input("pass the words with --summary").into());
+        }
+        let state: ProgressState = serde_json::from_value(json!(state))?;
+        let folder = match folder {
+            Some(folder) => folder.clone(),
+            None => std::env::current_dir()?,
+        };
+        let request = ProgressReport {
+            thread: thread.clone(),
+            client: client.as_deref().map(progress_client),
+            agent: agent.clone(),
+            folder: Some(report::folder(&folder)),
+            title: title.clone(),
+            prompt: prompt.clone(),
+            state,
+            summary: summary.clone(),
+            links: links
+                .iter()
+                .map(|l| report::link(l))
+                .collect::<hmesh_core::Result<_>>()?,
+            session: report::current_session(),
+        };
+        let thread = report::send(&dir, &request).await?;
+        return Ok(Some(json!({
+            "thread_id":thread.thread_id,
+            "state":thread.state,
+            "summary":thread.summary,
+        })));
     }
     if let Commands::Mcp { session } = &cli.command {
         // stdout carries only MCP frames from here on.

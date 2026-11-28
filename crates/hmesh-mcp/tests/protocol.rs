@@ -9,6 +9,9 @@ impl Backend for Mock {
         Box::pin(async move {
             match call {
                 ToolCall::Agents(_) => Ok(json!({"agents":[]})),
+                ToolCall::Report(report) => Ok(
+                    json!({"client":report.client,"agent":report.agent,"state":report.state,"summary":report.summary}),
+                ),
                 _ => Err(MeshError::new(
                     ErrorCode::PermissionDenied,
                     "fixture denied",
@@ -57,7 +60,8 @@ async fn handshake_tool_list_notifications_and_errors_follow_mcp_boundaries() {
             "mesh_wait",
             "mesh_get_session",
             "mesh_cancel",
-            "mesh_close"
+            "mesh_close",
+            "mesh_report"
         ]
     );
     assert!(
@@ -100,6 +104,44 @@ async fn handshake_tool_list_notifications_and_errors_follow_mcp_boundaries() {
             .await
             .is_none()
     );
+}
+/// The client says who it is once, at initialize; a report cannot claim
+/// another name.
+#[tokio::test]
+async fn reports_carry_the_clients_own_name() {
+    let mut server = Protocol::new(Mock);
+    server
+        .handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"1"}}}))
+        .await
+        .unwrap();
+    let reply = server
+        .handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_report","arguments":{"state":"blocked","summary":"CI needs a token"}}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["result"]["structuredContent"],
+        json!({"client":"codex","agent":"Codex","state":"blocked","summary":"CI needs a token"})
+    );
+    let claimed = server
+        .handle(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_report","arguments":{"state":"done","summary":"x","client":"claude-code"}}}))
+        .await
+        .unwrap();
+    assert_eq!(claimed["error"]["code"], -32602);
+}
+#[test]
+fn reports_are_bounded() {
+    let ok = json!({"state":"done","summary":"Fixed the build"});
+    assert!(parse_call("mesh_report", ok).is_ok());
+    for bad in [
+        json!({"state":"closed","summary":"x"}),
+        json!({"state":"paused","summary":"x"}),
+        json!({"state":"done","summary":"  "}),
+        json!({"state":"done","summary":"x".repeat(9000)}),
+        json!({"state":"done","summary":"x","links":vec![json!({"label":"a","url":"https://a"}); 5]}),
+        json!({"state":"done","summary":"x","session":Uuid::new_v4()}),
+    ] {
+        assert!(parse_call("mesh_report", bad.clone()).is_err(), "{bad}");
+    }
 }
 #[tokio::test]
 async fn older_client_protocol_versions_are_echoed_and_unknown_ones_get_the_latest() {

@@ -406,11 +406,13 @@ pub fn report(
             .and_then(|n| n.to_str())
             .map(|n| clean(&secrets, n, MAX_PROGRESS_NAME_CHARS))
     });
-    let agent = report
+    let named = report
         .agent
         .as_deref()
         .map(|a| clean(&secrets, a, MAX_PROGRESS_NAME_CHARS))
-        .filter(|a| !a.is_empty())
+        .filter(|a| !a.is_empty());
+    let agent = named
+        .clone()
         .or_else(|| client.clone())
         .unwrap_or_else(|| "Agent".into());
     let mut thread = existing.clone().unwrap_or_else(|| ProgressThread {
@@ -431,7 +433,10 @@ pub fn report(
         updated_at: at,
         history: vec![],
     });
-    thread.agent = agent;
+    // A report without a name keeps the one the thread has.
+    if let Some(named) = named {
+        thread.agent = named;
+    }
     if client.is_some() {
         thread.client = client;
     }
@@ -446,11 +451,11 @@ pub fn report(
     {
         thread.title = title;
     }
-    if prompt.is_some() {
-        thread.detail.prompt = prompt.clone();
-        if report.title.is_none() && report.state == ProgressState::Working {
-            // A new turn is what the work is now about.
-            thread.title = prompt.clone().unwrap_or_default();
+    if let Some(prompt) = &prompt {
+        thread.detail.prompt = Some(prompt.clone());
+        if report.title.is_none() {
+            // The turn it reports on is what the work is now about.
+            thread.title = prompt.clone();
         }
     }
     if thread.title.is_empty() {
@@ -650,7 +655,8 @@ async fn owner_report(
     Json(body): Json<ProgressReport>,
 ) -> ApiResult<ProgressThread> {
     s.owner(&headers, &c)?;
-    Ok(Json(report(&s, body, None)?))
+    let session = body.session;
+    Ok(Json(report(&s, body, session)?))
 }
 
 /// What a paired computer may see: pairing is enough, as for agents.

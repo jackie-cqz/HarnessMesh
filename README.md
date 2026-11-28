@@ -200,7 +200,7 @@ args = ["mcp"]
 tool_timeout_sec = 660
 ```
 
-On a computer set up with `hmesh setup`, the MCP server starts the daemon when it is not running. The six tools and their limits are described in [MCP](docs/mcp.md).
+On a computer set up with `hmesh setup`, the MCP server starts the daemon when it is not running. The seven tools and their limits are described in [MCP](docs/mcp.md).
 
 ## Security in brief
 
