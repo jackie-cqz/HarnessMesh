@@ -12,6 +12,7 @@ mod pairing;
 pub mod passcode;
 mod preflight;
 mod progress;
+pub use progress::peer_status as progress_peer_status;
 mod relay;
 mod relays;
 mod service_test;

@@ -2819,14 +2819,20 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
     );
     assert_eq!(thread.detail.failed_steps, 2);
     assert_eq!(thread.detail.turns, Some(1));
-    // It was at work before it was done.
+    // It was at work before it was done: kept with the thread, though the
+    // board leaves history out.
+    assert!(thread.history.is_empty());
+    let kept = Store::open(&a.dir.join("state.sqlite3"))
+        .unwrap()
+        .progress_thread(&thread.thread_id)
+        .unwrap()
+        .unwrap();
     assert!(
-        thread
-            .history
+        kept.history
             .iter()
             .any(|e| e.state == ProgressState::Working && e.summary == "正在处理：fixture:stream"),
         "{:?}",
-        thread.history
+        kept.history
     );
 
     // Waiting for a permission, then done once answered.
@@ -2869,6 +2875,20 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
         t.state == ProgressState::Closed
     })
     .await;
+    let _: Value = owner
+        .post(
+            &format!("/local/sessions/{}/mark", crashed.session_id),
+            &json!({"hidden":true}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        board(&owner)
+            .await
+            .threads
+            .iter()
+            .all(|t| t.session_id != Some(crashed.session_id))
+    );
 
     // A key this computer knows never stays in a report, even cut in two by
     // the title's length limit.
@@ -3033,6 +3053,65 @@ async fn paired_computers_see_each_others_progress_and_strangers_do_not() {
         .find(|p| p.node_id == b.card.node_id)
         .unwrap();
     assert_eq!(peer.status, "ok");
+    assert_eq!(seen.omitted, 0);
+
+    // A session hidden on node-b is not shown to node-a.
+    let _: Value = owner_b
+        .post(
+            &format!("/local/sessions/{}/mark", on_b.session_id),
+            &json!({"hidden":true}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        board(&owner_a)
+            .await
+            .threads
+            .iter()
+            .all(|t| t.session_id != Some(on_b.session_id))
+    );
+
+    // Many long lines on node-b still reach node-a: the most current that
+    // fit in one reply, and the board says how many were left out.
+    for i in 0..300 {
+        let _: ProgressThread = owner_b
+            .post(
+                "/local/progress",
+                &json!({"thread":format!("long-{i}"),"client":"客户端".repeat(21),"agent":"代理".repeat(32),
+                    "folder":format!("/srv/{}{i:03}", "项目".repeat(30)),"prompt":"问题".repeat(80),
+                    "state":"working","title":"标题".repeat(80),"summary":"进展".repeat(200),
+                    "links":(0..4).map(|n| json!({"label":"链接".repeat(20),"url":format!("https://example.com/{n}/{}", "x".repeat(480))})).collect::<Vec<_>>()}),
+            )
+            .await
+            .unwrap();
+    }
+    let seen = board(&owner_a).await;
+    let peer = seen
+        .peers
+        .iter()
+        .find(|p| p.node_id == b.card.node_id)
+        .unwrap();
+    assert_eq!(peer.status, "ok", "{peer:?}");
+    let long = seen
+        .threads
+        .iter()
+        .filter(|t| t.thread_id.starts_with("report:long-"))
+        .count();
+    assert!(long > 20 && long < 300, "{long}");
+    assert!(seen.omitted > 0);
+    assert!(serde_json::to_vec(&seen).unwrap().len() < 1024 * 1024);
+
+    // A computer whose HarnessMesh has no progress yet answers an unknown
+    // route the way every daemon does: told apart from one out of reach.
+    let unknown = owner_b
+        .get::<Value>("/hmesh/v1/progress-from-a-later-version")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        hmesh_daemon::progress_peer_status(&unknown),
+        "unsupported",
+        "{unknown:?}"
+    );
     // A computer it is not paired with reads nothing.
     let as_c = hmesh_transport::Client::new(
         &Instance::load(&c.dir).unwrap(),

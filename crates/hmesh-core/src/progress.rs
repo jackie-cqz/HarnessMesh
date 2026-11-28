@@ -169,12 +169,25 @@ pub struct PeerProgress {
     pub message: Option<String>,
 }
 
+/// What one computer hands a paired one: its most current threads, and how
+/// many more it has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressShare {
+    pub threads: Vec<ProgressThread>,
+    #[serde(default)]
+    pub omitted: usize,
+}
+
 /// Every thread this computer can see: its own and its paired computers'.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressBoard {
     pub node_id: Uuid,
+    /// Without their history: the board shows where things stand now.
     pub threads: Vec<ProgressThread>,
     pub peers: Vec<PeerProgress>,
+    /// Threads left out to keep the board within what one reply may carry.
+    #[serde(default)]
+    pub omitted: usize,
     pub observed_at: i64,
 }
 

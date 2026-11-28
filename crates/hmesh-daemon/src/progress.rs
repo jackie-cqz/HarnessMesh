@@ -18,6 +18,11 @@ use uuid::Uuid;
 
 /// Threads one board shows from each computer.
 const BOARD_THREADS: usize = 200;
+/// Bytes of threads this computer hands a paired one: well under the 1 MiB
+/// one reply may carry.
+const SHARED_BYTES: usize = 384 * 1024;
+/// Bytes of threads one board carries, every computer's together.
+const BOARD_BYTES: usize = 768 * 1024;
 /// How long a paired computer has to answer.
 const PEER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 /// Events of a finished turn read for its digest.
@@ -46,6 +51,7 @@ pub fn turn_started(s: &AppState, id: Uuid, prompt: &str) {
             ..ProgressDetail::default()
         };
         thread.reported = None;
+        thread.links.clear();
     });
 }
 
@@ -492,6 +498,47 @@ fn own_threads(s: &AppState) -> Result<Vec<ProgressThread>> {
         .collect())
 }
 
+/// Threads as they leave this computer, without their history: the most
+/// current that fit in `budget` bytes, open work before closed sessions and
+/// newest first. Also says how many were left out.
+fn fitting(mut threads: Vec<ProgressThread>, budget: usize) -> (Vec<ProgressThread>, usize) {
+    threads.sort_by(|a, b| {
+        (a.state == ProgressState::Closed)
+            .cmp(&(b.state == ProgressState::Closed))
+            .then(b.updated_at.cmp(&a.updated_at))
+            .then(a.thread_id.cmp(&b.thread_id))
+    });
+    let mut left = budget;
+    let mut kept = vec![];
+    let mut omitted = 0;
+    for mut thread in threads {
+        thread.history.clear();
+        let size = serde_json::to_vec(&thread).map_or(usize::MAX, |b| b.len() + 1);
+        if size <= left {
+            left -= size;
+            kept.push(thread);
+        } else {
+            omitted += 1;
+        }
+    }
+    (kept, omitted)
+}
+
+/// Why a paired computer's threads could not be read. A version without
+/// progress has no such route: it answers that the request does not match
+/// a route (an unknown GET has no body to be wrong), or a bare 404, or in a
+/// shape this one does not know. Anything else is not reaching it.
+pub fn peer_status(error: &MeshError) -> &'static str {
+    match error.code {
+        ErrorCode::UnsupportedVersion => "unsupported",
+        ErrorCode::InvalidInput if error.message.contains("does not match the route contract") => {
+            "unsupported"
+        }
+        ErrorCode::PeerUnreachable if error.message.contains("HTTP 404") => "unsupported",
+        _ => "unreachable",
+    }
+}
+
 /// The owner's board: this computer's threads and every paired computer's.
 async fn board(
     State(s): State<AppState>,
@@ -499,15 +546,18 @@ async fn board(
     headers: HeaderMap,
 ) -> ApiResult<ProgressBoard> {
     s.owner(&headers, &c)?;
-    let mut threads = own_threads(&s)?;
-    let mut peers = vec![];
-    let mut lookups = tokio::task::JoinSet::new();
-    for peer in s
+    let trusted: Vec<_> = s
         .store
         .peers()?
         .into_iter()
         .filter(|p| p.status == "trusted")
-    {
+        .collect();
+    // Each computer gets an equal part of what one board may carry.
+    let share = BOARD_BYTES / (1 + trusted.iter().filter(|p| s.reaches(p)).count());
+    let (mut threads, mut omitted) = fitting(own_threads(&s)?, share);
+    let mut peers = vec![];
+    let mut lookups = tokio::task::JoinSet::new();
+    for peer in trusted {
         let name = peer.card.display_name.clone();
         let node = peer.card.node_id;
         if !s.reaches(&peer) {
@@ -524,7 +574,7 @@ async fn board(
             let fetched = match client {
                 Ok(client) => match tokio::time::timeout(
                     PEER_DEADLINE,
-                    client.get::<Vec<ProgressThread>>("/hmesh/v1/progress"),
+                    client.get::<ProgressShare>("/hmesh/v1/progress"),
                 )
                 .await
                 {
@@ -544,14 +594,20 @@ async fn board(
             continue;
         };
         match fetched {
-            Ok(theirs) => {
+            Ok(shared) => {
                 // A computer speaks for itself only.
-                threads.extend(
-                    theirs
+                omitted += shared.omitted;
+                let (theirs, left_out) = fitting(
+                    shared
+                        .threads
                         .into_iter()
                         .filter(|t| t.node_id == node)
-                        .take(BOARD_THREADS),
+                        .take(BOARD_THREADS)
+                        .collect(),
+                    share,
                 );
+                threads.extend(theirs);
+                omitted += left_out;
                 peers.push(PeerProgress {
                     node_id: node,
                     name,
@@ -560,18 +616,12 @@ async fn board(
                 });
             }
             Err(error) => {
-                // An earlier version has no progress to share.
-                let unsupported = error.message.contains("HTTP 404");
+                let status = peer_status(&error);
                 peers.push(PeerProgress {
                     node_id: node,
                     name,
-                    status: if unsupported {
-                        "unsupported"
-                    } else {
-                        "unreachable"
-                    }
-                    .into(),
-                    message: (!unsupported).then_some(error.message),
+                    status: status.into(),
+                    message: (status == "unreachable").then_some(error.message),
                 });
             }
         }
@@ -586,6 +636,7 @@ async fn board(
         node_id: s.instance.card.node_id,
         threads,
         peers,
+        omitted,
         observed_at: now(),
     }))
 }
@@ -605,13 +656,108 @@ async fn peer_threads(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
-) -> ApiResult<Vec<ProgressThread>> {
+) -> ApiResult<ProgressShare> {
     s.actor(&headers, &c)?;
-    Ok(Json(own_threads(&s)?))
+    let (threads, omitted) = fitting(own_threads(&s)?, SHARED_BYTES);
+    Ok(Json(ProgressShare { threads, omitted }))
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/local/progress", get(board).post(owner_report))
         .route("/hmesh/v1/progress", get(peer_threads))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: &str, state: ProgressState, updated_at: i64, words: usize) -> ProgressThread {
+        ProgressThread {
+            thread_id: id.into(),
+            node_id: Uuid::nil(),
+            source: ProgressSource::Report,
+            agent: "a".into(),
+            client: None,
+            session_id: None,
+            project: None,
+            title: id.into(),
+            state,
+            summary: "字".repeat(words),
+            detail: ProgressDetail::default(),
+            links: vec![],
+            reported: None,
+            created_at: 0,
+            updated_at,
+            history: vec![ProgressEntry {
+                at: 0,
+                state,
+                summary: "旧".repeat(400),
+            }],
+        }
+    }
+
+    #[test]
+    fn what_leaves_a_computer_fits_one_reply_with_current_work_first() {
+        let threads = (0..400)
+            .map(|i| {
+                let state = if i % 4 == 0 {
+                    ProgressState::Closed
+                } else {
+                    ProgressState::Working
+                };
+                thread(&format!("t{i:03}"), state, i, 400)
+            })
+            .collect::<Vec<_>>();
+        let (kept, omitted) = fitting(threads, SHARED_BYTES);
+        assert_eq!(kept.len() + omitted, 400);
+        assert!(omitted > 0);
+        assert!(serde_json::to_vec(&kept).unwrap().len() <= SHARED_BYTES);
+        assert!(kept.iter().all(|t| t.history.is_empty()));
+        // Open work first, newest first; closed sessions only after it.
+        assert!(kept.iter().all(|t| t.state == ProgressState::Working));
+        assert_eq!(kept[0].thread_id, "t399");
+        assert!(kept.windows(2).all(|w| w[0].updated_at > w[1].updated_at));
+    }
+
+    #[test]
+    fn an_older_computer_is_told_apart_from_one_out_of_reach() {
+        let status = |code, message: &str| peer_status(&MeshError::new(code, message));
+        assert_eq!(
+            status(
+                ErrorCode::InvalidInput,
+                "request does not match the route contract or body limit"
+            ),
+            "unsupported"
+        );
+        assert_eq!(
+            status(
+                ErrorCode::PeerUnreachable,
+                "peer returned HTTP 404 Not Found"
+            ),
+            "unsupported"
+        );
+        assert_eq!(
+            status(
+                ErrorCode::UnsupportedVersion,
+                "peer response does not match the expected contract"
+            ),
+            "unsupported"
+        );
+        assert_eq!(
+            status(
+                ErrorCode::PeerUnreachable,
+                "did not answer within 3 seconds"
+            ),
+            "unreachable"
+        );
+        assert_eq!(
+            status(ErrorCode::InvalidInput, "invalid node"),
+            "unreachable"
+        );
+        assert_eq!(
+            status(ErrorCode::PermissionDenied, "peer is not trusted"),
+            "unreachable"
+        );
+    }
 }
