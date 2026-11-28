@@ -38,7 +38,8 @@ pub fn turn_started(s: &AppState, id: Uuid, prompt: &str) {
     let Ok(record) = s.store.session(id) else {
         return;
     };
-    let prompt = first_line(prompt);
+    let secrets = crate::sessions::agent_secrets(s, record.agent_id);
+    let prompt = clean(&secrets, first_line_text(prompt), MAX_PROGRESS_TITLE_CHARS);
     let _ = update_session(s, &record, |thread| {
         thread.detail = ProgressDetail {
             prompt: (!prompt.is_empty()).then_some(prompt),
@@ -60,11 +61,13 @@ pub fn turn_finished(s: &AppState, id: Uuid) {
     });
 }
 
+/// The first line with words on it, uncut: cut only after secrets are
+/// taken out, so no part of one is left behind.
+fn first_line_text(text: &str) -> &str {
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+}
 fn first_line(text: &str) -> String {
-    progress_text(
-        text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""),
-        MAX_PROGRESS_TITLE_CHARS,
-    )
+    progress_text(first_line_text(text), MAX_PROGRESS_TITLE_CHARS)
 }
 
 /// What the person sees for a session, from its record.
@@ -155,7 +158,8 @@ fn update_session(
     });
     thread.agent = progress_text(&record.agent_name, MAX_PROGRESS_NAME_CHARS);
     thread.project = Some(progress_text(&project, MAX_PROGRESS_NAME_CHARS));
-    thread.title = first_line(&title);
+    let secrets = crate::sessions::agent_secrets(s, record.agent_id);
+    thread.title = clean(&secrets, first_line_text(&title), MAX_PROGRESS_TITLE_CHARS);
     change(&mut thread);
     thread.detail.turns = Some(record.turns);
     let (state, summary) = session_state(record, &thread.detail);
@@ -340,7 +344,7 @@ pub fn report(
     let prompt = report
         .prompt
         .as_deref()
-        .map(|p| clean(&secrets, &first_line(p), MAX_PROGRESS_TITLE_CHARS))
+        .map(|p| clean(&secrets, first_line_text(p), MAX_PROGRESS_TITLE_CHARS))
         .filter(|p| !p.is_empty());
     let links: Vec<ProgressLink> = report
         .links
@@ -430,7 +434,7 @@ pub fn report(
     if let Some(title) = report
         .title
         .as_deref()
-        .map(|t| clean(&secrets, &first_line(t), MAX_PROGRESS_TITLE_CHARS))
+        .map(|t| clean(&secrets, first_line_text(t), MAX_PROGRESS_TITLE_CHARS))
         .filter(|t| !t.is_empty())
     {
         thread.title = title;

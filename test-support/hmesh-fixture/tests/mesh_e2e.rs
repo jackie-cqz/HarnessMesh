@@ -2870,6 +2870,31 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
     })
     .await;
 
+    // A key this computer knows never stays in a report, even cut in two by
+    // the title's length limit.
+    let keeper = register_as(&a, &root.path().join("keeper"), "keeper", "opencode", &[]);
+    let key = "sk-fake-progress-0123456789abcdef";
+    set_service(
+        &owner,
+        keeper,
+        json!({"mode":"custom","base_url":"http://127.0.0.1:9/v1","api_key":key,"models":["m-one"]}),
+    )
+    .await;
+    let leaky: ProgressThread = owner
+        .post(
+            "/local/progress",
+            &json!({"client":"leaky","folder":"/x/leaky","state":"blocked",
+                "title":format!("{}{key}", "t".repeat(MAX_PROGRESS_TITLE_CHARS - 20)),
+                "prompt":format!("use {key} please"),
+                "summary":format!("The gateway refused {key}."),
+                "links":[{"label":key,"url":format!("https://example.com/?k={key}")}]}),
+        )
+        .await
+        .unwrap();
+    let shown = serde_json::to_string(&leaky).unwrap();
+    assert!(!shown.contains(&key[..12]), "{shown}");
+    assert_eq!(leaky.summary, "The gateway refused [REDACTED].");
+
     // An agent's own report, grouped by its client and folder.
     let reported: ProgressThread = owner
         .post(
