@@ -16,7 +16,7 @@ for (let i = 2; i < process.argv.length; i++) {
   if (valued.has(flag) && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) flags.set(flag, process.argv[++i]);
   else if (flag === '--skip-build') flags.set(flag, true);
   else if (flag === '--help') {
-    console.log('node scripts/start-tailnet.mjs [--root ABSOLUTE_DIR] [--port 39880] [--name NODE_NAME] [--project ABSOLUTE_DIR] [--agents opencode,claude-code,codex,pi,dsh] [--tailscale-executable ABSOLUTE_PATH] [--skip-build]\nRegisters every ACP agent already installed on this computer (or the ones --agents lists). Nothing is installed and no model is called.');
+    console.log('node scripts/start-tailnet.mjs [--root ABSOLUTE_DIR] [--port 39880] [--name NODE_NAME] [--project ABSOLUTE_DIR] [--agents KIND[,KIND...]] [--tailscale-executable ABSOLUTE_PATH] [--skip-build]\nRegisters every ACP agent already installed on this computer (or the ones --agents lists). See hmesh agent catalog for available kinds. Nothing is installed and no model is called.');
     process.exit(0);
   } else throw new Error(`Unknown option or missing value: ${flag}`);
 }

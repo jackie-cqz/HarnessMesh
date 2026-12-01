@@ -4,7 +4,7 @@
 
 > **早期实验阶段（0.0.x）。** 主要在 Mac 真机上测过，Linux 和 Windows 只测了一部分。请只配对你自己的电脑；详见[状态](#状态)和 [SECURITY.md](SECURITY.md)。
 
-在一个地方使用你所有电脑上的编程 Agent。HarnessMesh 通过 [Agent Client Protocol](https://agentclientprotocol.com)（ACP）连接 OpenCode、Claude Code、Codex、Pi 和 DeepSeek Harness 等 Agent：在本机的网页面板里，不管 Agent 在哪台电脑上，都能直接和它对话；Agent 之间也能通过内置的 MCP 服务器跨电脑互相派活。
+在一个地方使用你所有电脑上的编程 Agent。HarnessMesh 通过 [Agent Client Protocol](https://agentclientprotocol.com)（ACP）连接 OpenCode、Claude Code、Codex、Pi、DeepSeek Harness 和 Hermes Agent。无论 Agent 在哪台电脑上，你都能在本机网页面板里和它对话。Agent 之间也能通过内置的 MCP 服务器跨电脑互相派活。
 
 ![studio 上的 backend（Pi Agent）展示了登录修复和 laptop 返回的审查意见。](docs/images/session.png)
 
@@ -59,7 +59,7 @@
 flowchart LR
   subgraph A["你的电脑"]
     panel["浏览器里的面板<br/>只监听 127.0.0.1"] --> d1["hmesh daemon"]
-    d1 <-->|ACP| a1["OpenCode · Claude Code<br/>Codex · Pi · DSH"]
+    d1 <-->|ACP| a1["OpenCode · Claude Code<br/>Codex · Pi · DSH · Hermes"]
     a1 -.->|"MCP：mesh_send"| d1
   end
   subgraph B["配对的电脑"]
@@ -140,7 +140,10 @@ cargo build --release --locked -p hmesh-cli
 | Codex | `codex-acp` | `npm install -g @agentclientprotocol/codex-acp` |
 | Pi | `pi-acp` | `npm install -g pi-acp` |
 | DeepSeek Harness | `dsh --profile acp` | `npm install -g @deepseek-ai/dsh@0.2.2-rc.5` (Node.js 24.9+) |
+| Hermes Agent | `hermes acp`（Windows 使用 `hermes.exe acp`） | [官方安装指南（macOS、Linux、原生 Windows）](https://hermes-agent.nousresearch.com/docs/getting-started/installation) |
 | 其他 ACP Agent | 你填写的命令和参数 | — |
+
+在运行 Hermes 的电脑上，用 `hermes model` 配置服务商和模型，再运行 `hermes acp --check`，检查通过后即可登记 Agent。如果提示缺少 ACP 依赖，按官方指南为当前安装补上 `acp` 扩展依赖。[Hermes ACP 指南](https://hermes-agent.nousresearch.com/docs/user-guide/features/acp)
 
 ### 配对电脑
 

@@ -216,7 +216,7 @@ enum Commands {
         /// Full: the project directory registered agents work in.
         #[arg(long)]
         project: Option<PathBuf>,
-        /// Full: register only these installed agents (opencode, claude-code, codex, pi, dsh).
+        /// Full: register only these installed agent kinds. See `hmesh agent catalog`.
         #[arg(long, value_delimiter = ',')]
         agents: Option<Vec<String>>,
     },
@@ -2563,7 +2563,12 @@ mod selection_tests {
             .iter()
             .map(|row| row["harness"].as_str().unwrap())
             .collect();
-        assert_eq!(missing, ["opencode", "claude-code", "codex", "pi", "dsh"]);
+        let detectable: Vec<_> = CATALOG
+            .iter()
+            .filter(|spec| spec.command.is_some())
+            .map(|spec| spec.kind)
+            .collect();
+        assert_eq!(missing, detectable);
     }
     #[test]
     fn names_never_choose_ambiguous_targets() {
