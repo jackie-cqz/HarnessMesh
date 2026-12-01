@@ -62,8 +62,10 @@ function reply(res, protocol, model) {
   }
 }
 
-const harnesses = process.argv.length>2 ? process.argv.slice(2) : ['opencode','pi','dsh'];
-assert(harnesses.every(h=>['opencode','pi','dsh'].includes(h)), 'Choose opencode, pi or dsh');
+const defaultHarnesses = ['opencode','pi','dsh'];
+const supportedHarnesses = [...defaultHarnesses,'kimi','minimax'];
+const harnesses = process.argv.length>2 ? process.argv.slice(2) : defaultHarnesses;
+assert(harnesses.every(h=>supportedHarnesses.includes(h)), 'Choose from '+supportedHarnesses.join(', '));
 const root = await mkdtemp(join(tmpdir(),'hmesh-provider-protocols-'));
 const project = join(root,'project'), nodeDir = join(root,'node');
 const env = {PATH:process.env.PATH, HOME:root, USERPROFILE:root, TMPDIR:tmpdir(),
@@ -94,6 +96,11 @@ const server = createServer(async(req,res)=>{
       route.listed=true;
       res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({data:[{id:route.model}]}));return;
     }
+    const tokenCountPath=route.protocol==='anthropic-messages'?'/v1/messages/count_tokens':'/v1/responses/input_tokens';
+    if (route.harness==='minimax' && req.method==='POST' && path===tokenCountPath) {
+      const count=route.protocol==='anthropic-messages'?{input_tokens:12}:{object:'response.input_tokens',input_tokens:12};
+      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(count));return;
+    }
     if (req.method!=='POST'||path!==protocols[route.protocol]) {
       route.problem='unexpected request '+req.method+' '+path;res.writeHead(404).end();return;
     }
@@ -122,11 +129,12 @@ try {
       await writeFile(cfg,agentConfig({node:name,harness,executable:agent.executable,project,projectId:'provider-test',catalog}));
       const card=await cli(['agent','register','--config',cfg]);
       assert.equal(card.probe.protocol_probe,'acp_initialize_passed');
-      const route={agent:card.agent_id,harness,protocol,model,key,prompts:0,listed:false,problem:null};
+      const alternate=(harness==='kimi'||harness==='minimax')&&index===0?'fixture-alternate':null;
+      const route={agent:card.agent_id,harness,protocol,model,defaultModel:model,alternate,key,prompts:0,listed:false,problem:null};
       routes.set(name,route);
       const url=base+'/'+name+(protocol==='anthropic-messages'?'':'/v1');
       const view=await cli(['agent','service',card.agent_id,'--mode','custom','--base-url',url,
-        '--protocol',protocol,'--default-model',model,'--api-key-stdin'],key+'\n');
+        '--protocol',protocol,'--default-model',model,...(alternate?['--model',alternate]:[]),'--api-key-stdin'],key+'\n');
       assert.equal(view.protocol,protocol);
       assert(!JSON.stringify(view).includes(key),'agent service returned a full key');
     }
@@ -135,6 +143,18 @@ try {
     await cli(['agent','service',route.agent,'--test']);
     assert(route.listed,name+' model list: '+(route.problem||'no request'));
     const {session_id}=await cli(['session','open','--agent',route.agent]);
+    if (route.harness==='kimi' || route.harness==='minimax') {
+      const menu=await cli(['session','commands',session_id]);
+      assert(menu.state==='ready' && menu.commands.length>0,name+' did not announce ACP commands');
+      if (route.alternate) {
+        const option=menu.config_options.find(o=>o.category==='model');
+        const choice=option?.choices.find(c=>c.value!==option.current && c.name.includes(route.alternate));
+        assert(choice,name+' did not offer the alternate model');
+        await cli(['session','config',session_id,option.id,choice.value]);
+        route.model=route.alternate;
+      }
+      assert.equal(route.prompts,0,name+' command discovery called the model');
+    }
     await cli(['session','send',session_id,'--message','Reply in one short sentence.']);
     await until(async()=>{
       assert(!route.problem,name+': '+route.problem);
@@ -146,6 +166,19 @@ try {
     },60,name+' did not finish');
     assert(route.prompts>0,name+' did not send inference to its own endpoint');
     await cli(['session','close',session_id]);
+    if (route.alternate) {
+      // A one-shot task starts with the registration default, even after
+      // a previous interactive session chose a different model.
+      route.model=route.defaultModel;
+      const before=route.prompts;
+      const task=await cli(['agent','verify',route.agent,'--allow-model','--prompt','Reply in one short sentence.']);
+      await until(async()=>{
+        const record=await cli(['task','show',task.task_id]);
+        assert(!record.error,name+' task failed: '+(record.error?.code||record.status));
+        return record.status==='SUCCEEDED';
+      },60,name+' task did not finish');
+      assert(route.prompts>before && !route.problem,name+' task missed its registered model');
+    }
     console.log(JSON.stringify({harness:route.harness,protocol:route.protocol,listed:true,authenticated:true,receivedReply:true}));
   }
 } finally {

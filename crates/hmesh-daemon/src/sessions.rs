@@ -1066,7 +1066,10 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
     .map_err(|e| MeshError::new(ErrorCode::AgentUnavailable, e.to_string()))?;
     // The owner's explicit default is reported when the agent refuses it; the
     // older informational `adapter.model` applies only when the agent offers it.
-    let default_model = match service.as_ref().and_then(|v| v.model_setting(card.harness)) {
+    let default_model = match service
+        .as_ref()
+        .and_then(|v| v.model_setting(config.agent.harness))
+    {
         Some(model) => Some((model, true)),
         None => config.adapter.model.clone().map(|model| (model, false)),
     };
@@ -1136,7 +1139,7 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
         usage_fresh: std::sync::atomic::AtomicBool::new(false),
         managed_models: service
             .as_ref()
-            .and_then(|svc| service::ManagedModels::from_service(svc, card.harness)),
+            .and_then(|svc| service::ManagedModels::from_service(svc, config.agent.harness)),
         startup_info: Mutex::new(None),
         open_tools: Mutex::new(HashMap::new()),
         turn: std::sync::atomic::AtomicU64::new(0),
@@ -3019,11 +3022,11 @@ fn service_view(
     agent: Uuid,
     protocols: bool,
 ) -> std::result::Result<AgentServiceView, ApiError> {
-    let (card, _) = s.store.agent(agent)?;
+    let (_, config) = s.store.agent(agent)?;
     let stored = service::load(&s.instance.dir, agent).map_err(crate::internal)?;
     let mut view = match stored {
-        Some(stored) => stored.view(agent, card.harness),
-        None => service::default_view(agent, card.harness),
+        Some(stored) => stored.view(agent, config.agent.harness),
+        None => service::default_view(agent, config.agent.harness),
     };
     view.own_login = service::load_own_login(&s.instance.dir, agent).map_err(crate::internal)?;
     if !protocols {
@@ -3087,9 +3090,9 @@ async fn owner_set_service(
 ) -> ApiResult<AgentServiceView> {
     s.owner(&headers, &c)?;
     let show_protocols = query.protocols || body.protocol.is_some() || body.key_variable.is_some();
-    let (card, config) = s.store.agent(agent)?;
+    let (_, config) = s.store.agent(agent)?;
     let existing = service::load(&s.instance.dir, agent).map_err(crate::internal)?;
-    let next = service::update(card.harness, existing.as_ref(), body)
+    let next = service::update(config.agent.harness, existing.as_ref(), body)
         .map_err(|e| ApiError(MeshError::input(e.to_string())))?;
     service::save(&s.instance.dir, agent, next.as_ref()).map_err(crate::internal)?;
     let configured = next
@@ -3097,7 +3100,7 @@ async fn owner_set_service(
         .is_some_and(|n| n.mode != MODE_AGENT_LOGIN || !n.env.is_empty());
     let default_model = next
         .as_ref()
-        .and_then(|n| n.default_model_value(card.harness))
+        .and_then(|n| n.default_model_value(config.agent.harness))
         .or(config.adapter.model);
     s.store.update_agent_card(agent, |card| {
         card.service_configured = configured;
@@ -3123,10 +3126,10 @@ async fn owner_test_service(
     Json(body): Json<TestAgentService>,
 ) -> ApiResult<ServiceTestResult> {
     s.owner(&headers, &c)?;
-    let (card, _) = s.store.agent(agent)?;
+    let (_, config) = s.store.agent(agent)?;
     let existing = service::load(&s.instance.dir, agent).map_err(crate::internal)?;
     let mode = body.mode.clone();
-    let target = service::test_target(card.harness, existing.as_ref(), body)
+    let target = service::test_target(config.agent.harness, existing.as_ref(), body)
         .map_err(|e| ApiError(MeshError::input(e.to_string())))?;
     let result = crate::service_test::run(target).await;
     let _ = s.store.audit(

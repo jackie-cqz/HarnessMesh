@@ -186,7 +186,7 @@ function agentCard(agent,node,retired=false) {
     actions.append(start);
   }
   if(node.local&&canWrite()){
-    if(!retired&&state.runtime?.capabilities?.agent_settings===true)actions.append(button('模型服务','button secondary',()=>openService(agent)));
+    if(!retired&&state.runtime?.capabilities?.agent_settings===true)actions.append(button('模型服务','button secondary',()=>openService(agent,product.kind)));
     actions.append(button(retired?'恢复 Agent':'退役 Agent','button secondary',()=>act('agents',agent.agent_id,retired?'restore':'retire',retired?'恢复 Agent？':'退役 Agent？',`${agent.name}
 ${retired?'恢复后需通过 CLI 显式重新验证模型；不会自动调用模型。':'有未结束任务时服务端会拒绝退役。历史任务会保留。'}`)));
   }

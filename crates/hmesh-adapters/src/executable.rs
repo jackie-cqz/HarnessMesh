@@ -67,13 +67,14 @@ fn resolve_with_node(
     } else {
         executable.to_path_buf()
     };
+    let mut installer_node = None;
     if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("ps1") {
         let parent = executable.parent().context("missing shim directory")?;
         let spec = kind.spec();
         let Some(current) = spec.shim_entry() else {
             bail!("configure the agent's real JS entry or native executable, not a shell shim")
         };
-        let relative = match spec.shim {
+        entry = match spec.shim {
             Some(Shim::Moved {
                 legacy,
                 legacy_marker,
@@ -83,14 +84,18 @@ fn resolve_with_node(
                 if shim.contains(legacy_marker)
                     || (!parent.join(&current).is_file() && !shim.contains(current_marker))
                 {
-                    legacy.to_owned()
+                    parent.join(legacy)
                 } else {
-                    current
+                    parent.join(current)
                 }
             }
-            _ => current,
+            Some(Shim::MiniMaxInstall) => {
+                let (root, node) = minimax_install(parent)?;
+                installer_node = node;
+                root.join(current)
+            }
+            _ => parent.join(current),
         };
-        entry = parent.join(relative);
         if !entry.is_file() {
             bail!("unsupported shell shim; configure the real JS entry or native executable");
         }
@@ -107,6 +112,13 @@ fn resolve_with_node(
                 );
             }
             node.to_owned()
+        } else if let Some(node) = installer_node {
+            if !node.is_file() {
+                bail!(
+                    "MiniMax Code's installed Node.js is missing; repair the MiniMax Code installation"
+                );
+            }
+            node
         } else {
             let paths = std::env::var_os("PATH").context("PATH unavailable for Node resolution")?;
             let node_name = if cfg!(windows) { "node.exe" } else { "node" };
@@ -131,6 +143,50 @@ fn resolve_with_node(
             entry,
         })
     }
+}
+
+/// The official Windows installer records npm next to its chosen node.exe.
+/// Resolve that runtime and the active release without executing a shell shim.
+fn minimax_install(dir: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    let receipt = dir.join("install.json");
+    if !receipt.is_file() {
+        // Ordinary global npm install.
+        return Ok((dir.to_owned(), None));
+    }
+    let contents =
+        std::fs::read_to_string(&receipt).context("read MiniMax Code install receipt")?;
+    let receipt: Value = serde_json::from_str(contents.trim_start_matches('\u{feff}'))
+        .context("invalid MiniMax Code install receipt")?;
+    if receipt["product"] != "minimax-code" {
+        return Ok((dir.to_owned(), None));
+    }
+    let npm = receipt["npmExecutable"]
+        .as_str()
+        .map(Path::new)
+        .filter(|p| {
+            p.is_absolute()
+                && p.file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("npm.cmd"))
+        })
+        .context("invalid npm path in MiniMax Code install receipt")?;
+    let root = match receipt["schemaVersion"].as_u64() {
+        Some(1) => dir.to_owned(),
+        Some(2) => {
+            let release = std::fs::read_to_string(dir.join("current"))
+                .context("read active MiniMax Code release")?;
+            let release = release.trim();
+            if !release.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !release
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                bail!("invalid MiniMax Code release name");
+            }
+            dir.join("releases").join(release)
+        }
+        _ => bail!("unsupported MiniMax Code install layout"),
+    };
+    Ok((root, Some(npm.with_file_name("node.exe"))))
 }
 
 /// How long an agent may take to answer `initialize` during registration.

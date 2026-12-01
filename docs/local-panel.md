@@ -46,7 +46,7 @@ CLI 可在已初始化的节点数据目录下运行 `hmesh agent install codex`
 - CLI 用 `hmesh session commands <会话 ID>` 查看原生命令和模型选项，用 `hmesh session command <会话 ID> compact` 执行原生命令。Pi 可附加 `--arguments '保留未完成事项'`。切换模型使用 `hmesh session config <会话 ID> model <选项值>`。
 - 开发时，在本机安装好 `pi`、`pi-acp` 和 `opencode` 后，运行 `npm run test:real-agent-commands` 可验证两个真实适配器。脚本使用临时配置和本机模型替身，核对自定义命令、模型切换、原生压缩，以及下一轮收到的摘要。
 - 「Agents」页每个本机 agent 有「模型服务」：用它自己的登录、API key 或自定义地址，以及默认模型和额外环境变量。key 只存在这台电脑上，保存后不再显示，只给末 4 位；配对电脑只看到「已配置」。CLI 对应 `hmesh agent service <agent> --mode … --api-key-stdin` 和 `hmesh session config <session> <setting> <value>`；额外变量用 `--env NAME`，值取自这条命令自己的同名环境变量，不出现在命令行和 shell 历史里（`--keep-env NAME` 保留已存的值，`--clear-env` 全部删除）。
-- Pi、OpenCode 和 DSH 的自定义地址支持模型列表（每行一个，最多 100 个）。可以填默认模型，也可以用列表第一项。CLI 使用可重复的 `--model NAME` 或 `--clear-models`。OpenCode 的自定义端点经本机 Daemon 转发，进程只收到转发令牌。
+- Pi、OpenCode、DSH、Kimi Code CLI 和 MiniMax Code 的自定义地址支持模型列表（每行一个，最多 100 个）。可以填默认模型，也可以用列表第一项。CLI 使用可重复的 `--model NAME` 或 `--clear-models`。OpenCode 的自定义端点经本机 Daemon 转发，进程只收到转发令牌。
 - 「测试连接」（CLI 加 `--test`）用弹窗里正在填的内容测试，key 没重新输入就用已存的：先问服务商要模型列表，不花 token，能列出来就可以一键填入「可切换的模型」（合起来超过 100 个时不提供一键填入，需要手动挑）；列不出来才用默认模型发一次很小的请求。有的服务列模型时不检查 key，所以「列出了 N 个模型」只说明地址能连上，key 是否有效要等第一轮对话或小请求才知道。自行登录的连接，以及 Pi、OpenCode 和通用 ACP 的单独 Key，在 Agent 内实际发消息验证。
 - 弹窗顶部会说明这个 agent **自己**配好了没有（打开弹窗时检测一次，也可以点「重新检测」；CLI 是 `hmesh agent service <agent> --check`）：比如「检测到 Claude 订阅（max 套餐），you@example.com」「已存的凭据：OpenCode (api)」「4 个服务商、29 个模型」，或者「没检测到它自己的登录」并提示怎么登录。配好了就不用在这里填 key；想让它单独用别的 key 或服务，直接选「单独给它一个 key」或「自定义地址」重新配置，选回「用它自己的登录」就恢复。Agents 页的卡片也会写「用它自己的登录（已配好）」或「单独配置」；配对电脑只看到配没配好，看不到登录方式和账号。
 - 「自定义地址」先选网关使用的接口协议。预设只展示提供该协议地址的服务商，也可以手填含端口的基础地址，例如 `http://127.0.0.1:8080/v1`。回环地址指运行 Agent 的那台电脑。CLI 使用 `--protocol openai-chat|anthropic-messages|openai-responses`，配合 `--base-url <地址>` 或 `--preset <id>`。
@@ -84,6 +84,8 @@ CLI 可在已初始化的节点数据目录下运行 `hmesh agent install codex`
 | DSH | DeepSeek 官方 API | OpenAI Chat Completions、OpenAI Responses、Anthropic Messages |
 | Pi | 选择 DeepSeek、OpenAI 或 Anthropic 的官方模型，填写 `服务商/模型`，如 `deepseek/deepseek-v4-pro` | 同上 |
 | OpenCode | OpenCode 官方服务 | 同上 |
+| Kimi Code CLI | Moonshot 国际站开放平台 API Key，填写该服务的模型 ID | OpenAI Chat Completions、OpenAI Responses、Anthropic Messages |
+| MiniMax Code | MiniMax 国际站 API，填写该服务的模型 ID | 同上 |
 | Claude Code | Anthropic | Anthropic Messages |
 | Codex | OpenAI | OpenAI Responses |
 | 其他 ACP Agent | 按其文档填写它读取 Key 的环境变量名，CLI 使用 `--key-variable NAME` | 地址及格式按该 Agent 自己的配置设置 |
@@ -91,6 +93,16 @@ CLI 可在已初始化的节点数据目录下运行 `hmesh agent install codex`
 协议由服务商的 API 决定。例如，同一个 DeepSeek 模型可能通过网关提供 Chat Completions，也可能提供 Anthropic Messages。模型名按网关登记的 ID 填写。
 
 Pi 的独立模型配置沿用本机的提示模板、技能、扩展和主题目录，以及相应的启用或排除设置。通过 Pi 软件包安装的资源仍由原安装管理。OpenCode 的官方 Key 模式可留空默认模型，也可以填写 `opencode/<模型 ID>`。
+
+## Kimi Code CLI 和 MiniMax Code
+
+在执行任务的电脑上安装官方 CLI。选「用它自己的登录」时，先在 `kimi` 内输入 `/login`，或运行 `mcode login` 登录 MiniMax（国际站使用 `mcode login --region global`）。选「自定义地址」时，为这个 Agent 填写服务地址、协议、Key 和模型 ID。Kimi Code 会员可以沿用 CLI 的登录；国内开放平台的 Key 请在「自定义地址」选择对应的国内站预设。[Kimi Code 安装指南](https://www.kimi.com/code/docs/kimi-code-cli/guides/getting-started.html) · [MiniMax Code 安装指南](https://github.com/MiniMax-AI/minimax-code#quick-start)
+
+在「Agents → 接入 Agent」选择对应产品，再选择项目并登记。HarnessMesh 会以 `kimi acp` 或 `mcode acp` 启动它。新会话中输入 `/` 即可查看这个项目里 Agent 公布的命令。当 Agent 通过 ACP 提供可选模型时，也可以在会话中切换模型。[Kimi ACP 文档](https://www.kimi.com/code/docs/kimi-code-cli/reference/kimi-acp.html) · [MiniMax ACP 命令](https://github.com/MiniMax-AI/minimax-code/blob/main/docs/tui-capabilities.md#acp-skill-commands)
+
+MiniMax Code 0.8.1 默认使用 `Auto` 权限模式。在会话设置中可将 `Permission mode` 切为 `Ask`。MiniMax 在这两种模式下都可能直接允许项目内的写入。它向客户端请求许可时，HarnessMesh 会转给该会话的审批人。
+
+开发时，安装好两款 CLI 后，可运行 `npm run test:provider-protocols -- kimi minimax`，用本机模型替身验证命令发现、模型切换、三种协议的鉴权与流式回复，以及一次性任务使用登记的默认模型。
 
 ## DeepSeek Harness（DSH）
 

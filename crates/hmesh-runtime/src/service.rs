@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+pub(crate) mod coding_cli;
 pub mod dsh;
 pub mod pi;
 mod routes;
@@ -276,7 +277,11 @@ fn endpoint(url: Option<String>) -> Result<String> {
 fn custom_catalog(harness: HarnessKind) -> bool {
     matches!(
         harness,
-        HarnessKind::Opencode | HarnessKind::Pi | HarnessKind::Dsh
+        HarnessKind::Opencode
+            | HarnessKind::Pi
+            | HarnessKind::Dsh
+            | HarnessKind::Kimi
+            | HarnessKind::Minimax
     )
 }
 
@@ -393,7 +398,10 @@ pub fn update(
     } else {
         None
     };
-    let key_variable = if harness == HarnessKind::Acp && mode == MODE_API_KEY {
+    let key_variable = if harness.family() == HarnessKind::Acp
+        && protocols_for(harness).is_empty()
+        && mode == MODE_API_KEY
+    {
         let name = request
             .key_variable
             .or_else(|| existing.and_then(|s| s.key_variable.clone()))
@@ -421,6 +429,12 @@ pub fn update(
         bail!(
             "choose a Pi default model as deepseek/<model>, openai/<model>, or anthropic/<model> for this key"
         );
+    }
+    if matches!(harness, HarnessKind::Kimi | HarnessKind::Minimax)
+        && mode == MODE_API_KEY
+        && default_model.is_none()
+    {
+        bail!("enter the model name for this provider key");
     }
     let mut service = AgentService {
         protocol,
@@ -577,7 +591,23 @@ impl AgentService {
             (MODE_AGENT_LOGIN, _) => vec![],
             (MODE_CUSTOM | MODE_API_KEY, HarnessKind::Dsh) => vec![set(dsh::KEY_VAR, key)],
             (MODE_CUSTOM | MODE_API_KEY, HarnessKind::Pi) => vec![set("HMESH_PI_API_KEY", key)],
-            (MODE_API_KEY, HarnessKind::Acp) => vec![set(
+            (MODE_CUSTOM | MODE_API_KEY, HarnessKind::Kimi | HarnessKind::Minimax) => {
+                let name = coding_cli::credential_variable(self, harness)?;
+                let mut changes = vec![set(&name, key)];
+                if harness == HarnessKind::Kimi {
+                    // A daemon-wide Kimi override must not replace the model or
+                    // attach headers from another account to this endpoint.
+                    changes.extend([
+                        unset("KIMI_CODE_HOME"),
+                        unset("KIMI_MODEL_NAME"),
+                        unset("KIMI_CODE_CUSTOM_HEADERS"),
+                    ]);
+                } else {
+                    changes.extend([unset("MINIMAX_DATA_DIR"), unset("MAVIS_DATA_DIR")]);
+                }
+                changes
+            }
+            (MODE_API_KEY, kind) if kind.family() == HarnessKind::Acp => vec![set(
                 self.key_variable
                     .as_deref()
                     .context("missing key variable")?,
@@ -702,6 +732,9 @@ impl AgentService {
             (MODE_CUSTOM, HarnessKind::Opencode | HarnessKind::Pi) => {
                 format!("{OPENCODE_PROVIDER}/{model}")
             }
+            (MODE_CUSTOM | MODE_API_KEY, HarnessKind::Kimi | HarnessKind::Minimax) => {
+                coding_cli::model_value(harness, &model)
+            }
             (MODE_CUSTOM, HarnessKind::Dsh) => serde_json::json!(["hmesh", model]).to_string(),
             (MODE_API_KEY, HarnessKind::Dsh) => {
                 serde_json::json!(["deepseek-official", model]).to_string()
@@ -804,6 +837,10 @@ pub fn test_target(
                     .or_else(|| existing.and_then(|s| s.protocol)),
             )?;
             (protocol, endpoint_for(request.base_url, protocol)?)
+        }
+        (_, HarnessKind::Kimi | HarnessKind::Minimax) => {
+            let (protocol, url) = coding_cli::official(harness);
+            (protocol, url.into())
         }
         (_, HarnessKind::Dsh) => (
             Protocol::Anthropic,

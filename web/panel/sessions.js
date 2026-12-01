@@ -536,12 +536,12 @@ const serviceModes={
   api_key:['单独给它一个 key','用你的 key 连它平常用的服务'],
   custom:['自定义地址','连你指定的模型服务，可以从预设里选'],
 };
-const service={agent:null,view:null,revision:0};
+const service={agent:null,kind:null,view:null,revision:0};
 const protocolNames={'openai-chat':'OpenAI Chat Completions','anthropic-messages':'Anthropic Messages','openai-responses':'OpenAI Responses'};
 // What the agent is set up with on its own, in words; the daemon learned it
 // from the agent's own report or status command, never its credential files.
 const dshSetupHint='可在 DSH 的「设置 → 模型」中配置账号，或在下方单独给这个 Agent 配置服务。';
-const ownLoginHint={'claude-code':'在终端运行 claude 并登录','codex':'在终端运行 codex login','opencode':'在终端运行 opencode auth login','pi':'在 pi 里用 /login'};
+const ownLoginHint={'claude-code':'在终端运行 claude 并登录','codex':'在终端运行 codex login','opencode':'在终端运行 opencode auth login','pi':'在 pi 里用 /login','kimi':'在执行端打开 kimi，输入 /login','minimax':'在执行端运行 mcode login'};
 function ownLoginText(own){
   if(!own)return '';
   const parts=[];
@@ -573,10 +573,12 @@ function showOwnLogin(own,checking=false){
     detail.textContent=`检测到 ${ownLoginText(own)}。${withModel}${tail}`;
   }else if(own?.state==='not_configured'){
     title.textContent='没检测到它自己的登录';
-    detail.textContent=service.agent?.harness==='dsh'?dshSetupHint:`${ownLoginHint[service.agent?.harness]?ownLoginHint[service.agent.harness]+'，':''}或者在下面单独给它一个 key。`;
+    detail.textContent=service.kind==='dsh'?dshSetupHint:`${ownLoginHint[service.kind]?ownLoginHint[service.kind]+'，':''}或者在下面单独给它一个 key。`;
   }else{
     title.textContent=own?'看不出它自己配没配好':'还没检测过它自己的配置';
-    detail.textContent=service.agent?.harness==='dsh'?`${withModel}${dshSetupHint}`:`${withModel}${own?'它没有报告自己的登录方式。':'点「重新检测」看看。'}`;
+    const fallback=own?'它没有报告自己的登录方式。':'点「重新检测」看看。';
+    const setupHint=service.kind==='dsh'?dshSetupHint:own&&ownLoginHint[service.kind];
+    detail.textContent=withModel+(setupHint||fallback);
   }
 }
 async function checkOwnLogin(){
@@ -611,26 +613,27 @@ function setKeySource(fromEnv){
 }
 function hintText(hint,empty){return hint?.set?`已设置${hint.last4?` · 末 4 位 ${hint.last4}`:''}，留空保持不变`:empty;}
 const SERVICE_MAX_MODELS=100;
-function serviceTakesList(mode){return mode==='custom'&&['opencode','pi','dsh'].includes(service.agent?.harness);}
-function serviceTestable(mode){return state.runtime?.capabilities?.agent_service_test===true&&mode!=='agent_login'&&!(mode==='api_key'&&['opencode','pi','acp'].includes(service.agent?.harness));}
+function serviceTakesList(mode){return mode==='custom'&&['opencode','pi','dsh','kimi','minimax'].includes(service.kind);}
+function serviceTestable(mode){return state.runtime?.capabilities?.agent_service_test===true&&mode!=='agent_login'&&!(mode==='api_key'&&['opencode','pi','acp'].includes(service.kind));}
 function setServiceMode(mode){
   $('#service-modes').dataset.mode=mode;
   for(const b of $('#service-modes').children)b.setAttribute('aria-checked',String(b.dataset.mode===mode));
   $('#service-url-label').hidden=mode!=='custom';
   $('#service-protocol-label').hidden=mode!=='custom'||!service.view?.protocols?.length;
   servicePresets();
-  const namedKey=mode==='api_key'&&service.agent.harness==='acp';
+  const namedKey=mode==='api_key'&&service.kind==='acp';
   $('#service-key-variable-label').hidden=!namedKey;$('#service-key-variable').required=namedKey;
   // Daemons from before environment keys get no such option.
   const envKeys=state.runtime?.capabilities?.agent_own_login===true;
   if(!envKeys)$('#service-key-from-env').checked=false;
   $('#service-key-source').hidden=mode==='agent_login'||!envKeys;setKeySource($('#service-key-from-env').checked);
   $('#service-url').required=mode==='custom';
-  const piKey=mode==='api_key'&&service.agent.harness==='pi';
-  $('#service-model').required=piKey;
-  $('#service-model').placeholder=piKey?'服务商/模型，例如 deepseek/deepseek-v4-pro':serviceTakesList(mode)?'不填就用下面第一个':mode==='custom'?'这个地址上的模型名':'不填就用 Agent 自己的默认';
+  const piKey=mode==='api_key'&&service.kind==='pi';
+  const providerKey=mode==='api_key'&&['kimi','minimax'].includes(service.kind);
+  $('#service-model').required=piKey||providerKey;
+  $('#service-model').placeholder=piKey?'服务商/模型，例如 deepseek/deepseek-v4-pro':providerKey?'填写服务商的模型 ID':serviceTakesList(mode)?'不填就用下面第一个':mode==='custom'?'这个地址上的模型名':'不填就用 Agent 自己的默认';
   $('#service-model-list-label').hidden=!serviceTakesList(mode);
-  $('#service-relay').hidden=!serviceTakesList(mode)||state.runtime?.capabilities?.agent_service_relay!==true;
+  $('#service-relay').hidden=mode!=='custom'||service.kind!=='opencode'||state.runtime?.capabilities?.agent_service_relay!==true;
   $('#service-test-row').hidden=!serviceTestable(mode);
   serviceDatalist(serviceModelSuggestions(mode));
   resetServiceTest();
@@ -640,7 +643,7 @@ function serviceModelList(){return [...new Set($('#service-model-list').value.sp
 function serviceModelSuggestions(mode){
   if(mode==='custom')return serviceModelList().map(value=>({value}));
   const choices=(service.agent.config_options||[]).find(o=>o.category==='model')?.choices||[];
-  if(mode==='api_key'&&service.agent.harness==='dsh'){
+  if(mode==='api_key'&&service.kind==='dsh'){
     return choices.flatMap(c=>{
       try{
         const route=JSON.parse(c.value);
@@ -649,8 +652,10 @@ function serviceModelSuggestions(mode){
       return [];
     });
   }
-  if(mode==='api_key'&&service.agent.harness==='pi')return choices.filter(c=>/^(deepseek|openai|anthropic)\//.test(c.value));
-  if(mode==='api_key'&&service.agent.harness==='opencode')return choices.filter(c=>c.value.startsWith('opencode/'));
+  if(mode==='api_key'&&service.kind==='pi')return choices.filter(c=>/^(deepseek|openai|anthropic)\//.test(c.value));
+  if(mode==='api_key'&&service.kind==='opencode')return choices.filter(c=>c.value.startsWith('opencode/'));
+  // These providers accept raw API model IDs. ACP picker values can be local aliases.
+  if(mode==='api_key'&&['kimi','minimax'].includes(service.kind))return [];
   return choices;
 }
 function serviceDatalist(names){
@@ -716,19 +721,22 @@ function serviceEnvRow(name='',hint=null){
   value.className='env-value';value.type='password';value.autocomplete='off';value.placeholder=hintText(hint,'值');value.setAttribute('aria-label','变量值');
   row.dataset.existing=name;row.append(key,value,remove);return row;
 }
-async function openService(agent){
+async function openService(agent,productKind){
   const dialog=Symbol();service.dialog=dialog;
   let v;
   try{v=unwrap(await api(`/agents/${agent.agent_id}/service`));}catch(e){if(service.dialog===dialog)toast(`读取模型服务失败：${e.message||e.code}`);return;}
   if(service.dialog!==dialog)return;
   service.agent=agent;service.view=v;
-  $('#service-title').textContent=`${agent.name} 的模型服务`;$('#service-subtitle').textContent=v.modes.length>1?String(agent.harness||''):`${agent.harness||''} · 用它自己的登录，这里可以设默认模型和额外环境变量`;
+  // New catalog entries share the ACP wire family. Keep generic key binding
+  // for products whose daemon has no dedicated provider settings.
+  service.kind=agent.harness==='acp'&&v.protocols?.length&&productKind?productKind:agent.harness;
+  $('#service-title').textContent=`${agent.name} 的模型服务`;$('#service-subtitle').textContent=v.modes.length>1?productName(productKind||agent.harness):`${productName(productKind||agent.harness)} · 用它自己的登录，这里可以设默认模型和额外环境变量`;
   // A type with only its own login has nothing to choose between.
   $('#service-modes').hidden=v.modes.length<2;
   $('#service-modes').replaceChildren(...v.modes.map(mode=>{
     const b=el('button','service-mode');b.type='button';b.dataset.mode=mode;b.setAttribute('role','radio');
-    const keyTarget={dsh:'用于 DeepSeek 官方服务',pi:'用于所选服务商的官方模型',codex:'用于 OpenAI 官方服务','claude-code':'用于 Anthropic 官方服务',opencode:'用于 OpenCode 官方服务',acp:'通过指定的变量交给这个 Agent'};
-    const description=mode==='api_key'?keyTarget[agent.harness]:null;
+    const keyTarget={dsh:'用于 DeepSeek 官方服务',pi:'用于所选服务商的官方模型',codex:'用于 OpenAI 官方服务','claude-code':'用于 Anthropic 官方服务',opencode:'用于 OpenCode 官方服务',kimi:'用于 Moonshot 国际站开放平台 API',minimax:'用于 MiniMax 国际站 API',acp:'通过指定的变量交给这个 Agent'};
+    const description=mode==='api_key'?keyTarget[service.kind]:null;
     b.append(el('strong','',serviceModes[mode]?.[0]||mode),el('span','',description||serviceModes[mode]?.[1]||''));
     b.addEventListener('click',()=>setServiceMode(mode));return b;
   }));
@@ -763,7 +771,7 @@ async function saveService(event){
     if(name)env[name]=value?value:(row.dataset.existing===name?null:'');
   }
   const body={...serviceConnection(mode),default_model:$('#service-model').value.trim()||null,models:serviceTakesList(mode)?serviceModelList():[],env};
-  if(mode==='api_key'&&service.agent.harness==='acp')body.key_variable=$('#service-key-variable').value.trim();
+  if(mode==='api_key'&&service.kind==='acp')body.key_variable=$('#service-key-variable').value.trim();
   $('#service-save').disabled=true;$('#service-message').textContent='';
   try{
     unwrap(await api(`/agents/${agent.agent_id}/service`,{method:'POST',body:JSON.stringify(body)}));

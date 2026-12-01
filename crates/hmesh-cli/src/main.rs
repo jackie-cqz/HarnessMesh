@@ -711,8 +711,8 @@ enum AgentCommand {
         /// Model new sessions start with; an empty value removes it.
         #[arg(long)]
         default_model: Option<String>,
-        /// For OpenCode, Pi or DSH on a custom endpoint: offer this model (repeatable;
-        /// the complete list). Without --model the stored list is kept.
+        /// Offer this model on a custom endpoint for agents with configurable
+        /// model lists. Repeat for each model. Omit to keep the stored list.
         #[arg(long = "model")]
         models: Vec<String>,
         /// Remove the model list, keeping only the default model.

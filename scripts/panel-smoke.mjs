@@ -50,7 +50,7 @@ async function checkProductArtwork(page, theme){
    assert((await image.getAttribute('class'))==='product-'+theme,'Wrong theme asset for '+kind);
   }
  }
- for(const kind of ['acp','hermes']){
+ for(const kind of ['acp','hermes','kimi','minimax']){
   const choice=choices.locator('label').filter({has:page.locator(`input[value="${kind}"]`)});
   assert(await choice.locator('[data-product="acp"] svg use[href="#i-terminal"]').count()===1,`Missing terminal icon for ${kind}`);
  }

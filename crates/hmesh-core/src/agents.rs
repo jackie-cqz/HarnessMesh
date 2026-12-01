@@ -13,10 +13,8 @@
 //! of each README (a test checks). Leave `wire` as `Acp`. Add `install` for a
 //! one-click install, `login` and `shim` only when the agent needs them.
 //!
-//! What a row cannot say stays code keyed by the agent's [`Wire`] kind: how
-//! its model-service settings are written, and the session-flow fixes for a
-//! particular agent. A row added later is [`Wire::Acp`] and gets the generic
-//! ACP behaviour there.
+//! Model-service configuration is local to each agent. Session handling can
+//! reuse the generic ACP flow independently of which providers a row supports.
 //!
 //! Other computers see an agent only as one of the six [`Wire`] kinds every
 //! HarnessMesh version accepts: older versions read agent cards strictly and
@@ -73,8 +71,7 @@ pub struct AgentSpec {
     pub shim: Option<Shim>,
     /// A read-only command of its own that tells whether it is logged in.
     pub login: Option<LoginCommand>,
-    /// Protocols its model-service settings can use. Only rows with a
-    /// [`Wire`] kind of their own have settings code, so only they list any.
+    /// Model service protocols supported by this agent's local launch configuration.
     pub protocols: &'static [Protocol],
     /// `hmesh setup` names it `<node>-<setup_name>`; the kind when `None`.
     pub setup_name: Option<&'static str>,
@@ -117,6 +114,9 @@ pub struct Needed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shim {
     At(&'static str),
+    /// MiniMax Code's Windows installer selects a release and Node runtime
+    /// from its local install receipt; its ordinary npm shim uses the package entry.
+    MiniMaxInstall,
     /// The package moved: the shim points at `legacy` when it names
     /// `legacy_marker`, or when the current entry is missing and the shim
     /// does not name `current_marker` either.
@@ -300,6 +300,29 @@ pub const HERMES: AgentSpec = AgentSpec {
     ..BLANK
 };
 
+pub const KIMI: AgentSpec = AgentSpec {
+    kind: "kimi",
+    label: "Kimi Code CLI",
+    command: Some("kimi"),
+    args: &["acp"],
+    package: Some("@moonshot-ai/kimi-code"),
+    entry: Some("dist/main.mjs"),
+    protocols: ALL_PROTOCOLS,
+    ..BLANK
+};
+
+pub const MINIMAX: AgentSpec = AgentSpec {
+    kind: "minimax",
+    label: "MiniMax Code",
+    command: Some("mcode"),
+    args: &["acp"],
+    package: Some("@minimax-ai/code"),
+    entry: Some("cli.js"),
+    shim: Some(Shim::MiniMaxInstall),
+    protocols: ALL_PROTOCOLS,
+    ..BLANK
+};
+
 /// Any other ACP agent: its registration gives the command and arguments.
 pub const OTHER_ACP: AgentSpec = AgentSpec {
     kind: "acp",
@@ -317,6 +340,8 @@ pub static CATALOG: &[&AgentSpec] = &[
     &PI,
     &DSH,
     &HERMES,
+    &KIMI,
+    &MINIMAX,
     &OTHER_ACP,
 ];
 
@@ -341,6 +366,10 @@ impl HarnessKind {
     pub const Pi: Self = Self(&PI);
     /// DeepSeek Harness's built-in `dsh --profile acp`.
     pub const Dsh: Self = Self(&DSH);
+    /// Kimi Code CLI's built-in `kimi acp`.
+    pub const Kimi: Self = Self(&KIMI);
+    /// MiniMax Code's built-in `mcode acp`.
+    pub const Minimax: Self = Self(&MINIMAX);
     /// Any other ACP agent; `adapter.args` gives its launch arguments.
     pub const Acp: Self = Self(&OTHER_ACP);
 
@@ -357,9 +386,8 @@ impl HarnessKind {
     pub fn wire(self) -> Wire {
         self.0.wire
     }
-    /// The original kind this agent shows as on other computers, whose
-    /// model-service settings and session handling it shares: itself for
-    /// the original six, `Acp` for a row added later.
+    /// The kind written on agent cards for other computers: itself for the
+    /// original six, `Acp` for a row added later.
     pub fn family(self) -> Self {
         match self.0.wire {
             Wire::Pi => Self::Pi,
@@ -568,13 +596,6 @@ mod tests {
             // The family is the row of the same wire kind, written as before.
             assert_eq!(kind.family().wire(), spec.wire);
             assert!(CATALOG.contains(&kind.family().spec()));
-            if kind.family() != kind {
-                assert!(
-                    spec.protocols.is_empty(),
-                    "{}: settings code exists only per wire kind",
-                    spec.kind
-                );
-            }
             if spec.install.is_some() {
                 assert!(
                     spec.command.is_some() && spec.package.is_some() && spec.entry.is_some(),
@@ -613,7 +634,7 @@ mod tests {
             assert_eq!(read.to_string(), *kind);
             assert_eq!(read.family(), read);
         }
-        assert!(serde_json::from_value::<HarnessKind>(serde_json::json!("kimi")).is_err());
+        assert!(serde_json::from_value::<HarnessKind>(serde_json::json!("unknown-agent")).is_err());
         assert!(serde_json::from_value::<HarnessKind>(serde_json::json!("Pi")).is_err());
     }
 
@@ -644,6 +665,14 @@ mod tests {
                     Some("node_modules/@deepseek-ai/dsh/lib/bin.js".into())
                 ),
                 ("hermes", None),
+                (
+                    "kimi",
+                    Some("node_modules/@moonshot-ai/kimi-code/dist/main.mjs".into())
+                ),
+                (
+                    "minimax",
+                    Some("node_modules/@minimax-ai/code/cli.js".into())
+                ),
                 ("acp", None),
             ]
         );
@@ -677,11 +706,13 @@ mod tests {
                 ("pi", &[][..]),
                 ("dsh", &["--profile", "acp"][..]),
                 ("hermes", &["acp"][..]),
+                ("kimi", &["acp"][..]),
+                ("minimax", &["acp"][..]),
                 ("acp", &[][..]),
             ]
         );
         let protocols: Vec<_> = CATALOG.iter().map(|spec| spec.protocols.len()).collect();
-        assert_eq!(protocols, [3, 1, 1, 3, 3, 0, 0]);
+        assert_eq!(protocols, [3, 1, 1, 3, 3, 0, 3, 3, 0]);
         assert_eq!(DSH.setup_name, Some("dsh-acp"));
         assert!(
             CATALOG

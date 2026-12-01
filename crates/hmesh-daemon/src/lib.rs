@@ -1383,7 +1383,7 @@ async fn update_agent(
     card.default_model = hmesh_runtime::service::load(&s.instance.dir, id)
         .ok()
         .flatten()
-        .and_then(|v| v.default_model_value(config.agent.harness.family()))
+        .and_then(|v| v.default_model_value(config.agent.harness))
         .or_else(|| config.adapter.model.clone());
     card.availability = "unverified".into();
     card.probe.authentication = "not_checked".into();
