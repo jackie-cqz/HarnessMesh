@@ -931,6 +931,20 @@ mod tests {
     };
 
     #[test]
+    #[cfg(windows)]
+    fn detects_the_native_hermes_launcher() {
+        let bin = tempfile::tempdir().unwrap();
+        let path = Some(bin.path().as_os_str().to_owned());
+        fs::write(bin.path().join("hermes.cmd"), "").unwrap();
+        assert!(agents::detect_on_path(CATALOG, path.clone()).is_empty());
+        let exe = bin.path().join("hermes.exe");
+        fs::write(&exe, "").unwrap();
+        let detected = agents::detect_on_path(CATALOG, path);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].executable, exe);
+    }
+
+    #[test]
     fn one_more_row_is_one_more_agent() {
         let catalog: Vec<&'static AgentSpec> = CATALOG.iter().copied().chain([&EXAMPLE]).collect();
         let example = HarnessKind::of(&EXAMPLE);
@@ -1021,10 +1035,9 @@ mod tests {
             })
         );
         for spec in CATALOG {
-            assert_eq!(
-                hmesh_core::AgentKindNote::of(id, HarnessKind::of(spec)),
-                None
-            );
+            let kind = HarnessKind::of(spec);
+            let note = hmesh_core::AgentKindNote::of(id, kind);
+            assert_eq!(note.is_some(), kind != kind.family(), "{}", spec.kind);
         }
     }
 }

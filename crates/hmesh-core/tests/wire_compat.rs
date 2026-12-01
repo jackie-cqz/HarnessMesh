@@ -151,7 +151,7 @@ fn kind_notes_tolerate_what_later_versions_add() {
     };
     assert!(!control.plausible());
 
-    // Today's agents need none, so a node's view stays as it was.
+    // A node offering only the original kinds needs no notes.
     let node: MeshNode = serde_json::from_value(json!({
         "node_id": id, "name": "studio", "local": true, "reachable": true, "agents": []
     }))
@@ -163,9 +163,11 @@ fn kind_notes_tolerate_what_later_versions_add() {
             .get("agent_kinds")
             .is_none()
     );
-    let note = AgentKindNote::of(id, HarnessKind::of(&LATER)).unwrap();
+    let hermes: HarnessKind = serde_json::from_value(json!("hermes")).unwrap();
+    assert_eq!(hermes.family(), HarnessKind::Acp);
+    let note = AgentKindNote::of(id, hermes).unwrap();
     assert_eq!(
-        (note.kind.as_str(), note.label.as_str()),
-        ("later-agent", "Later Agent")
+        (note.agent_id, note.kind.as_str(), note.label.as_str()),
+        (id, "hermes", "Hermes Agent")
     );
 }

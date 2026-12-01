@@ -4,7 +4,7 @@
 
 > **Early and experimental (0.0.x).** Tested on real Macs, and only partly on Linux and Windows. Pair only computers you own; see [Status](#status) and [SECURITY.md](SECURITY.md).
 
-One place to work with the coding agents on all of your own computers. HarnessMesh talks to agents such as OpenCode, Claude Code, Codex, Pi and DeepSeek Harness over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). You chat with any of them from a local web panel, whichever computer it runs on. They can also hand work to each other, across computers, through a built-in MCP server.
+One place to work with the coding agents on all of your own computers. HarnessMesh talks to agents such as OpenCode, Claude Code, Codex, Pi, DeepSeek Harness and Hermes Agent over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). You chat with any of them from a local web panel, whichever computer it runs on. They can also hand work to each other, across computers, through a built-in MCP server.
 
 ![On studio, backend, a Pi agent, shows the login fix and the review it received from laptop.](docs/images/session.png)
 
@@ -59,7 +59,7 @@ One place to work with the coding agents on all of your own computers. HarnessMe
 flowchart LR
   subgraph A["Your computer"]
     panel["Panel in your browser<br/>127.0.0.1 only"] --> d1["hmesh daemon"]
-    d1 <-->|ACP| a1["OpenCode · Claude Code<br/>Codex · Pi · DSH"]
+    d1 <-->|ACP| a1["OpenCode · Claude Code<br/>Codex · Pi · DSH · Hermes"]
     a1 -.->|"MCP: mesh_send"| d1
   end
   subgraph B["A paired computer"]
@@ -140,7 +140,10 @@ An only-MCP computer needs no Tailscale at all; when setup does not find it, it 
 | Codex | `codex-acp` | `npm install -g @agentclientprotocol/codex-acp` |
 | Pi | `pi-acp` | `npm install -g pi-acp` |
 | DeepSeek Harness | `dsh --profile acp` | `npm install -g @deepseek-ai/dsh@0.2.2-rc.5` (Node.js 24.9+) |
+| Hermes Agent | `hermes acp` (Windows: `hermes.exe acp`) | [Official installer for macOS, Linux and Windows](https://hermes-agent.nousresearch.com/docs/getting-started/installation) |
 | Any other ACP agent | the command and arguments you give it | — |
+
+On the computer that will run Hermes, use `hermes model` to configure its provider and model, then run `hermes acp --check` before registering the agent. If the check reports missing ACP dependencies, install the `acp` extra for that Hermes installation. [Hermes ACP guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/acp)
 
 ### Pair the computers
 

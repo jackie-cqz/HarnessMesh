@@ -292,6 +292,14 @@ pub const DSH: AgentSpec = AgentSpec {
     ..BLANK
 };
 
+pub const HERMES: AgentSpec = AgentSpec {
+    kind: "hermes",
+    label: "Hermes Agent",
+    command: Some("hermes"),
+    args: &["acp"],
+    ..BLANK
+};
+
 /// Any other ACP agent: its registration gives the command and arguments.
 pub const OTHER_ACP: AgentSpec = AgentSpec {
     kind: "acp",
@@ -302,7 +310,15 @@ pub const OTHER_ACP: AgentSpec = AgentSpec {
 
 /// Every agent HarnessMesh knows, in the order it looks for them on PATH and
 /// lists them in the panel. The generic ACP row comes last.
-pub static CATALOG: &[&AgentSpec] = &[&OPENCODE, &CLAUDE_CODE, &CODEX, &PI, &DSH, &OTHER_ACP];
+pub static CATALOG: &[&AgentSpec] = &[
+    &OPENCODE,
+    &CLAUDE_CODE,
+    &CODEX,
+    &PI,
+    &DSH,
+    &HERMES,
+    &OTHER_ACP,
+];
 
 /// Which agent an Agent registration launches: one row of the catalog.
 /// Written as the row's kind (`"pi"`, `"claude-code"`); the names of the
@@ -470,15 +486,20 @@ pub fn detect_on_path(
     let directories: Vec<PathBuf> = std::env::split_paths(&paths)
         .filter(|p| p.is_absolute())
         .collect();
-    let suffixes: &[&str] = if cfg!(windows) {
-        &[".cmd", ".exe", ""]
-    } else {
-        &[""]
-    };
     catalog
         .iter()
         .filter_map(|spec| {
             let command = spec.command?;
+            // Only a catalogued npm entry can be resolved from a Windows shell shim.
+            let suffixes: &[&str] = if cfg!(windows) {
+                if spec.shim_entry().is_some() {
+                    &[".cmd", ".exe", ""]
+                } else {
+                    &[".exe", ""]
+                }
+            } else {
+                &[""]
+            };
             directories.iter().find_map(|dir| {
                 suffixes.iter().find_map(|suffix| {
                     let path = dir.join(format!("{command}{suffix}"));
@@ -622,6 +643,7 @@ mod tests {
                     "dsh",
                     Some("node_modules/@deepseek-ai/dsh/lib/bin.js".into())
                 ),
+                ("hermes", None),
                 ("acp", None),
             ]
         );
@@ -654,11 +676,12 @@ mod tests {
                 ("codex", &[][..]),
                 ("pi", &[][..]),
                 ("dsh", &["--profile", "acp"][..]),
+                ("hermes", &["acp"][..]),
                 ("acp", &[][..]),
             ]
         );
         let protocols: Vec<_> = CATALOG.iter().map(|spec| spec.protocols.len()).collect();
-        assert_eq!(protocols, [3, 1, 1, 3, 3, 0]);
+        assert_eq!(protocols, [3, 1, 1, 3, 3, 0, 0]);
         assert_eq!(DSH.setup_name, Some("dsh-acp"));
         assert!(
             CATALOG
