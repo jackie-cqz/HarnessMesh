@@ -4,7 +4,7 @@
 
 > **早期实验阶段（0.0.x）。** 主要在 Mac 真机上测过，Linux 和 Windows 只测了一部分。请只配对你自己的电脑；详见[状态](#状态)和 [SECURITY.md](SECURITY.md)。
 
-在一个地方使用你所有电脑上的编程 Agent。HarnessMesh 通过 [Agent Client Protocol](https://agentclientprotocol.com)（ACP）连接 OpenCode、Claude Code、Codex、Pi、DeepSeek Harness 和 Hermes Agent。无论 Agent 在哪台电脑上，你都能在本机网页面板里和它对话。Agent 之间也能通过内置的 MCP 服务器跨电脑互相派活。
+在一个地方使用你所有电脑上的编程 Agent。HarnessMesh 通过 [Agent Client Protocol](https://agentclientprotocol.com)（ACP）连接 OpenCode、Claude Code、Codex、Pi、DeepSeek Harness、Hermes Agent、Kimi Code CLI 和 MiniMax Code。无论 Agent 在哪台电脑上，你都能在本机网页面板里和它对话。Agent 之间也能通过内置的 MCP 服务器跨电脑互相派活。
 
 ![studio 上的 backend（Pi Agent）展示了登录修复和 laptop 返回的审查意见。](docs/images/session.png)
 
@@ -17,7 +17,7 @@
 - **你说了算。** Agent 要改文件或执行命令时，问题会回到打开这个会话的人那里：允许一次，或者拒绝。由 Agent 打开的会话自动允许；把发起调用的电脑设为 `confirm`，就改成等你回答。
 - **两步配好一台电脑。** 粘贴对方的配对码，对方输入 6 位校验码批准一次，两边就都能用对方的 Agent。在自己的局域网或 VPN 里更省事：在「附近的电脑」里选中对方，输入它屏幕上的 6 位口令就行。撤销配对会关掉对方打开的会话。
 - **换了网络也连得上。** 局域网、Tailscale 和主机名一起用：电脑换了 IP，配对的电脑自己找回来；到了没认过的网络不开端口，只往外连；两台都在 NAT 后面时，经你自己服务器上的中继连。
-- **每个 Agent 单独配模型服务。** 用 Agent 自己的登录、一个 API key，或者自定义地址（带 31 个服务商预设）。Key 保留在执行端。Pi、OpenCode 和 DSH 可为自定义地址选择 Chat Completions、Responses 或 Anthropic Messages。[模型服务配置](docs/local-panel.md#各-agent-可选的协议)
+- **每个 Agent 单独配模型服务。** 用 Agent 自己的登录、一个 API key，或者自定义地址（带 31 个服务商预设）。Key 保留在执行端。Pi、OpenCode、DSH、Kimi Code CLI 和 MiniMax Code 可为自定义地址选择 Chat Completions、Responses 或 Anthropic Messages。[模型服务配置](docs/local-panel.md#各-agent-可选的协议)
 - **不止聊天。** 「工作待办」汇总所有等你处理的事。还有一次性任务（带产物核验）、任务模板、多阶段工作流，以及按会话、按项目的用量统计。
 
 ## 界面
@@ -141,6 +141,8 @@ cargo build --release --locked -p hmesh-cli
 | Pi | `pi-acp` | `npm install -g pi-acp` |
 | DeepSeek Harness | `dsh --profile acp` | `npm install -g @deepseek-ai/dsh@0.2.2-rc.5` (Node.js 24.9+) |
 | Hermes Agent | `hermes acp`（Windows 使用 `hermes.exe acp`） | [官方安装指南（macOS、Linux、原生 Windows）](https://hermes-agent.nousresearch.com/docs/getting-started/installation) |
+| Kimi Code CLI | `kimi acp` | [Kimi Code CLI 安装指南](https://www.kimi.com/code/docs/kimi-code-cli/guides/getting-started.html) |
+| MiniMax Code | `mcode acp` | [MiniMax Code 安装指南](https://github.com/MiniMax-AI/minimax-code#quick-start) |
 | 其他 ACP Agent | 你填写的命令和参数 | — |
 
 在运行 Hermes 的电脑上，用 `hermes model` 配置服务商和模型，再运行 `hermes acp --check`，检查通过后即可登记 Agent。如果提示缺少 ACP 依赖，按官方指南为当前安装补上 `acp` 扩展依赖。[Hermes ACP 指南](https://hermes-agent.nousresearch.com/docs/user-guide/features/acp)

@@ -336,7 +336,7 @@ onboard('back').addEventListener('click',()=>{
 onboard('done').addEventListener('click',()=>onboardDialog.close());
 onboard('service').addEventListener('click',()=>{
  onboardDialog.close();
- openService(onboardRegistered);
+ openService(onboardRegistered,onboardHarness);
 });
 onboard('form').addEventListener('submit',async event=>{
  event.preventDefault();

@@ -945,6 +945,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn detects_kimi_native_or_npm_and_the_minimax_installer() {
+        let bin = tempfile::tempdir().unwrap();
+        let mcode = bin.path().join("mcode.cmd");
+        fs::write(&mcode, "").unwrap();
+        for name in ["kimi.exe", "kimi.cmd"] {
+            let kimi = bin.path().join(name);
+            fs::write(&kimi, "").unwrap();
+            let detected = agents::detect_on_path(CATALOG, Some(bin.path().into()));
+            let entries: Vec<_> = detected
+                .iter()
+                .map(|a| (a.harness, &a.executable))
+                .collect();
+            assert_eq!(
+                entries,
+                [(HarnessKind::Kimi, &kimi), (HarnessKind::Minimax, &mcode)]
+            );
+            fs::remove_file(kimi).unwrap();
+        }
+    }
+
+    #[test]
     fn one_more_row_is_one_more_agent() {
         let catalog: Vec<&'static AgentSpec> = CATALOG.iter().copied().chain([&EXAMPLE]).collect();
         let example = HarnessKind::of(&EXAMPLE);

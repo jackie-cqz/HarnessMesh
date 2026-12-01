@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+percent-encoding = "=2.3.2"
 hmesh-core = { path = "../hmesh-core" }
 hmesh-store = { path = "../hmesh-store" }
 hmesh-security = { path = "../hmesh-security" }
@@ -15,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 url.workspace = true

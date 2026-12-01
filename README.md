@@ -4,7 +4,7 @@
 
 > **Early and experimental (0.0.x).** Tested on real Macs, and only partly on Linux and Windows. Pair only computers you own; see [Status](#status) and [SECURITY.md](SECURITY.md).
 
-One place to work with the coding agents on all of your own computers. HarnessMesh talks to agents such as OpenCode, Claude Code, Codex, Pi, DeepSeek Harness and Hermes Agent over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). You chat with any of them from a local web panel, whichever computer it runs on. They can also hand work to each other, across computers, through a built-in MCP server.
+One place to work with the coding agents on all of your own computers. HarnessMesh talks to agents such as OpenCode, Claude Code, Codex, Pi, DeepSeek Harness, Hermes Agent, Kimi Code CLI and MiniMax Code over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). You chat with any of them from a local web panel, whichever computer it runs on. They can also hand work to each other, across computers, through a built-in MCP server.
 
 ![On studio, backend, a Pi agent, shows the login fix and the review it received from laptop.](docs/images/session.png)
 
@@ -17,7 +17,7 @@ One place to work with the coding agents on all of your own computers. HarnessMe
 - **You stay in charge.** When an agent wants to edit a file or run a command, the question comes back to whoever opened the session: 允许一次 (allow once) or 拒绝 (reject). In sessions an agent opened, they are answered automatically; set the calling computer to `confirm` and they wait for you instead.
 - **Pair a computer in two steps.** Paste the other computer's pairing code; it approves once with a six-character check code. On a LAN or VPN of your own it is quicker: choose the computer under 附近的电脑 (computers nearby) and type the 6-digit passcode on its screen. Then both sides can use each other's agents. Revoking a pairing closes the sessions that computer opened.
 - **Still connected when the network changes.** LAN, Tailscale and host names work together: when a computer gets a new IP, its paired computers find it again; on a network you have not trusted it opens no port and only connects out; two computers both behind NAT go through a relay on a server of your own.
-- **Model service per agent.** Each agent can use its own login, an API key, or a custom endpoint (31 provider presets). Keys stay on the execution computer. Pi, OpenCode and DSH can select Chat Completions, Responses or Anthropic Messages for a custom endpoint. See the [model service options](docs/local-panel.md#各-agent-可选的协议).
+- **Model service per agent.** Each agent can use its own login, an API key, or a custom endpoint (31 provider presets). Keys stay on the execution computer. Pi, OpenCode, DSH, Kimi Code CLI and MiniMax Code can select Chat Completions, Responses or Anthropic Messages for a custom endpoint. See the [model service options](docs/local-panel.md#各-agent-可选的协议).
 - **Work beyond chat.** The 工作待办 (inbox) collects whatever waits for you. One-shot tasks come with artifact checks, templates and multi-stage workflows, and you can see usage per session and per project.
 
 ## Screens
@@ -141,6 +141,8 @@ An only-MCP computer needs no Tailscale at all; when setup does not find it, it 
 | Pi | `pi-acp` | `npm install -g pi-acp` |
 | DeepSeek Harness | `dsh --profile acp` | `npm install -g @deepseek-ai/dsh@0.2.2-rc.5` (Node.js 24.9+) |
 | Hermes Agent | `hermes acp` (Windows: `hermes.exe acp`) | [Official installer for macOS, Linux and Windows](https://hermes-agent.nousresearch.com/docs/getting-started/installation) |
+| Kimi Code CLI | `kimi acp` | [Kimi Code CLI installation](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html) |
+| MiniMax Code | `mcode acp` | [MiniMax Code installation](https://github.com/MiniMax-AI/minimax-code#quick-start) |
 | Any other ACP agent | the command and arguments you give it | — |
 
 On the computer that will run Hermes, use `hermes model` to configure its provider and model, then run `hermes acp --check` before registering the agent. If the check reports missing ACP dependencies, install the `acp` extra for that Hermes installation. [Hermes ACP guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/acp)

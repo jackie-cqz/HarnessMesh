@@ -170,8 +170,7 @@ pub fn agent_launch(
         return Ok((agent_command(config)?, secrets));
     };
     let mut command = base_command(config)?;
-    // Settings and launch fixes exist per family; a newer catalog row is generic ACP.
-    let harness = config.agent.harness.family();
+    let harness = config.agent.harness;
     let args = config.launch_args();
     let env = service.launch_env(harness, relay)?;
     if relay.is_some() && service.relayed(harness).is_some() {
@@ -198,6 +197,9 @@ pub fn agent_launch(
     }
     if harness == HarnessKind::Pi {
         crate::service::pi::configure(&mut command, data_dir, agent, service)?;
+    }
+    if matches!(harness, HarnessKind::Kimi | HarnessKind::Minimax) {
+        crate::service::coding_cli::configure(&mut command, data_dir, agent, harness, service)?;
     }
     secrets.extend(service.secrets());
     secrets.sort();

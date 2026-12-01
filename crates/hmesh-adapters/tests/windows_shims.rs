@@ -64,6 +64,18 @@ fn each_agents_shim_leads_to_the_entry_it_did_before_the_catalog() {
             "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
         ),
         (
+            HarnessKind::Kimi,
+            "kimi.cmd",
+            "",
+            "node_modules/@moonshot-ai/kimi-code/dist/main.mjs",
+        ),
+        (
+            HarnessKind::Minimax,
+            "mcode.ps1",
+            "",
+            "node_modules/@minimax-ai/code/cli.js",
+        ),
+        (
             HarnessKind::Codex,
             "codex-acp.cmd",
             r#""%dp0%\node_modules\@agentclientprotocol\codex-acp\dist\index.js" %*"#,
@@ -79,6 +91,38 @@ fn each_agents_shim_leads_to_the_entry_it_did_before_the_catalog() {
         fs::remove_dir_all(dir).unwrap();
     }
     fs::remove_dir_all(node_dir).unwrap();
+}
+
+#[test]
+fn minimax_installer_resolves_its_active_release_and_recorded_node_without_a_shell() {
+    const ENTRY: &str = "node_modules/@minimax-ai/code/cli.js";
+    let (shim, dir) = place("mcode.cmd", "", &["runtime/node/node.exe", ENTRY]);
+    let node = dir.join("runtime/node/node.exe");
+    let mut receipt = serde_json::json!({
+        "schemaVersion": 1,
+        "product": "minimax-code",
+        "npmExecutable": node.with_file_name("npm.cmd")
+    });
+    fs::write(dir.join("install.json"), receipt.to_string()).unwrap();
+    let launch = || resolve_executable_with_node(HarnessKind::Minimax, &shim, None);
+    assert_eq!(launch().unwrap().entry, dir.join(ENTRY));
+    receipt["schemaVersion"] = 2.into();
+    fs::write(dir.join("install.json"), format!("\u{feff}{receipt}")).unwrap();
+    for version in ["0.8.1", "0.8.1-repair-23"] {
+        let entry = dir.join("releases").join(version).join(ENTRY);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "").unwrap();
+        fs::write(dir.join("current"), format!("{version}\r\n")).unwrap();
+        let resolved = launch().unwrap();
+        assert_eq!(resolved.program, node);
+        assert_eq!(resolved.prefix_args, vec![entry.clone().into_os_string()]);
+        assert_eq!(resolved.entry, entry);
+    }
+    for invalid in ["../escape", "..", r"C:\dir", "uninstalled-release"] {
+        fs::write(dir.join("current"), invalid).unwrap();
+        assert!(launch().is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

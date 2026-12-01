@@ -1,4 +1,4 @@
-//! The models a managed Pi, DSH, or OpenCode profile is meant to call.
+//! The models an owner's managed profile is allowed to call.
 use super::AgentService;
 use hmesh_core::HarnessKind;
 use hmesh_core::service::{MODE_API_KEY, MODE_CUSTOM};
@@ -29,6 +29,15 @@ impl ManagedModels {
                     None,
                 )
             }
+            (MODE_CUSTOM | MODE_API_KEY, HarnessKind::Kimi | HarnessKind::Minimax) => (
+                service.default_model_value(harness)?,
+                service
+                    .model_list()
+                    .iter()
+                    .map(|model| super::coding_cli::model_value(harness, model))
+                    .collect(),
+                None,
+            ),
             (MODE_API_KEY, HarnessKind::Pi) => {
                 let default = service.default_model_value(harness)?;
                 let (provider, _) = default.split_once('/')?;

@@ -163,11 +163,17 @@ fn kind_notes_tolerate_what_later_versions_add() {
             .get("agent_kinds")
             .is_none()
     );
-    let hermes: HarnessKind = serde_json::from_value(json!("hermes")).unwrap();
-    assert_eq!(hermes.family(), HarnessKind::Acp);
-    let note = AgentKindNote::of(id, hermes).unwrap();
-    assert_eq!(
-        (note.agent_id, note.kind.as_str(), note.label.as_str()),
-        (id, "hermes", "Hermes Agent")
-    );
+    for (name, label) in [
+        ("hermes", "Hermes Agent"),
+        ("kimi", "Kimi Code CLI"),
+        ("minimax", "MiniMax Code"),
+    ] {
+        let kind: HarnessKind = serde_json::from_value(json!(name)).unwrap();
+        assert_eq!(kind.family(), HarnessKind::Acp);
+        let note = AgentKindNote::of(id, kind).unwrap();
+        assert_eq!(
+            (note.agent_id, note.kind.as_str(), note.label.as_str()),
+            (id, name, label)
+        );
+    }
 }

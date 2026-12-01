@@ -26,7 +26,7 @@ pub enum Protocol {
 }
 /// The first entry is the default for a new custom endpoint.
 pub fn protocols_for(harness: HarnessKind) -> &'static [Protocol] {
-    harness.family().spec().protocols
+    harness.spec().protocols
 }
 
 /// What the owner sees about one agent's model service.

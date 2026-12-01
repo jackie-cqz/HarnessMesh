@@ -67,6 +67,7 @@ try{
  const a=await node('mac-a'),b=await node('mac-b');
  const local=register(a,'helper'),remote=register(b,'worker');register(a,'coder','opencode');register(b,'pico','pi');
  register(a,'deepseek','dsh');
+ register(a,'kimi-local','kimi');register(a,'minimax-local','minimax');register(b,'minimax-peer','minimax');
  // Fixture agents answering ACP auth/status the way claude-agent-acp does.
  register(a,'claude','claude-code',['--auth-status','subscription']);register(a,'stranger','claude-code',['--auth-status','none']);
  const models=await modelService();
@@ -82,7 +83,8 @@ try{
  const cards=page.locator('#agent-list .entity-card');
  await cards.filter({hasText:'mac-a（本机）'}).getByRole('heading',{name:'helper',exact:true}).waitFor();
  await cards.filter({hasText:'mac-b'}).getByRole('heading',{name:'worker',exact:true}).waitFor();
- assert(await cards.count()===7,'directory does not offer every agent');
+ assert(await cards.count()===10,'directory does not offer every agent');
+ await cards.filter({has:page.getByRole('heading',{name:'minimax-peer',exact:true})}).locator('.entity-harness').filter({hasText:'MiniMax Code · mac-b'}).waitFor();
  // Older daemons may answer the registry while lacking session endpoints.
  let legacyDirectory=false;
  const partialReply=async route=>{
@@ -190,6 +192,15 @@ try{
  await input.fill('/compact');await page.locator('#command-help').filter({hasText:'没有可用的 /compact'}).waitFor();
  await page.locator('#composer-send').click();
  assert(sent.length===beforeUnknown,'unavailable DSH command was sent to the agent');
+ for(const name of ['kimi-local','minimax-peer']){
+   stage=name+' commands and model selector';
+   await page.locator('#new-session').click();await chooseAgent(page,name);
+   await page.locator('#hero-input').fill('/');
+   await row('compact').waitFor();
+   await row('model').getByText(/面板快捷方式/).click();
+   await options.getByRole('option').filter({hasText:'fixture-large'}).click();
+   await stream(page).getByText('已切换模型：fixture-large').waitFor();
+ }
  stage='open remote session';
  await openSession(page,'mac-b','worker','fixture:permission');
  // The agent on mac-b asks for permission; mac-a opened the session, so mac-a answers.
@@ -359,6 +370,21 @@ try{
  assert(await format.inputValue()==='anthropic-messages','saved DSH protocol did not round-trip');
  assert(await page.locator('#service-key').inputValue()===''&&!((await page.content()).includes(dshKey)),'DSH key returned to browser');
  await page.locator('#service-cancel').click();
+ for(const name of ['kimi-local','minimax-local']){
+   stage=name+' model service on a generic ACP agent card';
+   await openFor(name);await custom.click();
+   assert(await format.locator('option').count()===3&&await page.locator('#service-model-list').isVisible(),name+' lost its model settings');
+   await format.selectOption('openai-responses');
+   await page.locator('#service-url').fill(models.base);
+   await page.locator('#service-key').fill(name+'-fixture-key');
+   await page.locator('#service-model-list').fill('m-one\nm-two');
+   await page.locator('#service-save').click();await page.locator('#service-dialog').waitFor({state:'hidden'});
+   await openFor(name);
+   assert(await format.inputValue()==='openai-responses'&&await page.locator('#service-model-list').inputValue()==='m-one\nm-two',name+' lost its saved protocol or models');
+   assert(await page.locator('#service-key').inputValue()==='',name+' returned its saved key');
+   await page.locator('#service-cancel').click();
+ }
+ stage='generic ACP credentials';
  await openFor('helper');
  await page.locator('#service-modes').getByRole('radio',{name:/单独给它一个 key/}).click();
  await page.getByLabel('Agent 读取 Key 的变量名').fill('FIXTURE_MODEL_KEY');

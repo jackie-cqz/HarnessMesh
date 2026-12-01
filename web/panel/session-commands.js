@@ -15,10 +15,12 @@ function parseCommandDraft(draft){
 
 function modelAlias(catalog){
   if(!['ready','unadvertised'].includes(catalog.state))return null;
-  const name={pi:'model',opencode:'models',dsh:'model'}[catalog.harness];
+  const kind=catalog.harness==='acp'&&conv.record?sessionProduct(conv.record).kind:catalog.harness;
+  const name={pi:'model',opencode:'models',dsh:'model',kimi:'model',minimax:'model'}[kind];
   const option=catalog.config_options?.find(o=>(o.category==='model'||o.id==='model')&&o.kind==='select'&&o.choices?.length);
   if(!name||!option||catalog.commands.some(command=>command.name===name))return null;
-  return {name,description:catalog.harness==='dsh'?'面板快捷方式 · 选择 DSH 会话模型':'查看或切换当前会话的模型',input_hint:'模型名称',option};
+  const description=['dsh','kimi','minimax'].includes(kind)?'面板快捷方式 · 选择当前会话的模型':'查看或切换当前会话的模型';
+  return {name,description,input_hint:'模型名称',option};
 }
 
 function commandChoices(catalog,draft){
