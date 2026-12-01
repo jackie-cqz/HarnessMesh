@@ -50,7 +50,10 @@ async function checkProductArtwork(page, theme){
    assert((await image.getAttribute('class'))==='product-'+theme,'Wrong theme asset for '+kind);
   }
  }
- assert(await choices.locator('[data-product="acp"] svg use[href="#i-terminal"]').count()===1,'Missing generic ACP icon');
+ for(const kind of ['acp','hermes']){
+  const choice=choices.locator('label').filter({has:page.locator(`input[value="${kind}"]`)});
+  assert(await choice.locator('[data-product="acp"] svg use[href="#i-terminal"]').count()===1,`Missing terminal icon for ${kind}`);
+ }
 }
 async function checkTabIcon(page){
  const primary=page.locator('link[rel="icon"]');
