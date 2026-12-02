@@ -100,11 +100,11 @@ try{
  b.mesh.call(['pair','approve',pairing.request_id,'--expect-fingerprint',a.card.fingerprint]);a.mesh.call(['pair','approve',pairing.request_id,'--expect-fingerprint',b.card.fingerprint]);
  const urlA=await panel(a,{...process.env,HMESH_FOLDER_PICKER:pickerScript}),urlB=await panel(b,noPicker);
  browser=await chromium.launch({headless:true,...(process.env.HMESH_CHROME?{executablePath:process.env.HMESH_CHROME}:{})});
- const problems=[];let allowRefusal=false;
+ const problems=[];let allowRefusal=false,refusals=0;
  async function open(url,name){
   const page=await browser.newPage({viewport:{width:1440,height:960}});
   page.on('pageerror',e=>problems.push(`${name}: ${e.message}`));
-  page.on('console',m=>{if(m.type()==='error'&&!(allowRefusal&&/status of 502/.test(m.text())))problems.push(`${name}: ${m.text()}`);});
+  page.on('console',m=>{if(m.type()!=='error')return;if(allowRefusal&&/status of 502/.test(m.text()))refusals++;else problems.push(`${name}: ${m.text()}`);});
   await page.goto(url);await page.locator('#local-name').filter({hasText:name}).waitFor({state:'attached'});
   return page;
  }
@@ -172,6 +172,9 @@ try{
  const missing=join(root,'no-such-folder');
  await pathBox.fill(missing);await lookButton.click();
  await page.locator('#project-message.error').filter({hasText:'这台电脑上没有这个文件夹'}).waitFor({timeout:30000});
+ // The browser's note of the refused request can arrive after the page
+ // shows the refusal: allow it until it is seen.
+ for(let i=0;i<100&&refusals===0;i++)await page.waitForTimeout(100);
  allowRefusal=false;
  assert(await preview.isHidden()&&await pathBox.inputValue()===missing,'a refused path does not stay in the path box');
  await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
