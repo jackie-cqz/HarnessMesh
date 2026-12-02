@@ -101,8 +101,8 @@ function toast(message) { clearTimeout(toastTimer); $('#toast').textContent=mess
 // Each page shows one or more sections. Templates and workflows belong with
 // tasks; services, diagnostics and usage form the settings page. Sections that
 // need development workflows stay hidden when the daemon lacks them.
-const pages={sessions:['sessions'],inbox:['inbox'],tasks:['tasks','development'],agents:['agents'],nodes:['nodes'],settings:['operations','services']};
-const pageNames={sessions:['会话','和本机、配对电脑上的 Agent 对话；它们也能互相调用。'],inbox:['工作待办','集中查看审批、执行和验收进度。'],tasks:['工作待办','搜索委派记录，查看执行结果与工件验收。'],agents:['Agents','查看本机和已配对电脑上的 Agent，选择一个开始会话。'],nodes:['配对节点','和这台电脑配对的电脑。配对后，两边可以互相使用对方的 Agent。'],settings:['设置与诊断','运行版本、Agent 检查、用量与磁盘，以及本机发布的服务和连接。']};
+const pages={sessions:['sessions'],inbox:['inbox'],progress:['progress'],tasks:['tasks','development'],agents:['agents'],nodes:['nodes'],settings:['operations','services']};
+const pageNames={sessions:['会话','和本机、配对电脑上的 Agent 对话；它们也能互相调用。'],inbox:['工作待办','集中查看审批、执行和验收进度。'],progress:['进展','本机和配对电脑上，每个 Agent 在做什么、做到哪、哪里卡住或在等你。'],tasks:['工作待办','搜索委派记录，查看执行结果与工件验收。'],agents:['Agents','查看本机和已配对电脑上的 Agent，选择一个开始会话。'],nodes:['配对节点','和这台电脑配对的电脑。配对后，两边可以互相使用对方的 Agent。'],settings:['设置与诊断','运行版本、Agent 检查、用量与磁盘，以及本机发布的服务和连接。']};
 function shownSections(name=state.view){return (pages[name]||[]).filter(part=>!['development','operations'].includes(part)||hasDevelopment());}
 // The development part of the current page: 'development' (templates and
 // workflows) on tasks, 'operations' (diagnostics and usage) on settings.
@@ -125,6 +125,7 @@ function showView(name) {
   if(name==='sessions'&&typeof sessionsShown==='function')sessionsShown();
   if(name==='agents'&&typeof loadSessions==='function')loadSessions();
   if(name==='inbox'&&typeof refreshInbox==='function')refreshInbox();
+  if(name==='progress'&&typeof refreshProgress==='function')refreshProgress(true);
 }
 function renderPending() {
   const localTasks=allTasks().filter(t=>t._direction==='local');
@@ -334,6 +335,7 @@ function render() {
   if(state.view==='tasks')renderTasks();if(state.view==='agents')renderAgents();if(state.view==='settings')renderServices();if(state.view==='nodes')renderNodes();if(typeof renderSessions==='function')renderSessions();
   if(typeof renderWorkflow==='function')renderWorkflow();
   if(typeof renderInbox==='function')renderInbox();
+  if(typeof renderProgress==='function')renderProgress();
   if(typeof renderSessionWork==='function')renderSessionWork();
   if(typeof renderDevelopment==='function'&&hasDevelopment())renderDevelopment();else $('#development-pending').replaceChildren();
 }

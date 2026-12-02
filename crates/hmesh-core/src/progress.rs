@@ -250,11 +250,16 @@ pub fn progress_summary_within(text: &str, limit: usize) -> String {
             }
             continue;
         }
-        let plain = trimmed
+        let mut plain = trimmed
             .trim_start_matches(['#', '>', '-', '*', '+'])
             .trim_start()
             .replace("**", "")
+            .replace("__", "")
             .replace('`', "");
+        // *emphasis* comes in pairs; a lone star (a * b) is left alone.
+        if plain.matches('*').count() % 2 == 0 {
+            plain = plain.replace('*', "");
+        }
         if !plain.is_empty() {
             lines.push(plain);
         }
@@ -293,11 +298,12 @@ mod tests {
 
     #[test]
     fn summaries_keep_the_words_not_the_markup() {
-        let answer = "## Fixed\n\nThe test failed because `add` **subtracted**.\n\n```rust\nfn add() {}\n```\n- Changed `a - b`\n\n| a | b |\n";
+        let answer = "## Fixed\n\nThe test failed because `add` **subtracted**.\n\n```rust\nfn add() {}\n```\n- Changed `a - b`, *3 passed*\n\n| a | b |\n";
         assert_eq!(
             progress_summary(answer),
-            "Fixed The test failed because add subtracted. Changed a - b"
+            "Fixed The test failed because add subtracted. Changed a - b, 3 passed"
         );
+        assert_eq!(progress_summary("Area is a * b"), "Area is a * b");
         let long = "word ".repeat(400);
         let cut = progress_summary(&long);
         assert_eq!(cut.chars().count(), MAX_PROGRESS_SUMMARY_CHARS);
