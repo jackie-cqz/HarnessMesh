@@ -1540,6 +1540,11 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
             // A close can run at the same moment (revoking a peer, the owner
             // closing the session). Read and write under the turn lock so a
             // finishing turn cannot put an already closed record back to idle.
+            // What the turn did is on its progress thread before the session
+            // shows as no longer busy: whoever sees it done sees its details.
+            if stop.is_some() {
+                crate::progress::turn_finished(s, id);
+            }
             let Ok(_guard) = s.sessions.starting.lock() else {
                 return;
             };
@@ -1567,7 +1572,6 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
                     "turn_end",
                     json!({"stop_reason":stop,"final_text":text,"truncated":truncated}),
                 );
-                crate::progress::turn_finished(s, id);
             }
             if let Some(error) = error {
                 let _ = record_event(s, id, "error", json!({"message":error}));
