@@ -2743,8 +2743,11 @@ async fn large_and_streamed_tool_calls_stay_readable_and_few() {
             .filter(|e| e.payload["status"] != "completed")
             .filter_map(|e| e.payload["output"].as_str())
             .collect();
+        // The last line can still be held when the command ends, and then
+        // only the completed record carries it: a later line than the first
+        // record's shows the output moved on while the command ran.
         assert!(
-            running.iter().any(|o| o.contains("tick 002")),
+            running.iter().any(|o| o.contains("tick 001")),
             "{message}: the running command's output stopped at {:?}",
             running
                 .iter()
