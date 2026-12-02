@@ -2854,6 +2854,90 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
     assert_eq!(thread.state, ProgressState::Done);
     assert_eq!(thread.summary, "Permission granted: notes.txt edited.");
 
+    // The session's agent says something of its own, through its bound
+    // MCP server: noted on the session's thread until the next turn.
+    // `hmesh report` run inside the session knows which session it is in.
+    let env = open(
+        &owner,
+        json!({"agent_id":agent,"message":"fixture:session-env"}),
+    )
+    .await;
+    let (record, _) = turn_done(&owner, env.session_id, 1).await;
+    assert_eq!(
+        record.last_final_text.as_deref(),
+        Some(format!("session={}", env.session_id).as_str())
+    );
+    let mut bound =
+        Protocol::new(OwnerBackend::load_for_session(&a.dir, asked.session_id).unwrap());
+    bound
+        .handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fixture-agent","version":"1"}}}))
+        .await
+        .unwrap();
+    let said = call(
+        &mut bound,
+        "mesh_report",
+        json!({"state":"blocked","summary":"Needs the finance sign-off","links":[{"label":"PR","url":"https://example.com/pr/9"}]}),
+    )
+    .await;
+    assert_eq!(said["thread_id"], session_thread(asked.session_id));
+    let board_now = board(&owner).await;
+    assert_eq!(
+        board_now
+            .threads
+            .iter()
+            .filter(|t| t.client.as_deref() == Some("fixture-agent"))
+            .count(),
+        0,
+        "a session's agent has no line of its own"
+    );
+    let thread = thread_of(&board_now, asked.session_id);
+    assert_eq!(
+        thread
+            .reported
+            .as_ref()
+            .map(|r| (r.state, r.summary.as_str())),
+        Some((ProgressState::Blocked, "Needs the finance sign-off"))
+    );
+    assert_eq!(
+        thread.state,
+        ProgressState::Done,
+        "the session itself is idle"
+    );
+    assert_eq!(thread.links[0].url, "https://example.com/pr/9");
+    // The agent's own `hmesh mcp` (configured by its owner, not bound to the
+    // session) speaks for the session it runs in, too.
+    let mut own = Protocol::new(OwnerBackend::load_inside(&a.dir, Some(asked.session_id)).unwrap());
+    own.handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}}}))
+        .await
+        .unwrap();
+    let said = call(
+        &mut own,
+        "mesh_report",
+        json!({"state":"waiting","summary":"Which account pays?"}),
+    )
+    .await;
+    assert_eq!(said["thread_id"], session_thread(asked.session_id));
+    let board_now = board(&owner).await;
+    assert!(
+        board_now
+            .threads
+            .iter()
+            .all(|t| t.client.as_deref() != Some("claude-code"))
+    );
+    assert_eq!(
+        thread_of(&board_now, asked.session_id)
+            .reported
+            .as_ref()
+            .map(|r| r.state),
+        Some(ProgressState::Waiting)
+    );
+    prompt(&owner, asked.session_id, "fixture:reply").await;
+    turn_done(&owner, asked.session_id, 2).await;
+    assert_eq!(
+        thread_of(&board(&owner).await, asked.session_id).reported,
+        None
+    );
+
     // An agent that dies mid-turn leaves its thread blocked.
     let crashed = open(&owner, json!({"agent_id":agent,"message":"fixture:crash"})).await;
     turn_done(&owner, crashed.session_id, 0).await;
@@ -2875,6 +2959,18 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
         t.state == ProgressState::Closed
     })
     .await;
+    // A closed session takes no more reports.
+    let late = owner
+        .post::<_, Value>(
+            "/local/progress",
+            &json!({"state":"done","summary":"late","session":crashed.session_id}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (late.code, late.message.as_str()),
+        (ErrorCode::InvalidInput, "the session is closed")
+    );
     let _: Value = owner
         .post(
             &format!("/local/sessions/{}/mark", crashed.session_id),
@@ -2914,6 +3010,16 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
     let shown = serde_json::to_string(&leaky).unwrap();
     assert!(!shown.contains(&key[..12]), "{shown}");
     assert_eq!(leaky.summary, "The gateway refused [REDACTED].");
+    // A hook sends more than is kept: a key across the summary's cut goes.
+    let across: ProgressThread = owner
+        .post(
+            "/local/progress",
+            &json!({"client":"leaky","folder":"/x/leaky","state":"done",
+                "summary":format!("{}{key} and more", "s".repeat(MAX_PROGRESS_SUMMARY_CHARS - 10))}),
+        )
+        .await
+        .unwrap();
+    assert!(!across.summary.contains(&key[..6]), "{}", across.summary);
 
     // An agent's own report, grouped by its client and folder.
     let reported: ProgressThread = owner
@@ -2964,6 +3070,10 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
             "{bad}"
         );
     }
+}
+
+fn session_thread(id: Uuid) -> String {
+    format!("session:{id}")
 }
 
 async fn until_thread(

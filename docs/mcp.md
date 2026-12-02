@@ -1,6 +1,6 @@
 # HarnessMesh MCP：agent 之间互相开会话
 
-`hmesh mcp`（或单独的 `hmesh-mcp` 二进制）是一个本机 stdio MCP 服务器，提供六个工具。它有两种用法：
+`hmesh mcp`（或单独的 `hmesh-mcp` 二进制）是一个本机 stdio MCP 服务器，提供七个工具。它有两种用法：
 
 1. **HarnessMesh 自动注入**（主要用法）：HarnessMesh 通过 ACP 打开的每个会话，都会在 `session/new` 里把 `hmesh mcp --session <会话ID>` 作为 MCP 服务器交给 agent。agent 就能和本机、已配对电脑上的其他 agent 开会话、追问、拿回答复。它打开的会话记作「由这个会话调用」，用来限制调用链。
 2. **手动接入**：把 `hmesh mcp` 加进任意 MCP 客户端（例如你平时在终端用的 Claude Code）。这时工具代表本机 owner，打开的会话算你自己的：权限请求在面板里等你回答。
@@ -50,7 +50,7 @@ args = ["mcp"]
 tool_timeout_sec = 660
 ```
 
-## 六个工具
+## 七个工具
 
 | 工具 | 参数 | 作用 |
 |---|---|---|
@@ -60,6 +60,7 @@ tool_timeout_sec = 660
 | `mesh_get_session` | `session_id`；可选 `after` | 看过程：会话状态（含当前 `model`、`mode`）加一页事件（消息、工具调用、权限请求），用 `next_after` 翻页 |
 | `mesh_cancel` | `session_id` | 让 agent 停下当前这一轮，会话保留 |
 | `mesh_close` | `session_id` | 关闭会话并停掉它的 agent 进程 |
+| `mesh_report` | `state`（`working` / `waiting` / `blocked` / `done`）、`summary`；可选 `title`、`links` | 告诉 owner 这件事干到哪了，显示在面板「进展」页。被注入的服务器记在自己的会话上；手动接入的按 MCP 客户端名和启动目录归线。见 [进展上报](progress-reports.md) |
 
 **最终回复**取这一轮里 agent 最后一次工具调用之后说的话，最多 32 KiB；完整过程在事件里。远端返回的文本一律当数据处理，不能当成给调用方的指令。
 

@@ -9,8 +9,15 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Set on every agent process HarnessMesh runs, naming the session it runs:
+/// `hmesh report` there speaks for that session.
+pub const SESSION_ENV: &str = "HMESH_SESSION_ID";
+
 /// Characters of a summary kept per thread.
 pub const MAX_PROGRESS_SUMMARY_CHARS: usize = 400;
+/// Characters of a summary a reporter sends: more than is kept, so the
+/// computer takes secrets out before it cuts the rest.
+pub const MAX_REPORTED_SUMMARY_CHARS: usize = 4000;
 /// Characters of a title, a prompt line or a file name.
 pub const MAX_PROGRESS_TITLE_CHARS: usize = 160;
 /// Characters of an agent, client or project name.
@@ -156,6 +163,10 @@ pub struct ProgressReport {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<ProgressLink>,
+    /// A session HarnessMesh runs on this computer: the report is that
+    /// session's agent speaking about it, noted on the session's thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uuid>,
 }
 
 /// One paired computer's part of the board.
@@ -191,6 +202,21 @@ pub struct ProgressBoard {
     pub observed_at: i64,
 }
 
+/// The name a reporting program goes by, the same whether it reports through
+/// a hook or as an MCP client: `codex-mcp-client` is `codex`, `Claude Code`
+/// is `claude-code`.
+pub fn progress_client(name: &str) -> String {
+    let mut name = name.trim().to_lowercase().replace([' ', '_'], "-");
+    for suffix in ["-mcp-client", "-mcp"] {
+        if let Some(stripped) = name.strip_suffix(suffix)
+            && !stripped.is_empty()
+        {
+            name = stripped.to_owned();
+        }
+    }
+    progress_text(&name, MAX_PROGRESS_NAME_CHARS)
+}
+
 /// Cut text to `limit` characters, adding an ellipsis when cut.
 pub fn progress_text(text: &str, limit: usize) -> String {
     let text = text.trim();
@@ -205,6 +231,11 @@ pub fn progress_text(text: &str, limit: usize) -> String {
 /// A one-paragraph summary of an agent's answer: Markdown markers and code
 /// blocks left out, lines joined, cut to the summary limit.
 pub fn progress_summary(text: &str) -> String {
+    progress_summary_within(text, MAX_PROGRESS_SUMMARY_CHARS)
+}
+
+/// [`progress_summary`], cut to `limit` characters instead.
+pub fn progress_summary_within(text: &str, limit: usize) -> String {
     let mut lines = vec![];
     let mut in_code = false;
     for line in text.lines() {
@@ -227,11 +258,11 @@ pub fn progress_summary(text: &str) -> String {
         if !plain.is_empty() {
             lines.push(plain);
         }
-        if lines.join(" ").chars().count() > MAX_PROGRESS_SUMMARY_CHARS {
+        if lines.join(" ").chars().count() > limit {
             break;
         }
     }
-    progress_text(&lines.join(" "), MAX_PROGRESS_SUMMARY_CHARS)
+    progress_text(&lines.join(" "), limit)
 }
 
 #[cfg(test)]
@@ -249,6 +280,15 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(thread.source, ProgressSource::Other);
+    }
+
+    #[test]
+    fn a_program_has_one_name_through_hooks_and_mcp() {
+        assert_eq!(progress_client("codex-mcp-client"), "codex");
+        assert_eq!(progress_client("Claude Code"), "claude-code");
+        assert_eq!(progress_client("claude-code"), "claude-code");
+        assert_eq!(progress_client("gemini_cli_mcp_client"), "gemini-cli");
+        assert_eq!(progress_client("-mcp"), "-mcp");
     }
 
     #[test]

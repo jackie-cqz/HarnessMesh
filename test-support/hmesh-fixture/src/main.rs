@@ -1063,6 +1063,15 @@ fn run_acp() -> anyhow::Result<()> {
                         save(&session_id, session);
                         end_turn(&id);
                     }
+                    "fixture:session-env" => {
+                        let text = format!(
+                            "session={}",
+                            std::env::var("HMESH_SESSION_ID").unwrap_or_default()
+                        );
+                        reply(session, &text);
+                        save(&session_id, session);
+                        end_turn(&id);
+                    }
                     "fixture:create" => {
                         std::fs::create_dir_all(cwd.join("out"))?;
                         std::fs::write(

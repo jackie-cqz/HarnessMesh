@@ -1065,6 +1065,12 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
         Some(&relay),
     )
     .map_err(|e| MeshError::new(ErrorCode::AgentUnavailable, e.to_string()))?;
+    // `hmesh report` run inside the session (by the agent, or by a hook the
+    // owner set up for the same agent elsewhere) speaks for this session.
+    command.env(
+        hmesh_core::progress::SESSION_ENV,
+        record.session_id.to_string(),
+    );
     // The owner's explicit default is reported when the agent refuses it; the
     // older informational `adapter.model` applies only when the agent offers it.
     let default_model = match service
