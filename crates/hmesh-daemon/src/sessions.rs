@@ -268,6 +268,7 @@ fn record_event(s: &AppState, id: Uuid, kind: &str, payload: Value) -> hmesh_cor
 fn save(s: &AppState, record: &mut SessionRecord) -> hmesh_core::Result<()> {
     record.updated_at = now();
     s.store.update_session(record)?;
+    crate::progress::session_saved(s, record);
     s.sessions.notify(record.session_id, u64::MAX);
     Ok(())
 }
@@ -304,7 +305,7 @@ fn set_status(s: &AppState, id: Uuid, status: SessionStatus) -> hmesh_core::Resu
 
 /// Values to keep out of everything recorded for an agent's sessions: its
 /// configured references and its owner's model service secrets.
-fn agent_secrets(s: &AppState, agent: Uuid) -> Vec<String> {
+pub(crate) fn agent_secrets(s: &AppState, agent: Uuid) -> Vec<String> {
     let Ok((_, config)) = s.store.agent(agent) else {
         return vec![];
     };
@@ -1539,6 +1540,11 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
             // A close can run at the same moment (revoking a peer, the owner
             // closing the session). Read and write under the turn lock so a
             // finishing turn cannot put an already closed record back to idle.
+            // What the turn did is on its progress thread before the session
+            // shows as no longer busy: whoever sees it done sees its details.
+            if stop.is_some() {
+                crate::progress::turn_finished(s, id);
+            }
             let Ok(_guard) = s.sessions.starting.lock() else {
                 return;
             };
@@ -1575,6 +1581,8 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
         Ok(record) => record,
         Err(_) => return,
     };
+    // What the person asked shows while the agent starts.
+    crate::progress::turn_started(&s, id, &text);
     let started = ensure_live(&s, &record).await;
     if record.history_pending {
         release_queued(&s, id);
@@ -2356,6 +2364,7 @@ fn open_here(
         }
     }
     s.store.create_session(&record)?;
+    crate::progress::session_saved(s, &record);
     drop(continuing);
     let opened_by = match (&record.origin.kind, &record.origin.label) {
         (_, Some(label)) => format!("opened by {label}"),
