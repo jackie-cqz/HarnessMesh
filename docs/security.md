@@ -117,4 +117,8 @@ SQLite 去重避免同一请求创建第二次尝试，不承诺跨外部副作�
 
 `cargo run --locked -p xtask -- audit` 通过官方 OSV querybatch 查询整个锁文件（包含其他目标平台），处理分页且遇到不完整结果直接失败。报告含时间和锁文件 hash。安全数据库随时间变化，需要在发布前重新执行；最近一次报告位于 `docs/evidence/dependency-audit.json`。
 
+评估过、确认不适用的公告记在 `xtask/accepted-advisories.toml`，每条写明理由和评估日期，报告里单列为 `accepted`。一条只放行「这条公告 + 这个包 + 这个版本」：包换了版本、或出现别的公告，审计照样失败；某条不再命中时审计也失败，提醒把它删掉。理由依赖条件的写在 `requires` 里：`stable-toolchain` 只在 `rust-toolchain.toml` 固定为 stable 版本时成立。
+
+目前接受的一条：RUSTSEC-2026-0620（`curve25519-dalek` 4.1.3，配对口令用的 `spake2` 0.4.0 带进来）。它只影响 AVX-512 后端，而 4.1.3 只有 nightly 编译器才会编进这个后端；HarnessMesh 的所有构建都用固定的 stable 1.90.0。修复版是 `curve25519-dalek` 5.1，`spake2` 还没有用它的正式版，等有了就升级并删掉这条。
+
 真实验收已覆盖 V0 本机 Windows、SSH 双向 Pi/DSH、断线与发起端重启后的补读/去重，以及 Pi 1.4.0 原生 MCP 委派 DSH 的独立审批和父子产物核验。Unix 硬崩溃时对 detached 子进程的清理仍不在已验证能力内。Windows 和 Linux 本地回归已执行；CI 已配置三平台，尚无远端 CI 执行证据。完整 V0.1 的 Tailscale、Codex/Mac↔Windows 链路仍需验收。见 `docs/ssh-bidirectional-mcp.md`。

@@ -193,8 +193,12 @@ impl AcpConnection {
         self.drain_updates(false, limit).await;
     }
     /// Finish recording the turn, including any partial text held for redaction.
+    /// The answer comes after everything queued before it: a turn with many
+    /// large tool results can take the consumer well over ten seconds on a
+    /// slow disk, and giving up early loses the answer. It returns as soon as
+    /// the queue is through.
     pub async fn finish_turn(&self) {
-        self.drain_updates(true, Duration::from_secs(10)).await;
+        self.drain_updates(true, Duration::from_secs(60)).await;
     }
     async fn drain_updates(&self, end_turn: bool, limit: Duration) {
         let (done, wait) = oneshot::channel();
