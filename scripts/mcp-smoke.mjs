@@ -25,6 +25,14 @@ let orphanedFixturePid;
 const checks = [];
 let stage = 'setup';
 const pass = name => checks.push({ name, status: 'pass' });
+function blockSeal(db, taskId) {
+  db.exec('PRAGMA busy_timeout=5000');
+  db.exec(`CREATE TRIGGER fixture_fail_seal BEFORE INSERT ON artifact_snapshots
+    WHEN new.task_id='${taskId}' BEGIN SELECT RAISE(ABORT,'fixture snapshot write failure'); END;`);
+  db.exec(`CREATE TRIGGER fixture_fail_seal_status BEFORE UPDATE ON test_delivery
+    WHEN new.seal_failed_at IS NOT NULL AND EXISTS(SELECT 1 FROM task_attempts WHERE attempt_id=new.attempt_id AND task_id='${taskId}')
+    BEGIN SELECT RAISE(ABORT,'fixture delivery status storage unavailable'); END;`);
+}
 const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=HarnessMesh Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
 async function freePort() {
@@ -505,7 +513,7 @@ try {
   register(fixed, 'check');
   register(zero, 'zero');
   register(timeout, 'timeout');
-  register(heldReport, 'hold-stdout');
+  register(heldReport, sqlite ? 'check' : 'hold-stdout');
   const recipeArgs = { node_id: target.node_id, agent_id: target.agent_id, project: 'mcp-demo',
     goal: 'fixture:reply', git_version: { mode: 'pinned', commit: pinned } };
   async function submitRecipe(test_recipe, overrides = {}) {
@@ -608,13 +616,8 @@ try {
   stage = 'seal-write-failure-and-retention-are-visible-from-original-receipts';
   if (sqlite) {
     const db = new sqlite.DatabaseSync(join(worker.dir, 'state.sqlite3'));
-    db.exec('PRAGMA busy_timeout=5000');
     const fault = await submitRecipe(fixed);
-    db.exec(`CREATE TRIGGER fixture_fail_seal BEFORE INSERT ON artifact_snapshots
-      WHEN new.task_id='${fault.request_id}' BEGIN SELECT RAISE(ABORT,'fixture snapshot write failure'); END;`);
-    db.exec(`CREATE TRIGGER fixture_fail_seal_status BEFORE UPDATE ON test_delivery
-      WHEN new.seal_failed_at IS NOT NULL AND EXISTS(SELECT 1 FROM task_attempts WHERE attempt_id=new.attempt_id AND task_id='${fault.request_id}')
-      BEGIN SELECT RAISE(ABORT,'fixture delivery status storage unavailable'); END;`);
+    blockSeal(db, fault.request_id);
     worker.mesh.call(['task', 'approve', fault.request_id]);
     const unavailableStorage = await until(async () => {
       const view = (await mcp.tool('mesh_get_request', {request_id:fault.request_id,kind:'task'})).structuredContent;
@@ -893,10 +896,19 @@ try {
   writeFileSync(policy, recipePolicy);
   worker.mesh.call(['policy', '--file', policy]);
   const unsealed = await submitRecipe(heldReport);
-  worker.mesh.call(['task', 'approve', unsealed.request_id]);
+  assert(unsealed.status === 'PENDING_APPROVAL', 'The crash fixture recipe was not admitted');
+  if (sqlite) {
+    // Keep the exit transaction intact and block the seal through the crash.
+    // A descendant inheriting stdout does not hold the pipe open on every OS.
+    const db = new sqlite.DatabaseSync(join(worker.dir, 'state.sqlite3'));
+    blockSeal(db, unsealed.request_id);
+    db.close();
+  }
+  await approveRecipe(unsealed.request_id);
   const beforeSeal = await until(async () => {
     const view = (await mcp.tool('mesh_get_request', {request_id:unsealed.request_id,kind:'task'})).structuredContent;
-    return view.test_delivery?.state === 'awaiting_seal' && view;
+    const state = sqlite ? 'storage_unavailable' : 'awaiting_seal';
+    return view.test_delivery?.state === state && view;
   }, 20, 'Missing durable checker exit before snapshot sealing');
   assert(beforeSeal.test_delivery.process_exit?.exit_code === 1, 'Waiting for sealing lost the checker exit');
   const crashBeforeSeal = once(worker.child, 'exit');
@@ -906,10 +918,13 @@ try {
   // phase after the crash, before startup recovery can remove a stopped lease.
   let phaseBeforeRecovery;
   if (sqlite) {
-    const db = new sqlite.DatabaseSync(join(worker.dir, 'state.sqlite3'), {readOnly:true});
+    const db = new sqlite.DatabaseSync(join(worker.dir, 'state.sqlite3'));
     phaseBeforeRecovery = db.prepare('SELECT phase FROM workspace_leases WHERE attempt_id=?').get(beforeSeal.attempt_id)?.phase;
+    const exit = db.prepare('SELECT process_exited_at,exit_code,seal_failed_at FROM test_delivery WHERE attempt_id=?').get(beforeSeal.attempt_id);
+    db.exec('DROP TRIGGER fixture_fail_seal; DROP TRIGGER fixture_fail_seal_status');
     db.close();
     assert(['may_be_running', 'stopped'].includes(phaseBeforeRecovery), 'The checker left no recorded workspace phase at the crash');
+    assert(exit?.process_exited_at && exit.exit_code === 1 && exit.seal_failed_at === null, 'The exit observation was not durable at the crash');
   }
   worker.child = await startDaemon(worker.dir, worker.mesh);
   const afterCrash = (await mcp.tool('mesh_get_request', {request_id:unsealed.request_id,kind:'task'})).structuredContent;
