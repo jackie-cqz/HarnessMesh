@@ -69,6 +69,28 @@ struct Daemon {
 }
 impl Daemon {
     fn start(dir: &Path) -> Self {
+        // This suite takes the paired fixture's registration as an explicit
+        // test authorization. Production pairing does not grant access.
+        let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+        for peer in store
+            .peers()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.status == "trusted")
+        {
+            for card in store.agents().unwrap() {
+                for project_id in card.project_ids {
+                    store
+                        .set_agent_access(&AgentAccess {
+                            peer_id: peer.card.node_id,
+                            agent_id: card.agent_id,
+                            project_id,
+                            mode: AgentAccessMode::Use,
+                        })
+                        .unwrap();
+                }
+            }
+        }
         let owned = dir.to_path_buf();
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -215,7 +237,7 @@ async fn sessions_span_paired_computers_with_delegation_permissions_and_access_r
     let owner_b = daemon_b.owner();
     let mut mcp = initialized(&a.dir).await;
 
-    // Pairing alone makes node-b's agents visible.
+    // The explicit fixture grants make node-b's agents visible.
     let listed = call(&mut mcp, "mesh_list_agents", json!({})).await;
     let refs: Vec<&str> = listed["agents"]
         .as_array()
@@ -497,6 +519,423 @@ async fn sessions_span_paired_computers_with_delegation_permissions_and_access_r
     daemon_b.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_session_default_is_checked_and_all_four_paths_preserve_the_target() {
+    use hmesh_core::projects::{Project, ProjectSource};
+
+    let root = tempfile::tempdir().unwrap();
+    let a = init(root.path(), "default-origin");
+    let b = init(root.path(), "default-executor");
+    let a_store = Store::open(&a.dir.join("state.sqlite3")).unwrap();
+    let b_store = Store::open(&b.dir.join("state.sqlite3")).unwrap();
+    a_store.trust_peer(&b.card).unwrap();
+    b_store.trust_peer(&a.card).unwrap();
+    let agent = register_fixture(&b, &root.path().join("registered"));
+    let selected = root.path().join("selected");
+    std::fs::create_dir(&selected).unwrap();
+    let selected = selected.canonicalize().unwrap();
+    b_store
+        .add_project(&Project {
+            project_id: "chosen-project".into(),
+            name: "Chosen project".into(),
+            path: selected.clone(),
+            source: ProjectSource::Added,
+            pinned: false,
+            hidden: false,
+            shared: true,
+            position: 0,
+            created_at: now(),
+            agent_ids: vec![],
+        })
+        .unwrap();
+    b_store
+        .set_agent_access(&AgentAccess {
+            peer_id: a.card.node_id,
+            agent_id: agent,
+            project_id: "chosen-project".into(),
+            mode: AgentAccessMode::Use,
+        })
+        .unwrap();
+    let origin = Daemon::start(&a.dir);
+    let executor = Daemon::start(&b.dir);
+    origin.ready().await;
+    executor.ready().await;
+    let owner = executor.owner();
+    let _: Value = owner
+        .post("/local/policy", &json!({"peers":{"default":"auto"}}))
+        .await
+        .unwrap();
+    let mut mcp = initialized(&a.dir).await;
+    let ref_name = format!("{}/{agent}", b.card.node_id);
+    let directory = call(&mut mcp, "mesh_list_agents", json!({})).await;
+    let target = directory["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agent_id"] == json!(agent))
+        .unwrap();
+    assert_eq!(target["default_project_id"], "demo");
+    let _: Value = owner
+        .post(
+            &format!("/local/agents/{agent}/session-default"),
+            &json!({"project_id":"chosen-project"}),
+        )
+        .await
+        .unwrap();
+    let old = mcp.handle(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_send","arguments":{"agent":ref_name,"expected_default_project":"demo","message":"must not execute"}}})).await.unwrap();
+    assert_eq!(
+        old["result"]["structuredContent"]["error"]["code"], "TASK_CONFLICT",
+        "{old}"
+    );
+    assert!(b_store.sessions(10).unwrap().is_empty());
+
+    let directory = call(&mut mcp, "mesh_list_agents", json!({})).await;
+    let target = directory["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agent_id"] == json!(agent))
+        .unwrap();
+    assert_eq!(target["default_project_id"], "chosen-project");
+    let first = call(&mut mcp, "mesh_send", json!({"agent":ref_name,"expected_default_project":target["default_project_id"],"message":"fixture:echo default","wait_seconds":15})).await;
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(first["project_id"], "chosen-project");
+    let request_id: Uuid = serde_json::from_value(first["request_id"].clone()).unwrap();
+    assert!(
+        a_store
+            .outbound_session_request(request_id)
+            .unwrap()
+            .is_some()
+    );
+    let session_id: Uuid = serde_json::from_value(first["session_id"].clone()).unwrap();
+    assert_eq!(
+        b_store.session(session_id).unwrap().cwd.as_deref(),
+        Some(selected.as_path())
+    );
+
+    let appended = call(&mut mcp, "mesh_send", json!({"request_id":Uuid::new_v4(),"node_id":b.card.node_id,"session_id":session_id,"message":"fixture:echo known session","wait_seconds":15})).await;
+    assert_eq!(appended["session_id"], json!(session_id));
+    assert_ne!(appended["turn_id"], first["turn_id"]);
+    let directory = call(
+        &mut mcp,
+        "mesh_list_sessions",
+        json!({"node_id":b.card.node_id,"agent_id":agent,"project_id":"chosen-project"}),
+    )
+    .await;
+    let found = directory["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == json!(session_id))
+        .unwrap();
+    let via_project = call(&mut mcp, "mesh_send", json!({"request_id":Uuid::new_v4(),"node_id":found["node_id"],"session_id":found["session_id"],"message":"fixture:echo discovered session","wait_seconds":15})).await;
+    assert_eq!(via_project["session_id"], json!(session_id));
+    assert_eq!(b_store.session(session_id).unwrap().turns, 3);
+
+    let explicit = call(&mut mcp, "mesh_send", json!({"request_id":Uuid::new_v4(),"agent":ref_name,"project":"chosen-project","message":"fixture:echo explicit project","wait_seconds":15})).await;
+    assert_eq!(explicit["project_id"], "chosen-project");
+    assert_ne!(explicit["session_id"], first["session_id"]);
+    origin.stop().await;
+    executor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn executor_deduplicates_concurrent_turns_without_an_origin_acknowledgement() {
+    let root = tempfile::tempdir().unwrap();
+    let a = init(root.path(), "turn-origin");
+    let b = init(root.path(), "turn-executor");
+    let a_store = Store::open(&a.dir.join("state.sqlite3")).unwrap();
+    let b_store = Store::open(&b.dir.join("state.sqlite3")).unwrap();
+    a_store.trust_peer(&b.card).unwrap();
+    b_store.trust_peer(&a.card).unwrap();
+    let agent = register_fixture(&b, &root.path().join("tracked-project"));
+    let observer = register_fixture(&a, &root.path().join("observer-project"));
+    let origin = Daemon::start(&a.dir);
+    let executor = Daemon::start(&b.dir);
+    origin.ready().await;
+    executor.ready().await;
+    let owner_b = executor.owner();
+    let _: Value = owner_b
+        .post("/local/policy", &json!({"peers":{"default":"confirm"}}))
+        .await
+        .unwrap();
+    let request = SessionTurnRequest {
+        request_id: Uuid::new_v4(),
+        node_id: b.card.node_id,
+        target: SessionTurnTarget::Open {
+            agent_id: agent,
+            project_id: None,
+        },
+        message: "fixture:echo no origin acknowledgement".into(),
+        expected_ledger: None,
+        origin_authorization: None,
+    };
+    a_store.remember_session_request(&request).unwrap();
+    let peer =
+        hmesh_transport::Client::new(&a, &b.card.endpoint, &b.card.fingerprint, false, false)
+            .unwrap();
+    let path = "/hmesh/v1/session-requests";
+    let (first, second) = tokio::join!(
+        peer.post::<_, SessionTurnReceipt>(path, &request),
+        peer.post::<_, SessionTurnReceipt>(path, &request)
+    );
+    let first = first.unwrap();
+    assert_eq!(first, second.unwrap());
+    assert_eq!(first.status, SessionTurnStatus::PendingApproval);
+    assert_eq!(b_store.sessions(10).unwrap().len(), 1);
+    assert!(
+        a_store
+            .outbound_session_request(request.request_id)
+            .unwrap()
+            .unwrap()
+            .1
+            .is_none()
+    );
+    let error = owner_b
+        .get::<Value>(&format!("{path}/{}", request.request_id))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::TaskUnknown);
+    let cancel_path = format!("{path}/{}/cancel", request.request_id);
+    let bad_turn = peer
+        .post::<_, Value>(&cancel_path, &json!({"turn_id":Uuid::new_v4()}))
+        .await
+        .unwrap_err();
+    assert_eq!(bad_turn.code, ErrorCode::TaskConflict);
+
+    // A second operation kind can legitimately reuse the same request UUID.
+    // Both reservation rows must be discoverable with one item per page.
+    let mut task = Envelope::new(
+        a.card.node_id,
+        "task.submit",
+        TaskSubmit::new(agent, "demo", "fixture:reply"),
+    );
+    task.request_id = request.request_id;
+    a_store.remember_outbound(b.card.node_id, &task).unwrap();
+    let admitted: TaskRecord = peer.post("/hmesh/v1/tasks", &task).await.unwrap();
+    assert_eq!(admitted.status, TaskStatus::PendingApproval);
+    assert!(
+        a_store
+            .cached_outbound_task(admitted.task_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        peer.get::<Value>("/local/recent-requests")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    origin.stop().await;
+    let origin = Daemon::start(&a.dir);
+    origin.ready().await;
+    let mut mcp = initialized(&a.dir).await;
+    let page = call(
+        &mut mcp,
+        "mesh_list_requests",
+        json!({"node_id":b.card.node_id,"limit":1}),
+    )
+    .await;
+    let second_page = call(
+        &mut mcp,
+        "mesh_list_requests",
+        json!({"node_id":b.card.node_id,"limit":1,"cursor":page["next_cursor"]}),
+    )
+    .await;
+    assert!(second_page["next_cursor"].is_null());
+    let (one, two) = (&page["requests"][0], &second_page["requests"][0]);
+    assert_ne!(one["kind"], two["kind"]);
+    for row in [one, two] {
+        assert_eq!(row["request_id"], json!(request.request_id));
+        assert_eq!(row["observation"], "reserved");
+        assert!(row["status"].is_null() && row["last_observed_at"].is_null());
+        assert!(row.get("message").is_none() && row.get("goal").is_none());
+    }
+    let task_row = if one["kind"] == "task" { one } else { two };
+    let turn_row = if one["kind"] == "session" { one } else { two };
+    let ambiguous = mcp.handle(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_get_request","arguments":{"request_id":request.request_id}}})).await.unwrap();
+    assert_eq!(
+        ambiguous["result"]["structuredContent"]["error"]["code"],
+        "TASK_CONFLICT"
+    );
+    assert!(
+        ambiguous["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pass kind")
+    );
+    let task_receipt = call(
+        &mut mcp,
+        "mesh_get_request",
+        json!({"request_id":task_row["request_id"],"kind":task_row["kind"]}),
+    )
+    .await;
+    assert_eq!(task_receipt["task_id"], json!(admitted.task_id));
+    assert_eq!(task_receipt["status"], "PENDING_APPROVAL");
+    assert_eq!(b_store.attempt_count(admitted.task_id).unwrap(), 0);
+    let excluded = call(
+        &mut mcp,
+        "mesh_list_requests",
+        json!({"node_id":Uuid::new_v4()}),
+    )
+    .await;
+    assert_eq!(excluded["requests"], json!([]));
+
+    let local_session = open(&origin.owner(), json!({"agent_id":observer})).await;
+    let mut limited =
+        Protocol::new(OwnerBackend::load_for_session(&a.dir, local_session.session_id).unwrap());
+    limited.handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"limited-observer","version":"1"}}})).await.unwrap();
+    for (tool, args) in [
+        ("mesh_list_requests", json!({})),
+        (
+            "mesh_get_request",
+            json!({"request_id":request.request_id,"kind":"task"}),
+        ),
+    ] {
+        let response = limited.handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}})).await.unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["error"]["code"], "PERMISSION_DENIED",
+            "{response}"
+        );
+    }
+    let recovered = call(
+        &mut mcp,
+        "mesh_get_request",
+        json!({"request_id":turn_row["request_id"],"kind":turn_row["kind"]}),
+    )
+    .await;
+    assert_eq!(recovered["turn_id"], json!(first.turn_id));
+    assert_eq!(recovered["status"], "pending_approval");
+    post(
+        &owner_b,
+        &format!("/local/sessions/{}/approve", first.session_id),
+    )
+    .await;
+    let receipt = call(
+        &mut mcp,
+        "mesh_wait",
+        json!({"request_id":request.request_id,"wait_seconds":30}),
+    )
+    .await;
+    assert_eq!(receipt["final_text"], "Echo #1: no origin acknowledgement");
+    assert_eq!(b_store.session(first.session_id).unwrap().turns, 1);
+    let _: TaskRecord = owner_b
+        .post(
+            &format!("/local/tasks/{}/approve", admitted.task_id),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = b_store.task(admitted.task_id).unwrap().status;
+            if status.is_terminal() {
+                assert_eq!(status, TaskStatus::Succeeded);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let final_task = call(
+        &mut mcp,
+        "mesh_get_request",
+        json!({"request_id":task_row["request_id"],"kind":task_row["kind"],"include_result":true}),
+    )
+    .await;
+    assert_eq!(
+        final_task["result"]["final_text"],
+        "Final answer: the build is green."
+    );
+    assert_eq!(b_store.attempt_count(admitted.task_id).unwrap(), 1);
+    origin.stop().await;
+    executor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tracked_cancel_before_acp_initialize_finishes_never_sends_the_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let instance = init(root.path(), "startup-cancellation");
+    let project = root.path().join("project");
+    let gate = root.path().join("allow-initialize");
+    let gate_path = gate.to_str().unwrap();
+    let agent = register_with_args(
+        &instance,
+        &project,
+        "gated",
+        &["--initialize-gate", gate_path, "--ignore-cancel"],
+    );
+    let daemon = Daemon::start(&instance.dir);
+    daemon.ready().await;
+    let mut mcp = initialized(&instance.dir).await;
+    let request = Uuid::new_v4();
+    let sent = call(
+        &mut mcp,
+        "mesh_send",
+        json!({"request_id":request,"agent":"gated","message":"fixture:create"}),
+    )
+    .await;
+    assert_eq!(sent["status"], "running");
+    assert_eq!(sent["agent_id"], json!(agent));
+    let marker = PathBuf::from(format!("{gate_path}.started"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "adapter did not start initializing"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cancelling = call(&mut mcp, "mesh_cancel", json!({"request_id":request})).await;
+    assert_eq!(cancelling["turn_id"], sent["turn_id"]);
+    assert!(matches!(
+        cancelling["status"].as_str(),
+        Some("cancelling" | "cancelled")
+    ));
+    let ended = call(
+        &mut mcp,
+        "mesh_wait",
+        json!({"request_id":request,"wait_seconds":5}),
+    )
+    .await;
+    assert_eq!(ended["status"], "cancelled", "{ended}");
+    assert_eq!(ended["final_text"], Value::Null);
+    std::fs::write(gate, "ready").unwrap();
+    let next = call(&mut mcp, "mesh_send", json!({"request_id":Uuid::new_v4(),"session_id":sent["session_id"],"node_id":instance.card.node_id,"message":"fixture:echo ready again","wait_seconds":15})).await;
+    assert_eq!(next["final_text"], "Echo #1: ready again");
+    assert!(!project.join("out/health.json").exists());
+    let slow = Uuid::new_v4();
+    let started = call(&mut mcp, "mesh_send", json!({"request_id":slow,"session_id":sent["session_id"],"node_id":instance.card.node_id,"message":"fixture:wait-after-output"})).await;
+    let id = serde_json::from_value(started["session_id"].clone()).unwrap();
+    until(&daemon.owner(), id, |_, events| {
+        events.iter().any(|event| {
+            event
+                .payload
+                .to_string()
+                .contains("partial reply before interruption")
+        })
+    })
+    .await;
+    let stopping = call(&mut mcp, "mesh_cancel", json!({"request_id":slow})).await;
+    assert_eq!(stopping["status"], "cancelling");
+    let stopped = call(
+        &mut mcp,
+        "mesh_wait",
+        json!({"request_id":slow,"wait_seconds":20}),
+    )
+    .await;
+    assert_eq!(stopped["status"], "cancelled", "{stopped}");
+    let resumed = call(&mut mcp, "mesh_send", json!({"request_id":Uuid::new_v4(),"session_id":sent["session_id"],"node_id":instance.card.node_id,"message":"fixture:echo restarted process","wait_seconds":15})).await;
+    assert!(
+        resumed["final_text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("restarted process"))
+    );
+    daemon.stop().await;
+}
+
 /// A computer set up with only MCP (`hmesh setup --mcp-only`) opens sessions
 /// on a paired computer through its MCP server and gets the answers, while
 /// that computer can open nothing on it, not even with its own agent there.
@@ -577,7 +1016,7 @@ async fn a_session_survives_a_daemon_restart_and_turns_can_be_cancelled() {
     let _: SessionRecord = owner
         .post(
             &format!("/local/sessions/{}/prompt", session.session_id),
-            &json!({"message":"fixture:wait"}),
+            &json!({"message":"fixture:wait-after-output"}),
         )
         .await
         .unwrap();
@@ -589,6 +1028,14 @@ async fn a_session_survives_a_daemon_restart_and_turns_can_be_cancelled() {
         .await
         .unwrap_err();
     assert_eq!(busy.code, ErrorCode::TaskConflict);
+    until(&owner, session.session_id, |s, events| {
+        s.status.is_busy()
+            && events.iter().any(|event| {
+                event.kind == "agent_message_chunk"
+                    && event.payload["text"] == "partial reply before interruption"
+            })
+    })
+    .await;
     let _ = post(
         &owner,
         &format!("/local/sessions/{}/cancel", session.session_id),
@@ -900,6 +1347,416 @@ async fn rejected_permissions_depth_and_running_children_are_enforced() {
         .unwrap_err();
     assert_eq!(closed.code, ErrorCode::PermissionDenied);
     daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_acp_native_and_injected_mcp_share_the_same_scope() {
+    unsafe { std::env::set_var("HMESH_MCP_COMMAND", env!("CARGO_BIN_EXE_hmesh-fixture")) };
+    let root = tempfile::tempdir().unwrap();
+    let a = init(root.path(), "node-a");
+    let b = init(root.path(), "node-b");
+    for (local, peer) in [(&a, &b), (&b, &a)] {
+        Store::open(&local.dir.join("state.sqlite3"))
+            .unwrap()
+            .trust_peer(&peer.card)
+            .unwrap();
+    }
+    let front = register_named(&a, &root.path().join("front"), "front");
+    register_named(&a, &root.path().join("worker"), "worker");
+    let private = register_named(&a, &root.path().join("private"), "private");
+    register_fixture(&b, &root.path().join("source"));
+    let daemon_a = Daemon::start(&a.dir);
+    let daemon_b = Daemon::start(&b.dir);
+    daemon_a.ready().await;
+    daemon_b.ready().await;
+    let owner_a = daemon_a.owner();
+    let owner_b = daemon_b.owner();
+    let _: Value = owner_a
+        .post(
+            &format!("/local/peers/{}/agent-access", b.card.node_id),
+            &json!({"agent_id":private,"project_id":"demo-private","mode":"private"}),
+        )
+        .await
+        .unwrap();
+    let private_session = open(
+        &owner_a,
+        json!({"agent_id":private,"message":"fixture:reply"}),
+    )
+    .await;
+    turn_done(&owner_a, private_session.session_id, 1).await;
+    let prompt = format!(
+        "fixture:check-mcp-scope {}",
+        json!({
+            "local":"node-a/worker", "peer":"node-b/fixture", "private_session":private_session.session_id
+        })
+    );
+    let opened = open(
+        &owner_b,
+        json!({"agent_id":front,"peer_id":a.card.node_id,"message":prompt}),
+    )
+    .await;
+    for turn in 1..=2 {
+        if turn == 2 {
+            let _: SessionRecord = owner_b
+                .post(
+                    &format!("/local/sessions/{}/prompt", opened.session_id),
+                    &json!({"message":prompt}),
+                )
+                .await
+                .unwrap();
+        }
+        let (record, _) = turn_done(&owner_b, opened.session_id, turn).await;
+        let transcript = record
+            .last_final_text
+            .as_deref()
+            .expect("fixture completed the MCP check");
+        let checked: Value = serde_json::from_str(transcript).expect(transcript);
+        assert_eq!(checked["injected"], checked["native"], "{checked}");
+        let scope = &checked["native"];
+        assert_eq!(scope["owner_tools_listed"], false, "{checked}");
+        assert_eq!(scope["private_session_denied"], true, "{checked}");
+        assert_eq!(scope["owner_request_denied"], true, "{checked}");
+        assert_eq!(scope["second_hop_denied"], true, "{checked}");
+        assert!(
+            !scope["agents"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("node-a/private")),
+            "{checked}"
+        );
+        assert!(
+            scope["agents"].as_array().unwrap().iter().all(|agent| agent
+                .as_str()
+                .is_some_and(|agent| agent.starts_with("node-a/"))),
+            "{checked}"
+        );
+        assert!(
+            scope["child_reply"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{checked}"
+        );
+    }
+    let mut native = Protocol::new(OwnerBackend::load(&a.dir).unwrap());
+    native.handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"native-owner","version":"1"}}})).await.unwrap();
+    let tools = native
+        .handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .await
+        .unwrap();
+    assert!(
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "mesh_get_request")
+    );
+    daemon_a.stop().await;
+    daemon_b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_managed_child_inherits_exact_grants_and_stops_after_origin_reconnects() {
+    use hmesh_core::native_delegation::{
+        BEARER_SCHEME, DelegationScope, NativeProfile, PROFILE_DIRECTORY,
+    };
+
+    unsafe { std::env::set_var("HMESH_MCP_COMMAND", env!("CARGO_BIN_EXE_hmesh-fixture")) };
+    let root = tempfile::tempdir().unwrap();
+    let target = init(root.path(), "node-a");
+    let source = init(root.path(), "node-b");
+    let target_store = Store::open(&target.dir.join("state.sqlite3")).unwrap();
+    let source_store = Store::open(&source.dir.join("state.sqlite3")).unwrap();
+    target_store.trust_peer(&source.card).unwrap();
+    source_store.trust_peer(&target.card).unwrap();
+    let front = register_named(&target, &root.path().join("front"), "front");
+    let worker = register_named(&target, &root.path().join("worker"), "worker");
+    let private = register_named(&target, &root.path().join("private"), "private");
+    let unrelated = register_fixture(&source, &root.path().join("unrelated"));
+    let executor = Daemon::start(&target.dir);
+    let sender = Daemon::start(&source.dir);
+    executor.ready().await;
+    sender.ready().await;
+    let execution_owner = executor.owner();
+    let source_owner = sender.owner();
+    let profile: NativeProfile = source_owner
+        .post(
+            "/local/native/profiles",
+            &json!({"harness":"pi","label":"Pi fixture"}),
+        )
+        .await
+        .unwrap();
+    let secret = std::fs::read_to_string(
+        source
+            .dir
+            .join(PROFILE_DIRECTORY)
+            .join(profile.profile_id.to_string()),
+    )
+    .unwrap();
+    let credential = format!("{BEARER_SCHEME}{}:{secret}", profile.profile_id);
+    let native = hmesh_daemon::managed_mcp_client(&source, &credential).unwrap();
+    let _: NativeProfile = native
+        .post("/local/native/connect", &json!({}))
+        .await
+        .unwrap();
+    source_store
+        .set_native_scope(
+            source.card.node_id,
+            profile.profile_id,
+            DelegationScope::CrossComputer,
+            false,
+        )
+        .unwrap();
+    for agent in [front, worker, private] {
+        target_store.set_native_receiver(agent, true).unwrap();
+    }
+    let grant = |id, project, mode| {
+        target_store
+            .set_native_receiver_grant(
+                source.card.node_id,
+                profile.profile_id,
+                id,
+                project,
+                Some(hmesh_core::native_delegation::DelegationKind::Session),
+                mode,
+            )
+            .unwrap()
+    };
+    grant(front, "demo-front", true);
+
+    let private_session = open(
+        &execution_owner,
+        json!({"agent_id":private,"message":"fixture:reply"}),
+    )
+    .await;
+    turn_done(&execution_owner, private_session.session_id, 1).await;
+    let probe = format!(
+        "fixture:check-mcp-scope {}",
+        json!({
+            "local":"node-a/worker","peer":format!("{}/{}",source.card.node_id,unrelated),"private_session":private_session.session_id,
+        })
+    );
+    let submit = |message: String| {
+        let native = native.clone();
+        async move {
+            let result:Value=native.post("/local/session-requests",&json!({
+                "request_id":Uuid::new_v4(),"node_id":target.card.node_id,
+                "target":{"operation":"open","agent_id":front,"project_id":"demo-front"},"message":message,
+            })).await.unwrap();
+            Uuid::parse_str(result["session_id"].as_str().unwrap()).unwrap()
+        }
+    };
+    let denied = submit(probe.clone()).await;
+    let (report, _) = turn_done(&execution_owner, denied, 1).await;
+    let checked: Value = serde_json::from_str(report.last_final_text.as_deref().unwrap()).unwrap();
+    assert_eq!(checked["native"], checked["injected"], "{checked}");
+    assert!(checked["native"]["child_reply"].is_null(), "{checked}");
+    assert!(
+        !checked["native"]["agents"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("node-a/worker"))
+    );
+
+    grant(worker, "demo-worker", true);
+    let passed = submit(probe).await;
+    let (report, _) = turn_done(&execution_owner, passed, 1).await;
+    let checked: Value = serde_json::from_str(report.last_final_text.as_deref().unwrap()).unwrap();
+    assert_eq!(checked["native"], checked["injected"], "{checked}");
+    assert!(checked["native"]["child_reply"].as_str().is_some());
+    assert_eq!(checked["native"]["second_hop_denied"], true);
+    assert_eq!(checked["native"]["private_session_denied"], true);
+
+    let wait_for_child = |parent: Uuid| {
+        let store = target_store.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                for record in store.sessions(200).unwrap() {
+                    if record
+                        .origin
+                        .chain
+                        .last()
+                        .is_some_and(|link| link.session_id == parent)
+                    {
+                        return record;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "child never admitted for {parent}"
+                );
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        }
+    };
+    let completed_child = wait_for_child(passed).await;
+    let subsequent = format!(
+        "fixture:check-mcp-scope {}",
+        json!({
+            "local":"node-a/worker","peer":format!("{}/{}",source.card.node_id,unrelated),
+            "private_session":completed_child.session_id,
+        })
+    );
+    let _: Value = native
+        .post(
+            "/local/session-requests",
+            &json!({
+                "request_id":Uuid::new_v4(),"node_id":target.card.node_id,
+                "target":{"operation":"append","session_id":passed},"message":subsequent,
+            }),
+        )
+        .await
+        .unwrap();
+    let (report, _) = turn_done(&execution_owner, passed, 2).await;
+    let next: Value = serde_json::from_str(report.last_final_text.as_deref().unwrap()).unwrap();
+    assert_eq!(next["native"], next["injected"], "{next}");
+    assert_eq!(
+        next["native"]["private_session_denied"], true,
+        "adjacent turn read a child it did not open"
+    );
+    assert!(next["native"]["child_reply"].as_str().is_some());
+
+    let parent = submit("fixture:delegate node-a/worker fixture:wait-after-output".into()).await;
+    let child = wait_for_child(parent).await;
+    let child_turn = child.active_turn_id.unwrap();
+    let child_scope = target_store
+        .native_managed_turn(child_turn)
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_scope.sender, source.card.node_id);
+    assert_eq!(child_scope.origin.profile_id, profile.profile_id);
+    assert_eq!(
+        child_scope.parent,
+        target_store.session(parent).unwrap().active_turn_id
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !target_store
+        .native_execution_begun(
+            hmesh_core::native_delegation::DelegationKind::Session,
+            child_turn,
+        )
+        .unwrap()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "child never confirmed its fresh start"
+        );
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    sender.stop().await;
+    source_store
+        .set_native_scope(
+            source.card.node_id,
+            profile.profile_id,
+            DelegationScope::Denied,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        target_store.session(child.session_id).unwrap().status,
+        SessionStatus::Running
+    );
+    assert!(
+        !target_store
+            .native_managed_turn(child_turn)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    let sender = Daemon::start(&source.dir);
+    sender.ready().await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let receipt = target_store.session_turn_by_id(child_turn).unwrap();
+        if receipt.status.is_terminal() {
+            assert_eq!(receipt.status, SessionTurnStatus::Cancelled, "{receipt:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child never stopped after reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    assert!(
+        target_store
+            .native_managed_turn(child_turn)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+
+    source_store
+        .set_native_scope(
+            source.card.node_id,
+            profile.profile_id,
+            DelegationScope::CrossComputer,
+            false,
+        )
+        .unwrap();
+    let _: Value = execution_owner
+        .post(
+            &format!("/local/peers/{}/access", source.card.node_id),
+            &json!({"access":"confirm"}),
+        )
+        .await
+        .unwrap();
+    let parent = submit("fixture:delegate node-a/worker fixture:reply".into()).await;
+    let parent_turn = target_store
+        .session(parent)
+        .unwrap()
+        .active_turn_id
+        .unwrap();
+    post(
+        &execution_owner,
+        &format!("/local/sessions/{parent}/approve"),
+    )
+    .await;
+    let pending = wait_for_child(parent).await;
+    assert_eq!(pending.status, SessionStatus::PendingApproval);
+    assert_eq!(pending.approver, Approver::Local);
+    let pending_turn = pending.active_turn_id.unwrap();
+    // Withdraw exactly that parent during the child's approval wait. If the
+    // parent has already returned the pending child, closing it still cancels
+    // unfinished work associated with its recorded turns.
+    assert_eq!(
+        target_store
+            .native_managed_turn(pending_turn)
+            .unwrap()
+            .unwrap()
+            .parent,
+        Some(parent_turn)
+    );
+    post(&execution_owner, &format!("/local/sessions/{parent}/close")).await;
+    let late = execution_owner
+        .post::<_, Value>(
+            &format!("/local/sessions/{}/approve", pending.session_id),
+            &json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        late.code,
+        ErrorCode::PermissionDenied | ErrorCode::TaskConflict
+    ));
+    assert!(
+        !target_store
+            .native_execution_begun(
+                hmesh_core::native_delegation::DelegationKind::Session,
+                pending_turn
+            )
+            .unwrap()
+    );
+    assert!(
+        target_store
+            .native_managed_turn(pending_turn)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+
+    sender.stop().await;
+    executor.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2904,9 +3761,7 @@ async fn each_turn_of_a_session_updates_its_progress_thread() {
         "the session itself is idle"
     );
     assert_eq!(thread.links[0].url, "https://example.com/pr/9");
-    // The agent's own `hmesh mcp` (configured by its owner, not bound to the
-    // session) speaks for the session it runs in, too.
-    let mut own = Protocol::new(OwnerBackend::load_inside(&a.dir, Some(asked.session_id)).unwrap());
+    let mut own = Protocol::new(OwnerBackend::load_for_session(&a.dir, asked.session_id).unwrap());
     own.handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}}}))
         .await
         .unwrap();
@@ -3099,7 +3954,7 @@ async fn until_thread(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn paired_computers_see_each_others_progress_and_strangers_do_not() {
+async fn paired_computers_see_only_authorized_progress_and_strangers_do_not() {
     use hmesh_core::progress::*;
     let root = tempfile::tempdir().unwrap();
     let a = init(root.path(), "a");
@@ -3119,21 +3974,158 @@ async fn paired_computers_see_each_others_progress_and_strangers_do_not() {
     db.ready().await;
     dc.ready().await;
     let (owner_a, owner_b) = (da.owner(), db.owner());
+    let private_marker = "private-progress-fixture-mark";
     let on_b = open(
         &owner_b,
-        json!({"agent_id":agent_b,"message":"fixture:reply"}),
+        json!({"agent_id":agent_b,"message":format!("fixture:echo {private_marker}")}),
     )
     .await;
     turn_done(&owner_b, on_b.session_id, 1).await;
-    let _: ProgressThread = owner_b
-        .post("/local/progress", &json!({"client":"codex","folder":"/srv/api","state":"blocked","summary":"needs a database password"}))
+    let report: ProgressThread = owner_b
+        .post("/local/progress", &json!({"client":"codex","folder":"/srv/api","state":"blocked","summary":"waiting for fixture input"}))
         .await
         .unwrap();
     let _: ProgressThread = owner_a
         .post("/local/progress", &json!({"client":"claude-code","folder":"/home/me/web","state":"working","summary":"styling"}))
         .await
         .unwrap();
-    // node-a sees its own thread and both of node-b's, each with its computer.
+    let mut mcp = initialized(&a.dir).await;
+    let scope = json!({"node_id":b.card.node_id, "session_id":on_b.session_id});
+    assert!(
+        board(&owner_a)
+            .await
+            .threads
+            .iter()
+            .all(|t| t.node_id == a.card.node_id)
+    );
+    let directory = call(
+        &mut mcp,
+        "mesh_list_sessions",
+        json!({"node_id":b.card.node_id}),
+    )
+    .await;
+    assert_eq!(directory["sessions"], json!([]));
+    let _: Value = owner_b
+        .post(
+            &format!("/local/projects/{}", on_b.project_id),
+            &json!({"shared":true}),
+        )
+        .await
+        .unwrap();
+    let policy = |read_history: bool, append: bool, use_context: bool| {
+        json!({
+            "peers":{"default":"confirm"},
+            "session_shares":[{"peer":a.card.node_id,"session":on_b.session_id,"use_context":use_context,
+                "access":{"list":true,"read_history":read_history,"append":append}}],
+            "report_shares":[{"peer":a.card.node_id,"thread":report.thread_id,"content":true}]
+        })
+    };
+    let error = owner_b
+        .post::<_, Value>("/local/policy", &policy(false, true, false))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    let _: Value = owner_b
+        .post("/local/policy", &policy(false, true, true))
+        .await
+        .unwrap();
+    let scoped_board = board(&owner_a).await;
+    assert!(
+        !serde_json::to_string(&scoped_board)
+            .unwrap()
+            .contains(private_marker)
+    );
+    assert!(
+        scoped_board
+            .threads
+            .iter()
+            .any(|t| t.session_id == Some(on_b.session_id) && t.title == "共享会话")
+    );
+    let legacy =
+        hmesh_transport::Client::new(&a, &b.card.endpoint, &b.card.fingerprint, false, false)
+            .unwrap();
+    let legacy_threads: ProgressShare = legacy.get("/hmesh/v1/progress").await.unwrap();
+    assert!(
+        !serde_json::to_string(&legacy_threads)
+            .unwrap()
+            .contains(private_marker)
+    );
+    let hidden_history = owner_a
+        .get::<Value>(&format!(
+            "/local/session-directory/{}/{}/events",
+            b.card.node_id, on_b.session_id
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(hidden_history.code, ErrorCode::TaskUnknown);
+    let directory = call(
+        &mut mcp,
+        "mesh_list_sessions",
+        json!({"node_id":b.card.node_id,"agent_id":agent_b,"project_id":on_b.project_id,"limit":1}),
+    )
+    .await;
+    assert_eq!(
+        directory["sessions"][0]["session_id"],
+        json!(on_b.session_id)
+    );
+    assert_eq!(directory["sessions"][0]["title"], "共享会话");
+    assert_eq!(directory["sessions"][0]["can_continue"], true);
+    let mut continuation = scope.clone();
+    continuation["message"] = json!("fixture:echo shared approved");
+    let pending = call(&mut mcp, "mesh_send", continuation.clone()).await;
+    assert_eq!(pending["status"], "pending_approval");
+    assert_eq!(pending["final_text"], Value::Null);
+    let _: Value = owner_b
+        .post("/local/policy", &policy(true, false, false))
+        .await
+        .unwrap();
+    let approval = format!("/local/sessions/{}/approve", on_b.session_id);
+    assert!(
+        owner_b
+            .post::<_, Value>(&approval, &json!({}))
+            .await
+            .is_err()
+    );
+    let unblocked = page(&owner_b, on_b.session_id, 0, 0).await.session;
+    assert_eq!(unblocked.status, SessionStatus::Idle);
+    assert_eq!(unblocked.turns, 1);
+    assert!(unblocked.pending_message.is_none());
+    let history = call(&mut mcp, "mesh_get_session", scope.clone()).await;
+    assert!(history.to_string().contains(private_marker));
+
+    let _: Value = owner_b
+        .post("/local/policy", &policy(true, true, true))
+        .await
+        .unwrap();
+    let pending = call(&mut mcp, "mesh_send", continuation.clone()).await;
+    assert_eq!(pending["status"], "pending_approval");
+    post(&owner_b, &approval).await;
+    let finished = until_thread(&owner_a, on_b.session_id, |t| {
+        t.summary.contains("shared approved")
+    })
+    .await;
+    assert!(finished.detail.files.is_empty());
+    // The progress report can arrive while the executor is still closing the turn.
+    turn_done(&owner_b, on_b.session_id, 2).await;
+    continuation["message"] = json!("fixture:wait");
+    call(&mut mcp, "mesh_send", continuation).await;
+    post(&owner_b, &approval).await;
+    until(&owner_b, on_b.session_id, |record, _| {
+        record.status == SessionStatus::Running
+    })
+    .await;
+    let _: Value = owner_b
+        .post("/local/policy", &policy(true, false, false))
+        .await
+        .unwrap();
+    let (stopped, _) = until(&owner_b, on_b.session_id, |record, _| {
+        record.status == SessionStatus::Idle
+    })
+    .await;
+    assert_eq!(stopped.last_stop_reason.as_deref(), Some("cancelled"));
+    assert!(stopped.shared_turn_from.is_none());
+
+    // Only the explicitly shared threads leave node-b.
     let seen = board(&owner_a).await;
     assert_eq!(seen.node_id, a.card.node_id);
     let from_b: Vec<&ProgressThread> = seen
@@ -3165,6 +4157,40 @@ async fn paired_computers_see_each_others_progress_and_strangers_do_not() {
     assert_eq!(peer.status, "ok");
     assert_eq!(seen.omitted, 0);
 
+    // Usage permission is independent of transcript permission.
+    let turns = page(&owner_b, on_b.session_id, 0, 0).await.session.turns;
+    prompt(&owner_b, on_b.session_id, "fixture:usage").await;
+    turn_done(&owner_b, on_b.session_id, turns + 1).await;
+    let usage_reported = until_thread(&owner_b, on_b.session_id, |thread| {
+        thread.detail.usage.is_some()
+    })
+    .await;
+    assert_eq!(
+        usage_reported.detail.usage.unwrap()["turn"]["total_tokens"],
+        40
+    );
+    let text_only = until_thread(&owner_a, on_b.session_id, |_| true).await;
+    assert!(text_only.detail.usage.is_none());
+    let mut usage_only = policy(false, false, false);
+    usage_only["session_shares"][0]["read_usage"] = json!(true);
+    let _: Value = owner_b.post("/local/policy", &usage_only).await.unwrap();
+    let scoped_usage = until_thread(&owner_a, on_b.session_id, |thread| {
+        thread.detail.usage.is_some()
+    })
+    .await;
+    assert_eq!(scoped_usage.title, "共享会话");
+    assert!(scoped_usage.summary.is_empty());
+    assert_eq!(
+        scoped_usage.detail.usage.unwrap()["turn"]["total_tokens"],
+        40
+    );
+    let _: Value = owner_b
+        .post("/local/policy", &policy(true, false, false))
+        .await
+        .unwrap();
+    let revoked = until_thread(&owner_a, on_b.session_id, |_| true).await;
+    assert!(revoked.detail.usage.is_none());
+
     // A session hidden on node-b is not shown to node-a.
     let _: Value = owner_b
         .post(
@@ -3183,8 +4209,9 @@ async fn paired_computers_see_each_others_progress_and_strangers_do_not() {
 
     // Many long lines on node-b still reach node-a: the most current that
     // fit in one reply, and the board says how many were left out.
+    let mut long_reports = vec![];
     for i in 0..300 {
-        let _: ProgressThread = owner_b
+        let thread: ProgressThread = owner_b
             .post(
                 "/local/progress",
                 &json!({"thread":format!("long-{i}"),"client":"客户端".repeat(21),"agent":"代理".repeat(32),
@@ -3194,7 +4221,12 @@ async fn paired_computers_see_each_others_progress_and_strangers_do_not() {
             )
             .await
             .unwrap();
+        long_reports.push(json!({"peer":a.card.node_id,"thread":thread.thread_id,"content":true}));
     }
+    let _: Value = owner_b
+        .post("/local/policy", &json!({"report_shares":long_reports}))
+        .await
+        .unwrap();
     let seen = board(&owner_a).await;
     let peer = seen
         .peers

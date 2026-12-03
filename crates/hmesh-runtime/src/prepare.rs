@@ -225,7 +225,10 @@ pub fn prepare(
         bail!("unsupported tool name in local allowlist");
     }
     fs::create_dir_all(directory)?;
-    let (command, secrets) = agent_launch(config, data_dir, task.agent_id, service, None, relay)?;
+    let (mut command, secrets) =
+        agent_launch(config, data_dir, task.agent_id, service, None, relay)?;
+    // A one-off execution has no MCP session to which the tools can be bound.
+    command.env(hmesh_core::progress::MANAGED_MCP_ENV, "unavailable");
     let prompt = if task.request.inputs.is_empty() {
         task.request.goal.clone()
     } else {

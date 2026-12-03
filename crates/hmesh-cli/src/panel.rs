@@ -7,9 +7,11 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use hmesh_core::native_delegation::{self, DelegationScope};
+use hmesh_core::recent_requests::{self, RecentRequestsQuery, RequestKind};
 use hmesh_core::{
-    GitVersionRequirement, GitVersionState, MeshError, NodeConfig, PeerAccessRequest, RunLimits,
-    TaskAcceptanceContract, TaskSubmit, now,
+    AgentAccessMode, GitVersionRequirement, GitVersionState, HarnessKind, MeshError, NodeConfig,
+    PeerAccessRequest, RunLimits, TaskAcceptanceContract, TaskSubmit, now,
 };
 use hmesh_daemon::{OnboardingRequest, RemoteTask, VerificationRequest};
 use hmesh_security::Instance;
@@ -43,7 +45,20 @@ const KNOWN_FEATURES: &[&str] = &[
     "pairing-nearby-v1",
     "session-commands-v1",
     "agent-projects-v1",
+    "agent-project-access-v1",
     "progress-v1",
+    "native-panel-controls-v1",
+    "native-history-handback-v1",
+    recent_requests::FEATURE,
+    crate::artifact_download::FEATURE,
+    hmesh_core::agent_inventory::FEATURE,
+    hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,
+    hmesh_core::agent_inventory::MCP_VERIFY_FEATURE,
+    hmesh_core::agent_inventory::MCP_DETACH_FEATURE,
+    hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE,
+    hmesh_core::agent_inventory::GUIDED_FEATURE,
+    native_delegation::FEATURE,
+    hmesh_core::task_approval::REPLACEMENT_FEATURE,
     "peer-addresses-v1",
     "trusted-networks-v1",
     "peer-finding-v1",
@@ -240,6 +255,11 @@ pub async fn run(
             }),
         )
         .route("/api/runtime", get(runtime))
+        .route("/api/startup", get(read_startup).post(save_startup))
+        .route(
+            "/api/peers/{id}/session-shares",
+            get(read_session_shares).post(save_session_share),
+        )
         .route("/api/overview", get(overview))
         .route("/api/panel/stop", post(stop_panel))
         .route("/api/tasks", post(create_task))
@@ -252,12 +272,27 @@ pub async fn run(
         .route("/api/tasks/{id}/preflight", get(existing_task_preflight))
         .route("/api/tasks/{id}/verify", post(verify_artifact))
         .route("/api/requests/{id}/recover", post(recover))
+        .route("/api/recent-requests", get(recent_request_page))
+        .route("/api/recent-requests/{id}", get(recent_request_detail))
+        .route(
+            "/api/recent-requests/{id}/cancel-session",
+            post(cancel_origin_session),
+        )
+        .route(
+            "/api/recent-requests/{id}/artifacts",
+            get(request_artifacts).post(save_request_artifact),
+        )
         .route("/api/tasks/{id}/events", get(events))
         .route("/api/tasks/{id}/{action}", post(task_action))
         .route("/api/agents/{id}/{action}", post(agent_action))
         .route("/api/services/{id}/{action}", post(service_action))
         .route("/api/peers/{id}/agents", get(remote_agents))
         .route("/api/peers/{id}/access", post(set_peer_access))
+        .route("/api/peers/{id}/revoke", post(revoke_peer))
+        .route(
+            "/api/peers/{id}/agent-access",
+            get(agent_access).post(set_agent_access),
+        )
         .route("/api/peers/{id}/addresses", post(set_peer_addresses))
         .route("/api/networks/trust", post(trust_network))
         .route("/api/pairs/request", post(request_pair))
@@ -374,6 +409,56 @@ pub async fn run(
             }),
         )
         .route("/api/agents/detect", get(detect_agents))
+        .route("/api/agent-directory", get(agent_directory))
+        .route(
+            "/api/agent-inventory",
+            get(read_inventory).post(scan_inventory),
+        )
+        .route("/api/agent-inventory/{profile}/bind", post(bind_inventory))
+        .route(
+            "/api/agent-inventory/onboard/{harness}",
+            get(inspect_onboarding).post(prepare_onboarding),
+        )
+        .route("/api/agents/{id}/verify", post(verify_onboarding))
+        .route(
+            "/api/agent-inventory/mcp/{harness}",
+            get(preview_inventory_mcp).post(apply_inventory_mcp),
+        )
+        .route("/api/agent-inventory/legacy-mcp", get(read_legacy_mcp))
+        .route(
+            "/api/agent-inventory/legacy-mcp/{harness}/detach",
+            get(preview_legacy_mcp_detach).post(apply_legacy_mcp_detach),
+        )
+        .route("/api/native/profiles", get(read_native_profiles))
+        .route("/api/native/profiles/{id}", post(save_native_profile))
+        .route(
+            "/api/native/profiles/{id}/verify-mcp",
+            post(verify_native_mcp),
+        )
+        .route(
+            "/api/native/profiles/{id}/detach",
+            get(preview_profile_detach).post(detach_profile),
+        )
+        .route(
+            "/api/native/profiles/{id}/usage-scope",
+            post(save_native_usage_scope),
+        )
+        .route(
+            "/api/native/receivers/{id}",
+            get(read_native_receiver).post(save_native_receiver),
+        )
+        .route(
+            "/api/native/discovery/{id}",
+            get(read_native_discovery).post(save_native_discovery),
+        )
+        .route(
+            "/api/agents/{id}/session-default",
+            post(save_session_default),
+        )
+        .route(
+            "/api/peers/{id}/capabilities",
+            get(inspect_peer_capabilities),
+        )
         .route(
             "/api/agents/install",
             get(installable_agents).post(install_agent),
@@ -388,6 +473,10 @@ pub async fn run(
         .route("/api/projects/{id}", post(update_project))
         .route("/api/projects/{id}/remove", post(remove_project))
         .route("/api/projects/{id}/history", get(project_history))
+        .route(
+            "/api/projects/{id}/adopt-native",
+            post(adopt_native_session),
+        )
         .route("/api/history", get(history_folders))
         .route("/api/folders/pick", post(pick_folder))
         .route("/api/folders/history", get(folder_history))
@@ -395,6 +484,14 @@ pub async fn run(
         .route("/api/sessions", get(sessions).post(open_session))
         .route("/api/sessions/summary", get(session_summary))
         .route("/api/progress", get(progress))
+        .route(
+            "/api/progress/sessions/{id}/receipt",
+            get(progress_execution_receipt),
+        )
+        .route(
+            "/api/progress/sessions/{id}/cancel",
+            post(cancel_progress_execution),
+        )
         .route("/api/sessions/{id}/events", get(session_events))
         .route("/api/sessions/{id}/prompt", post(session_prompt))
         .route("/api/sessions/{id}/config", post(session_config))
@@ -492,6 +589,17 @@ async fn ready_client(instance: &Instance) -> anyhow::Result<Option<Client>> {
 
 fn runtime_view(status: Option<&Value>) -> Value {
     let running = status.is_some_and(|s| s["running"] == true);
+    let restore_review = status
+        .and_then(|s| s.get("restore_review"))
+        .and_then(|review| {
+            serde_json::from_value::<hmesh_store::RestoreReview>(review.clone()).ok()
+        });
+    let maintenance = status
+        .and_then(|s| s.get("maintenance"))
+        .and_then(|record| {
+            serde_json::from_value::<hmesh_core::NodeMaintenance>(record.clone()).ok()
+        })
+        .filter(|record| record.paused);
     let features: Vec<&str> = status
         .and_then(|s| s["api_features"].as_array())
         .into_iter()
@@ -504,7 +612,11 @@ fn runtime_view(status: Option<&Value>) -> Value {
     let development_workflows = running && features.contains(&"development-workflows-v1");
     let sessions = running && features.contains(&"acp-sessions-v1");
     let project_collaboration = running && features.contains(&"project-collaboration-v1");
-    let mode = if !task_workflow || !task_preflight {
+    let mode = if restore_review.is_some() {
+        "restore_review"
+    } else if maintenance.is_some() {
+        "maintenance"
+    } else if !task_workflow || !task_preflight {
         "read_only"
     } else if development_workflows {
         "full"
@@ -513,14 +625,16 @@ fn runtime_view(status: Option<&Value>) -> Value {
     };
     let schema = status.and_then(|s| s["schema_version"].as_i64());
     // Losing contact with the owner API does not establish that an upgrade is needed.
-    let upgrade_required =
-        running && (mode != "full" || schema.is_some_and(|version| version < CLI_SCHEMA_VERSION));
+    let upgrade_required = running
+        && restore_review.is_none()
+        && maintenance.is_none()
+        && (mode != "full" || schema.is_some_and(|version| version < CLI_SCHEMA_VERSION));
     let steps = if upgrade_required {
         vec![
             "先确认运行中的 Daemon、节点目录和未结束任务；当前面板不会停止或升级它。",
-            "在该节点本机使用旧版本 CLI 正常停止 Daemon，再创建并检查私有备份。",
+            "用新版 CLI 进入维护并排空执行。旧 Daemon 需要先停用调用方、核对执行，再运行 maintenance seal-legacy，最后停止 Daemon。",
             "使用新运行包执行 upgrade check 和 upgrade prepare，核对平台、文件校验和与数据库版本。",
-            "显式从新版本启动同一节点，重新检查任务和工件；通过 startup status 核对登录自启引用，必要时重新安装。",
+            "用 maintenance select 选定新包并核对登录自启引用。从新包启动同一节点，核对构建、任务与工件后再用 maintenance resume 解封。",
         ]
     } else {
         Vec::new()
@@ -531,12 +645,13 @@ fn runtime_view(status: Option<&Value>) -> Value {
             "running":running,
             "version":status.and_then(|s|s["daemon_version"].as_str()).filter(|v|v.len()<=64 && v.starts_with(|c:char|c.is_ascii_digit()) && v.bytes().filter(|c|*c==b'.').count()>=2 && v.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'.'|b'-'|b'+'))),
             "pid":status.and_then(|s|s["pid"].as_u64()),
+            "build_sha256":status.and_then(|s|s["build_sha256"].as_str()).filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
             "schema_version":schema,
             "network":status.and_then(|s|s["network"].as_str()).filter(|v|matches!(*v,"loopback"|"tailscale")),
             "api_features":features
         },
         "capabilities":{"task_workflow":task_workflow,"task_preflight":task_preflight,"development_workflows":development_workflows,"sessions":sessions,"project_collaboration":project_collaboration,"agent_settings":running && features.contains(&"agent-settings-v1"),"agent_service_test":running && features.contains(&"agent-service-test-v1"),"session_commands":running && features.contains(&"session-commands-v1"),"agent_own_login":running && features.contains(&"agent-own-login-v1"),"agent_service_relay":running && features.contains(&"agent-service-relay-v1"),"pairing":running && features.contains(&"pairing-auto-complete-v1"),"projects":running && features.contains(&"agent-projects-v1"),"folder_picker":running && features.contains(&"agent-projects-v1") && crate::folder_picker::picker(None).is_some(),"pairing_nearby":running && features.contains(&"pairing-nearby-v1"),"peer_addresses":running && features.contains(&"peer-addresses-v1"),"trusted_networks":running && features.contains(&"trusted-networks-v1"),"peer_finding":running && features.contains(&"peer-finding-v1"),"relays":running && features.contains(&"relay-v1"),"progress":running && features.contains(&"progress-v1")},
-        "mode":mode,"upgrade":{"required":upgrade_required,"steps":steps,"automatic":false}
+        "mode":mode,"restore_review":restore_review,"maintenance":maintenance,"upgrade":{"required":upgrade_required,"steps":steps,"automatic":false}
     })
 }
 async fn current_runtime(s: &Panel) -> Value {
@@ -567,13 +682,42 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
     let development = path.starts_with("/api/development/");
     let session_commands = path.starts_with("/api/sessions/")
         && matches!(path.rsplit('/').next(), Some("command" | "commands"));
+    let agent_access = path.starts_with("/api/peers/") && path.ends_with("/agent-access");
+    let recent_requests =
+        path == "/api/recent-requests" || path.starts_with("/api/recent-requests/");
+    let snapshot_delivery = recent_requests && path.ends_with("/artifacts");
+    let inventory = path == "/api/agent-inventory" || path.starts_with("/api/agent-inventory/");
+    let inventory_mcp = path.starts_with("/api/agent-inventory/mcp/");
+    let guided_onboarding = path.starts_with("/api/agent-inventory/onboard/")
+        || (path.starts_with("/api/agents/") && path.ends_with("/verify"));
+    let native_profiles =
+        path == "/api/native/profiles" || path.starts_with("/api/native/profiles/");
+    let mcp_feature = if path.starts_with("/api/agent-inventory/legacy-mcp") {
+        Some(hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE)
+    } else if native_profiles && path.ends_with("/detach") {
+        Some(hmesh_core::agent_inventory::MCP_DETACH_FEATURE)
+    } else if native_profiles && path.ends_with("/verify-mcp") {
+        Some(hmesh_core::agent_inventory::MCP_VERIFY_FEATURE)
+    } else {
+        None
+    };
     let preflight = path == "/api/tasks/preflight"
         || (path.starts_with("/api/tasks/") && path.ends_with("/preflight"));
-    if path != "/api/panel/stop" && (write || development || preflight || session_commands) {
+    if path != "/api/panel/stop"
+        && (write
+            || development
+            || preflight
+            || session_commands
+            || agent_access
+            || recent_requests
+            || inventory
+            || guided_onboarding
+            || native_profiles)
+    {
         // Read capabilities for each protected request, not just panel startup:
         // an owner can replace/restart a Daemon while this panel remains open.
         let view = current_runtime(s).await;
-        if write && view["mode"] == "read_only" {
+        if write && matches!(view["mode"].as_str(), Some("read_only" | "maintenance")) {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"error":{"code":"PANEL_READ_ONLY","automatic_retry":false,"submission_attempted":false},"runtime":view})),
@@ -588,6 +732,86 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
         }
         if session_commands && view["capabilities"]["session_commands"] != true {
             return unavailable("session_commands");
+        }
+        if agent_access
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|f| f == "agent-project-access-v1"))
+        {
+            return unavailable("agent_project_access");
+        }
+        if recent_requests
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|f| f == hmesh_core::recent_requests::FEATURE)
+                })
+        {
+            return unavailable("recent_requests");
+        }
+        if snapshot_delivery
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|feature| feature == crate::artifact_download::FEATURE)
+                })
+        {
+            return unavailable("snapshot_delivery");
+        }
+        if inventory
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|feature| feature == hmesh_core::agent_inventory::FEATURE)
+                })
+        {
+            return unavailable("agent_inventory");
+        }
+        if inventory_mcp
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|value| value == hmesh_core::agent_inventory::MCP_INSTALL_FEATURE)
+                })
+        {
+            return unavailable("native_mcp_install");
+        }
+        if guided_onboarding
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|feature| feature == hmesh_core::agent_inventory::GUIDED_FEATURE)
+                })
+        {
+            return unavailable("guided_agent_onboarding");
+        }
+        if native_profiles
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|feature| feature == native_delegation::FEATURE)
+                })
+        {
+            return unavailable("native_delegation");
+        }
+        if let Some(feature) = mcp_feature
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|supported| supported == feature))
+        {
+            return unavailable(feature);
         }
     }
     next.run(req).await
@@ -722,8 +946,20 @@ async fn task(State(s): State<Panel>, Path(id): Path<Uuid>) -> Json<Value> {
         s.client.get::<Value>(&artifacts_path),
         s.client.get::<Value>(&workspace_path)
     );
+    let test_delivery = if task
+        .as_ref()
+        .is_ok_and(|record| !record["request"]["test_recipe"].is_null())
+    {
+        result(
+            s.client
+                .get::<Value>(&format!("{path}/test-delivery"))
+                .await,
+        )
+    } else {
+        Value::Null
+    };
     Json(
-        json!({"observed_at":now(),"task":result(task),"verification":result(verification),"artifacts":result(artifacts),"workspace":result(workspace)}),
+        json!({"observed_at":now(),"task":result(task),"verification":result(verification),"artifacts":result(artifacts),"workspace":result(workspace),"test_delivery":test_delivery}),
     )
 }
 
@@ -818,6 +1054,16 @@ struct NewTask {
     git_version: Option<GitVersionRequirement>,
     #[serde(default)]
     origin_git: Option<GitVersionState>,
+    #[serde(default)]
+    replaces_request_id: Option<Uuid>,
+    #[serde(default)]
+    input_patch: Option<hmesh_core::input_patch::InputPatch>,
+    #[serde(default)]
+    test_recipe: Option<hmesh_core::test_recipe::RecipeRef>,
+    #[serde(default)]
+    expected_tools: Option<Vec<String>>,
+    #[serde(default)]
+    inputs: Vec<hmesh_core::TaskInput>,
 }
 fn remote_task(body: NewTask) -> Result<RemoteTask, MeshError> {
     let mut task = TaskSubmit::new(body.agent_id, &body.project_id, &body.goal);
@@ -833,6 +1079,14 @@ fn remote_task(body: NewTask) -> Result<RemoteTask, MeshError> {
     task.acceptance_contract = body.acceptance_contract;
     task.git_version = body.git_version;
     task.origin_git = body.origin_git;
+    task.replaces_request_id = body.replaces_request_id;
+    task.input_patch = body.input_patch;
+    task.test_recipe = body.test_recipe;
+    task.expected_tools = body.expected_tools;
+    task.inputs = body.inputs;
+    task.requires_approval = task.replaces_request_id.is_some()
+        || task.input_patch.is_some()
+        || task.test_recipe.is_some();
     task.validate()?;
     Ok(RemoteTask {
         peer_id: body.peer_id,
@@ -858,7 +1112,9 @@ fn preflight_view(value: Value) -> Value {
         "project_id":value["project_id"].as_str(),"requires_approval":value["requires_approval"].as_bool(),
         "configuration_sha256":value["configuration_sha256"].as_str(),"checks":checks,
         "observed_at":value["observed_at"].as_i64(),
-        "git_version":value.get("git_version")
+        "git_version":value.get("git_version"),
+        "test_recipe":value.get("test_recipe").and_then(|card|
+            serde_json::from_value::<hmesh_core::test_recipe::RecipeCard>(card.clone()).ok())
     })
 }
 fn not_submitted(status: StatusCode, code: &str) -> Response {
@@ -955,6 +1211,101 @@ async fn verify_artifact(
             .await,
     )
 }
+async fn recent_request_page(
+    State(s): State<Panel>,
+    Query(query): Query<RecentRequestsQuery>,
+) -> Response {
+    let Ok(path) = query.local_path() else {
+        return error(StatusCode::BAD_REQUEST, "INVALID_INPUT");
+    };
+    session_reply(s.client.get::<Value>(&path).await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptQuery {
+    kind: RequestKind,
+    #[serde(default)]
+    include_result: bool,
+}
+
+async fn recent_request_detail(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<ReceiptQuery>,
+) -> Response {
+    session_reply(
+        hmesh_mcp::request_receipt(
+            &s.client,
+            hmesh_mcp::RequestRef {
+                request_id: id,
+                include_result: query.include_result,
+                kind: Some(query.kind),
+            },
+        )
+        .await,
+    )
+}
+
+async fn request_artifacts(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    session_reply(
+        s.client
+            .get(&crate::artifact_download::manifest_path(id))
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactDestination {
+    artifact_id: String,
+    output: PathBuf,
+}
+
+async fn save_request_artifact(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ArtifactDestination>,
+) -> Response {
+    if !body.output.is_absolute() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ARTIFACT_OUTPUT_REQUIRES_ABSOLUTE_PATH",
+        );
+    }
+    match crate::artifact_download::download(
+        &s.client,
+        &s.data_dir,
+        id,
+        &body.artifact_id,
+        &body.output,
+    )
+    .await
+    {
+        Ok(saved) => Json(json!({"data":saved})).into_response(),
+        Err(error)
+            if error.is::<std::io::Error>()
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|source| source.kind() == std::io::ErrorKind::AlreadyExists) =>
+        {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error":{"code":"ARTIFACT_OUTPUT_EXISTS"}})),
+            )
+                .into_response()
+        }
+        Err(error) => match error.downcast::<MeshError>() {
+            Ok(error) => session_reply(Err(error)),
+            Err(_) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"code":"ARTIFACT_SAVE_FAILED"}})),
+            )
+                .into_response(),
+        },
+    }
+}
+
 async fn recover(
     State(s): State<Panel>,
     Path(id): Path<Uuid>,
@@ -1002,6 +1353,344 @@ async fn events(
 /// Show ACP executables available on the panel's computer.
 async fn detect_agents(State(s): State<Panel>) -> Json<Value> {
     Json(json!({"data":hmesh_runtime::agent_install::detect(&s.data_dir)}))
+}
+
+async fn agent_directory(State(s): State<Panel>) -> Response {
+    mutation(s.client.get("/local/mesh/agents").await)
+}
+
+async fn read_inventory(State(s): State<Panel>) -> Response {
+    mutation(s.client.get("/local/agent-inventory").await)
+}
+
+async fn scan_inventory(
+    State(s): State<Panel>,
+    Json(body): Json<hmesh_core::agent_inventory::AgentScan>,
+) -> Response {
+    mutation(s.client.post("/local/agent-inventory", &body).await)
+}
+
+async fn inspect_onboarding(State(s): State<Panel>, Path(harness): Path<HarnessKind>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/agent-inventory/onboard/{harness}"))
+            .await,
+    )
+}
+
+async fn prepare_onboarding(
+    State(s): State<Panel>,
+    Path(harness): Path<HarnessKind>,
+    Json(body): Json<hmesh_core::agent_inventory::ReceiverPreparation>,
+) -> Response {
+    mutation(
+        s.client
+            .post_with_timeout(
+                &format!("/local/agent-inventory/onboard/{harness}"),
+                &body,
+                35,
+            )
+            .await,
+    )
+}
+
+async fn verify_onboarding(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<hmesh_daemon::VerifyRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/agents/{id}/verify"), &body)
+            .await,
+    )
+}
+
+async fn bind_inventory(
+    State(s): State<Panel>,
+    Path(profile): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if profile.len() != 64 || !profile.bytes().all(|value| value.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "INVALID_PROFILE_ID");
+    }
+    mutation(
+        s.client
+            .post(&format!("/local/agent-inventory/{profile}/bind"), &body)
+            .await,
+    )
+}
+
+async fn preview_inventory_mcp(
+    State(s): State<Panel>,
+    Path(harness): Path<HarnessKind>,
+) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/agent-inventory/mcp/{harness}"))
+            .await,
+    )
+}
+
+async fn apply_inventory_mcp(
+    State(s): State<Panel>,
+    Path(harness): Path<HarnessKind>,
+    Json(body): Json<hmesh_core::agent_inventory::McpInstallRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/agent-inventory/mcp/{harness}"), &body)
+            .await,
+    )
+}
+
+async fn read_native_profiles(State(s): State<Panel>) -> Response {
+    mutation(s.client.get("/local/native/profiles").await)
+}
+
+async fn verify_native_mcp(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .post(
+                &format!("/local/native/profiles/{id}/verify-mcp"),
+                &json!({}),
+            )
+            .await,
+    )
+}
+
+async fn read_legacy_mcp(State(s): State<Panel>) -> Response {
+    mutation(s.client.get("/local/agent-inventory/legacy-mcp").await)
+}
+
+async fn preview_legacy_mcp_detach(
+    State(s): State<Panel>,
+    Path(harness): Path<HarnessKind>,
+) -> Response {
+    mutation(
+        s.client
+            .get(&format!(
+                "/local/agent-inventory/legacy-mcp/{harness}/detach"
+            ))
+            .await,
+    )
+}
+
+async fn apply_legacy_mcp_detach(
+    State(s): State<Panel>,
+    Path(harness): Path<HarnessKind>,
+    Json(body): Json<hmesh_core::agent_inventory::McpInstallRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(
+                &format!("/local/agent-inventory/legacy-mcp/{harness}/detach"),
+                &body,
+            )
+            .await,
+    )
+}
+
+async fn preview_profile_detach(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/native/profiles/{id}/detach"))
+            .await,
+    )
+}
+
+async fn detach_profile(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<hmesh_core::agent_inventory::McpInstallRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/native/profiles/{id}/detach"), &body)
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeProfileChange {
+    scope: DelegationScope,
+    discoverable: bool,
+}
+
+async fn save_native_profile(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<NativeProfileChange>,
+) -> Response {
+    mutation(
+        s.client
+            .post(
+                &format!("/local/native/profiles/{id}"),
+                &json!({"scope":body.scope,"discoverable":body.discoverable}),
+            )
+            .await,
+    )
+}
+
+async fn save_native_usage_scope(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(scope): Json<hmesh_core::progress::native_usage::Scope>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/native/profiles/{id}/usage-scope"), &scope)
+            .await,
+    )
+}
+
+async fn read_native_receiver(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(s.client.get(&format!("/local/native/receivers/{id}")).await)
+}
+
+async fn save_native_receiver(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    mutation(
+        s.client
+            .post_with_timeout(&format!("/local/native/receivers/{id}"), &body, 35)
+            .await,
+    )
+}
+
+async fn read_native_discovery(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/native/discovery/{id}/settings"))
+            .await,
+    )
+}
+
+async fn save_native_discovery(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/native/discovery/{id}"), &body)
+            .await,
+    )
+}
+
+async fn save_session_default(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/agents/{id}/session-default"), &body)
+            .await,
+    )
+}
+
+async fn inspect_peer_capabilities(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/peers/{id}/capabilities"))
+            .await,
+    )
+}
+
+async fn read_session_shares(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/peers/{id}/session-shares"))
+            .await,
+    )
+}
+
+async fn save_session_share(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<hmesh_core::sessions::SessionShare>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/peers/{id}/session-shares"), &body)
+            .await,
+    )
+}
+
+fn panel_setup_record(dir: &std::path::Path) -> anyhow::Result<Value> {
+    let path = dir.join("setup.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn panel_startup_status(dir: &std::path::Path) -> anyhow::Result<Value> {
+    let record = panel_setup_record(dir)?;
+    let login_supported = cfg!(any(target_os = "macos", target_os = "windows"));
+    let login = if login_supported {
+        crate::startup::execute(dir, &crate::StartupCommand::Status)?
+    } else {
+        json!({"installed":false})
+    };
+    Ok(
+        json!({"on_demand":record["start_daemon_on_demand"] == true, "login_supported":login_supported, "login":login}),
+    )
+}
+
+async fn read_startup(State(s): State<Panel>) -> Response {
+    match tokio::task::spawn_blocking(move || panel_startup_status(&s.data_dir)).await {
+        Ok(Ok(status)) => Json(json!({"data":status})).into_response(),
+        _ => error(StatusCode::BAD_REQUEST, "STARTUP_STATUS_UNAVAILABLE"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "action", deny_unknown_fields)]
+enum PanelStartupChange {
+    OnDemand { enabled: bool },
+    Install,
+    Uninstall,
+}
+
+async fn save_startup(State(s): State<Panel>, Json(change): Json<PanelStartupChange>) -> Response {
+    let changed = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        match change {
+            PanelStartupChange::OnDemand { enabled } => {
+                let mut record = panel_setup_record(&s.data_dir)?;
+                let fields = record
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow::anyhow!("invalid setup record"))?;
+                fields.insert("start_daemon_on_demand".into(), json!(enabled));
+                hmesh_security::atomic_write(
+                    &s.data_dir.join("setup.json"),
+                    &serde_json::to_vec_pretty(&record)?,
+                )?;
+            }
+            PanelStartupChange::Install => {
+                crate::startup::execute(&s.data_dir, &crate::StartupCommand::Install)?;
+            }
+            PanelStartupChange::Uninstall => {
+                crate::startup::execute(&s.data_dir, &crate::StartupCommand::Uninstall)?;
+            }
+        }
+        panel_startup_status(&s.data_dir)
+    })
+    .await;
+    match changed {
+        Ok(Ok(status)) => Json(json!({"data":status})).into_response(),
+        Ok(Err(reason)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"code":"STARTUP_CHANGE_FAILED","detail":reason.to_string()}})),
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::CONFLICT, "STARTUP_CHANGE_FAILED"),
+    }
 }
 
 async fn installable_agents() -> Json<Value> {
@@ -1089,6 +1778,48 @@ async fn progress(State(s): State<Panel>) -> Json<Value> {
         });
     Json(json!({"observed_at":now(),"progress":result(board)}))
 }
+
+async fn progress_execution_receipt(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Query(request): Query<hmesh_core::progress::ProgressRequest>,
+) -> Response {
+    session_reply(
+        s.client
+            .get::<Value>(&format!(
+                "/local/progress/sessions/{id}/receipt?request_id={}&source_node_id={}",
+                request.request_id, request.source_node_id
+            ))
+            .await,
+    )
+}
+async fn cancel_progress_execution(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<hmesh_core::progress::ProgressRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/progress/sessions/{id}/cancel"), &request)
+            .await,
+    )
+}
+
+async fn cancel_origin_session(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    if body != json!({}) {
+        return error(StatusCode::BAD_REQUEST, "UNSUPPORTED_ACTION");
+    }
+    mutation(
+        s.client
+            .post(&format!("/local/session-requests/{id}/cancel"), &body)
+            .await,
+    )
+}
+
 /// Session errors carry the daemon's explanation; it is shown as text.
 fn session_reply(value: Result<Value, MeshError>) -> Response {
     match value {
@@ -1177,6 +1908,20 @@ async fn project_history(
 ) -> Response {
     match project_path(&id, &format!("/history?refresh={}", form.refresh)) {
         Some(path) => session_reply(s.client.get_with_timeout::<Value>(&path, 35).await),
+        None => invalid_project(),
+    }
+}
+async fn adopt_native_session(
+    State(s): State<Panel>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    match project_path(&id, "/adopt-native") {
+        Some(path) => session_reply(
+            s.client
+                .post_with_timeout::<_, Value>(&path, &body, 35)
+                .await,
+        ),
         None => invalid_project(),
     }
 }
@@ -1453,7 +2198,9 @@ async fn session_action(
     Path((id, name)): Path<(Uuid, String)>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !["cancel", "close", "approve", "reject"].contains(&name.as_str()) || body != json!({}) {
+    if name != "native-handback"
+        && (!["cancel", "close", "approve", "reject"].contains(&name.as_str()) || body != json!({}))
+    {
         return error(StatusCode::BAD_REQUEST, "UNSUPPORTED_ACTION");
     }
     session_reply(
@@ -1645,6 +2392,45 @@ async fn set_peer_access(
     mutation(
         s.client
             .post(&format!("/local/peers/{id}/access"), &body)
+            .await,
+    )
+}
+
+async fn revoke_peer(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    action(s, "peers", id, "revoke", body, &["revoke"]).await
+}
+
+async fn agent_access(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    session_reply(
+        s.client
+            .get::<Value>(&format!("/local/peers/{id}/agent-access"))
+            .await,
+    )
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AgentAccessBody {
+    agent_id: Uuid,
+    project_id: String,
+    mode: AgentAccessMode,
+}
+
+async fn set_agent_access(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    body: Result<Json<AgentAccessBody>, JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "INVALID_INPUT");
+    };
+    mutation(
+        s.client
+            .post(&format!("/local/peers/{id}/agent-access"), &body)
             .await,
     )
 }

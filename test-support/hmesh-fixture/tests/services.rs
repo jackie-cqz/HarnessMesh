@@ -250,17 +250,14 @@ async fn managed_process_http_lease_authorization_restart_and_frozen_integration
         .unwrap();
     assert_eq!(redirect.status(), 302);
     assert!(redirect.headers().get("location").is_none());
-    let policy = Policy {
-        grant: vec![Grant {
-            peer: a.instance.card.node_id,
-            project: "fixture".into(),
-            agent: Some(b.agent),
-            actions: vec!["agent.read".into()],
-            require_approval: true,
-        }],
-        ..Policy::default()
-    };
-    let _: Value = owner_b.post("/local/policy", &policy).await.unwrap();
+    b.store
+        .set_agent_access(&AgentAccess {
+            peer_id: a.instance.card.node_id,
+            agent_id: b.agent,
+            project_id: "fixture".into(),
+            mode: AgentAccessMode::Discover,
+        })
+        .unwrap();
     let contract = "{\"schema\":\"fixture\"}";
     let mut integration = IntegrationSpec {
         id: Uuid::new_v4(),

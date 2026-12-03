@@ -475,6 +475,14 @@ mod tests {
         }))
         .unwrap();
         b_store.register_agent(&card, &agent).unwrap();
+        b_store
+            .set_agent_access(&AgentAccess {
+                peer_id: a.card.node_id,
+                agent_id: card.agent_id,
+                project_id: agent.agent.project_id,
+                mode: AgentAccessMode::Use,
+            })
+            .unwrap();
         // The laptop knows the studio by a card address that refuses it, and
         // the far relay.
         let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

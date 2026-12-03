@@ -1,6 +1,7 @@
 //! Explicit owner-managed login registration. Plan/status never install or start anything.
 use crate::StartupCommand;
 use anyhow::{Context, Result, bail};
+use hmesh_daemon::maintenance::EXECUTABLE_HASH_LIMIT;
 use hmesh_security::{Instance, atomic_write, file_sha256};
 use serde_json::{Value, json};
 use std::{
@@ -106,8 +107,22 @@ pub fn execute(node: &Path, command: &StartupCommand) -> Result<Value> {
         } else {
             false
         };
+        let build_matches_selection = instance
+            .config
+            .maintenance
+            .as_ref()
+            .and_then(|record| record.build_sha256.as_ref())
+            .zip(
+                existing
+                    .as_ref()
+                    .and_then(|record| record["binary"].as_str()),
+            )
+            .map(|(expected, path)| {
+                file_sha256(Path::new(path), EXECUTABLE_HASH_LIMIT)
+                    .is_ok_and(|digest| digest == *expected)
+            });
         return Ok(
-            json!({"installed":installed,"record_exists":existing.is_some(),"registration":existing.map(|r|json!({"name":r["name"],"node_id":r["node_id"],"path":r["path"],"binary":r["binary"],"sha256":r["sha256"],"starts":r["starts"]})),"daemon_checked":false}),
+            json!({"installed":installed,"record_exists":existing.is_some(),"registration":existing.map(|r|json!({"name":r["name"],"node_id":r["node_id"],"path":r["path"],"binary":r["binary"],"sha256":r["sha256"],"starts":r["starts"]})),"daemon_checked":false,"registered_binary_matches_selection":build_matches_selection}),
         );
     }
     if matches!(command, StartupCommand::Uninstall) {
@@ -220,6 +235,7 @@ pub fn execute(node: &Path, command: &StartupCommand) -> Result<Value> {
             json!({"name":name,"path":path,"configuration":config,"runs":"at next owner login","daemon_only":true,"model_calls":0}),
         );
     }
+    hmesh_daemon::maintenance::verify_pinned_build(&instance.config)?;
     if existing.is_some() || path.exists() {
         bail!(
             "startup registration already exists; uninstall its owned registration before changing binaries"

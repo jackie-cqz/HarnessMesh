@@ -5,14 +5,19 @@
 //! [`session_saved`], [`turn_started`] and [`turn_finished`]; other agents
 //! report with `hmesh report` or the `mesh_report` MCP tool. A paired
 //! computer reads this computer's threads, and only speaks for its own.
-use crate::{ApiResult, AppState};
-use axum::{Extension, Json, Router, extract::State, http::HeaderMap, routing::get};
+use crate::{Actor, ApiResult, AppState, sessions::sharing};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    routing::{get, post},
+};
 use hmesh_core::progress::*;
 use hmesh_core::sessions::{SessionRecord, SessionStatus};
 use hmesh_core::*;
 use hmesh_runtime::redact_text as redact;
 use hmesh_transport::ConnectionIdentity;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -23,8 +28,78 @@ const SHARED_BYTES: usize = 384 * 1024;
 const BOARD_BYTES: usize = 768 * 1024;
 /// How long a paired computer has to answer.
 const PEER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+const SCOPED_PEER_ROUTE: &str = "/hmesh/v1/progress/scoped";
 /// Events of a finished turn read for its digest.
 const DIGEST_EVENTS: usize = 5000;
+
+async fn native_observation(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Json(body): Json<hmesh_core::progress::native_usage::Observation>,
+) -> ApiResult<Value> {
+    let id = crate::native_delegation::caller(&s, &headers, &c)?.ok_or_else(|| {
+        MeshError::new(
+            ErrorCode::Unauthenticated,
+            "native observation needs a profile credential",
+        )
+    })?;
+    let profile = s.store.native_profile(id)?;
+    let at = now();
+    body.validate(at)?;
+    if profile.registered_at.is_none() {
+        return Err(MeshError::new(
+            ErrorCode::Unauthenticated,
+            "connect the native MCP profile before observing usage",
+        )
+        .into());
+    }
+    let thread_id = format!(
+        "report:observation:{id}:{}",
+        hmesh_security::sha256_hex(body.session.as_bytes())
+    );
+    let existing = s.store.progress_thread(&thread_id)?;
+    let project = body
+        .folder
+        .and_then(|folder| std::fs::canonicalize(folder).ok())
+        .and_then(|root| s.store.project_at(&root).ok().flatten())
+        .filter(|project| !project.hidden)
+        .map(|project| project.project_id);
+    let summary = body
+        .note
+        .as_deref()
+        .map(|note| clean(&known_secrets(&s), note, MAX_PROGRESS_SUMMARY_CHARS))
+        .or_else(|| {
+            matches!(body.state, ProgressState::Done | ProgressState::Closed)
+                .then(|| existing.as_ref().map(|thread| thread.summary.clone()))
+                .flatten()
+        })
+        .unwrap_or_default();
+    let mut thread = ProgressThread {
+        thread_id,
+        node_id: s.card().node_id,
+        source: ProgressSource::Report,
+        agent: profile.label,
+        client: Some(profile.harness.as_str().into()),
+        session_id: None,
+        project,
+        title: "原生会话".into(),
+        state: body.state,
+        summary,
+        reply_preview: None,
+        request: None,
+        session_phase: None,
+        detail: ProgressDetail::default(),
+        links: vec![],
+        reported: None,
+        created_at: existing.as_ref().map_or(at, |thread| thread.created_at),
+        updated_at: at,
+        history: vec![],
+    };
+    s.store
+        .put_native_observation(id, &mut thread, body.sample.as_ref())?;
+    Ok(Json(json!({"recorded":true,"thread_id":thread.thread_id})))
+}
 
 pub fn session_thread_id(id: Uuid) -> String {
     format!("session:{id}")
@@ -76,6 +151,9 @@ fn first_line(text: &str) -> String {
 
 /// What the person sees for a session, from its record.
 fn session_state(record: &SessionRecord, detail: &ProgressDetail) -> (ProgressState, String) {
+    if record.stop_requested.is_some() && record.status.is_busy() {
+        return (ProgressState::Working, "正在停止".into());
+    }
     let asked = detail.prompt.as_deref();
     match record.status {
         SessionStatus::PendingApproval => (ProgressState::Waiting, "等待批准后开始".into()),
@@ -153,6 +231,9 @@ fn update_session(
         title: String::new(),
         state: ProgressState::Working,
         summary: String::new(),
+        reply_preview: None,
+        request: None,
+        session_phase: None,
         detail: ProgressDetail::default(),
         links: vec![],
         reported: None,
@@ -164,6 +245,10 @@ fn update_session(
     thread.project = Some(progress_text(&project, MAX_PROGRESS_NAME_CHARS));
     let secrets = crate::sessions::agent_secrets(s, record.agent_id);
     thread.title = clean(&secrets, first_line_text(&title), MAX_PROGRESS_TITLE_CHARS);
+    if let Some(text) = record.last_final_text.as_deref() {
+        thread.reply_preview =
+            Some(progress_summary(&redact(&secrets, text))).filter(|preview| !preview.is_empty());
+    }
     change(&mut thread);
     thread.detail.turns = Some(record.turns);
     let (state, summary) = session_state(record, &thread.detail);
@@ -214,6 +299,7 @@ fn digest(s: &AppState, id: Uuid) -> ProgressDetail {
     }
     let mut tools: BTreeMap<String, Step> = BTreeMap::new();
     let mut plan: Option<Vec<Value>> = None;
+    let mut usage = None;
     let mut after = start;
     let mut read = 0;
     while read < DIGEST_EVENTS {
@@ -253,6 +339,7 @@ fn digest(s: &AppState, id: Uuid) -> ProgressDetail {
                     }
                 }
                 "plan" => plan = p["entries"].as_array().cloned(),
+                "usage" => usage = Some(p.clone()),
                 _ => {}
             }
         }
@@ -286,6 +373,7 @@ fn digest(s: &AppState, id: Uuid) -> ProgressDetail {
             .filter(|t| t.status.as_deref() == Some("failed"))
             .count() as u32,
         turns: None,
+        usage,
     }
 }
 
@@ -310,12 +398,7 @@ fn clean(secrets: &[String], text: &str, limit: usize) -> String {
 fn report_key(report: &ProgressReport) -> Result<String> {
     if let Some(key) = report.thread.as_deref() {
         let key = key.trim();
-        if key.is_empty()
-            || key.len() > MAX_PROGRESS_KEY_BYTES
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-        {
+        if !valid_thread_key(key) {
             return Err(MeshError::input(
                 "a thread key is 1 to 128 letters, digits, '.', '_', ':' or '-'",
             ));
@@ -426,6 +509,9 @@ pub fn report(
         title: String::new(),
         state: report.state,
         summary: String::new(),
+        reply_preview: None,
+        request: None,
+        session_phase: None,
         detail: ProgressDetail::default(),
         links: vec![],
         reported: None,
@@ -497,11 +583,185 @@ fn own_threads(s: &AppState) -> Result<Vec<ProgressThread>> {
         .map(|m| m.session_id)
         .collect();
     let node = s.instance.card.node_id;
+    let retired: BTreeSet<_> = s
+        .store
+        .retired_agents()?
+        .into_iter()
+        .map(|card| card.agent_id)
+        .collect();
+    let detached: BTreeMap<_, _> = s
+        .store
+        .native_profiles()?
+        .into_iter()
+        .filter_map(|profile| {
+            profile
+                .detached_at
+                .map(|at| (profile.profile_id, (profile.detached, at)))
+        })
+        .collect();
     Ok(s.store
         .progress_threads(hmesh_store::MAX_PROGRESS_THREADS)?
         .into_iter()
         .filter(|t| t.node_id == node && !t.session_id.is_some_and(|id| hidden.contains(&id)))
+        .filter_map(|mut thread| {
+            if native_progress_profile(&thread.thread_id)
+                .and_then(|id| detached.get(&id))
+                .is_some_and(|(detached, at)| *detached || thread.updated_at <= *at)
+            {
+                return None;
+            }
+            if let Some(session) = thread.session_id.and_then(|id| s.store.session(id).ok()) {
+                if retired.contains(&session.agent_id) {
+                    return None;
+                }
+                project_session_thread(s, &session, &mut thread, None);
+            }
+            Some(thread)
+        })
         .collect())
+}
+
+fn native_progress_profile(thread: &str) -> Option<Uuid> {
+    let id = thread
+        .strip_prefix("report:native:")
+        .or_else(|| thread.strip_prefix("report:observation:"))?
+        .split(':')
+        .next()?;
+    Uuid::parse_str(id).ok()
+}
+
+fn project_session_thread(
+    s: &AppState,
+    session: &SessionRecord,
+    thread: &mut ProgressThread,
+    sender: Option<Uuid>,
+) {
+    thread.request = s
+        .store
+        .latest_session_turn(session.session_id, sender, false)
+        .ok()
+        .flatten()
+        .map(|(source_node_id, receipt)| ProgressRequest {
+            request_id: receipt.request_id,
+            source_node_id,
+        });
+    thread.session_phase = session
+        .stop_requested
+        .map(|_| "cancelling")
+        .or_else(|| {
+            (session.status == SessionStatus::Running
+                && s.store
+                    .session_workspace_wait(session.session_id, session.active_turn_id)
+                    .ok()
+                    .flatten()
+                    .is_some())
+            .then_some("waiting_workspace")
+        })
+        .or_else(|| {
+            let request = thread.request.as_ref()?;
+            (session.status == SessionStatus::Running
+                && s.store
+                    .native_waiting_on_origin(
+                        request.source_node_id,
+                        session.node_id,
+                        hmesh_core::native_delegation::DelegationKind::Session,
+                        request.request_id,
+                    )
+                    .unwrap_or(false))
+            .then_some("waiting_origin_confirmation")
+        })
+        .or(match session.status {
+            SessionStatus::PendingApproval => Some("pending_approval"),
+            SessionStatus::WaitingPermission => Some("waiting_permission"),
+            _ => None,
+        })
+        .map(str::to_owned);
+    if thread.reply_preview.is_none() {
+        thread.reply_preview = session
+            .last_final_text
+            .as_deref()
+            .map(progress_summary)
+            .filter(|preview| !preview.is_empty());
+    }
+}
+
+fn scope_thread(
+    s: &AppState,
+    actor: Actor,
+    policy: &Policy,
+    mut thread: ProgressThread,
+) -> Option<ProgressThread> {
+    let content = match (thread.source, thread.session_id) {
+        (ProgressSource::Session, Some(id)) => {
+            let session = s.store.session(id).ok()?;
+            let access = sharing::access(s, policy, actor, &session);
+            if !access.list {
+                return None;
+            }
+            project_session_thread(s, &session, &mut thread, Some(actor.node_id));
+            if !access.read_history {
+                // A grant to read the caller's results cannot disclose replies
+                // from other callers or from the executor's own conversation.
+                thread.reply_preview = None;
+                if sharing::read_current_result(policy, actor, &session, access) {
+                    thread.reply_preview = s
+                        .store
+                        .latest_session_turn(id, Some(actor.node_id), true)
+                        .ok()
+                        .flatten()
+                        .and_then(|(_, receipt)| receipt.final_text)
+                        .map(|text| progress_summary(&text))
+                        .filter(|preview| !preview.is_empty());
+                }
+            }
+            let usage = sharing::read_usage(s, policy, actor, &session, access)
+                .then(|| thread.detail.usage.take())
+                .flatten();
+            // Session history grants cover conversation, not tool or self-report details.
+            thread.detail = ProgressDetail {
+                prompt: thread.detail.prompt.take(),
+                turns: thread.detail.turns,
+                usage,
+                ..ProgressDetail::default()
+            };
+            thread.project = Some(session.project_id);
+            thread.links.clear();
+            thread.reported = None;
+            if session.last_error.is_some() {
+                thread.summary = "执行遇到问题".into();
+            }
+            access.read_history
+        }
+        (ProgressSource::Report, None) => {
+            policy
+                .report_shares
+                .iter()
+                .find(|share| share.peer == actor.node_id && share.thread == thread.thread_id)?
+                .content
+        }
+        _ => return None,
+    };
+    if !content {
+        // Titles, identities and links in reports can all be derived from text.
+        if thread.source == ProgressSource::Report {
+            thread.agent = "Agent".into();
+            thread.client = None;
+            thread.project = None;
+        }
+        thread.title = match thread.source {
+            ProgressSource::Session => "共享会话",
+            _ => "共享进展",
+        }
+        .into();
+        thread.summary.clear();
+        thread.detail = ProgressDetail {
+            usage: thread.detail.usage.take(),
+            ..ProgressDetail::default()
+        };
+        thread.reported = None;
+        thread.links.clear();
+    }
+    Some(thread)
 }
 
 /// Threads as they leave this computer, without their history: the most
@@ -580,10 +840,15 @@ async fn board(
         let client = s.peer_client(&peer);
         lookups.spawn(async move {
             let fetched = match client {
-                Ok(client) => match tokio::time::timeout(
-                    PEER_DEADLINE,
-                    client.get::<ProgressShare>("/hmesh/v1/progress"),
-                )
+                Ok(client) => match tokio::time::timeout(PEER_DEADLINE, async {
+                    crate::capabilities::require(
+                        &client,
+                        node,
+                        &[crate::capabilities::SCOPED_PROGRESS],
+                    )
+                    .await?;
+                    client.get::<ProgressShare>(SCOPED_PEER_ROUTE).await
+                })
                 .await
                 {
                     Ok(result) => result,
@@ -652,30 +917,114 @@ async fn owner_report(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
-    Json(body): Json<ProgressReport>,
+    Json(mut body): Json<ProgressReport>,
 ) -> ApiResult<ProgressThread> {
-    s.owner(&headers, &c)?;
+    if let Some(profile_id) = crate::native_delegation::caller(&s, &headers, &c)? {
+        if body.session.is_some() || body.folder.is_some() {
+            return Err(MeshError::new(
+                ErrorCode::PermissionDenied,
+                "native profile reports cannot override their project or attach to a managed session",
+            ).into());
+        }
+        let profile = s.store.native_profile(profile_id)?;
+        if profile.registered_at.is_none() {
+            return Err(MeshError::new(
+                ErrorCode::Unauthenticated,
+                "connect the native profile before reporting",
+            )
+            .into());
+        }
+        body.thread = Some(match body.thread {
+            Some(thread) => format!("native:{profile_id}:{thread}"),
+            None => format!("native:{profile_id}"),
+        });
+        body.client = Some(profile.harness.as_str().to_owned());
+        body.agent = Some(profile.label);
+        return Ok(Json(report(&s, body, None)?));
+    }
+    if let Some(scope) = crate::sessions::mcp_access::access(&s, &headers, &c)?
+        && (body.session != Some(scope.parent()) || body.thread.is_some() || body.folder.is_some())
+    {
+        return Err(crate::sessions::mcp_access::denied());
+    }
     let session = body.session;
     Ok(Json(report(&s, body, session)?))
 }
 
-/// What a paired computer may see: pairing is enough, as for agents.
+/// Both versions of the route use the same executor-side authorization.
 async fn peer_threads(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
 ) -> ApiResult<ProgressShare> {
-    s.actor(&headers, &c)?;
-    let (threads, omitted) = fitting(own_threads(&s)?, SHARED_BYTES);
+    let actor = s.actor(&headers, &c)?;
+    let threads = if actor.owner {
+        own_threads(&s)?
+    } else if s.task_decision(actor) != Decision::Denied {
+        let policy = s.current_policy();
+        own_threads(&s)?
+            .into_iter()
+            .filter_map(|thread| scope_thread(&s, actor, &policy, thread))
+            .collect()
+    } else {
+        vec![]
+    };
+    let (threads, omitted) = fitting(threads, SHARED_BYTES);
     Ok(Json(ProgressShare { threads, omitted }))
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/local/progress", get(board).post(owner_report))
+        .route("/local/progress/native", post(native_observation))
+        .route(
+            "/local/progress/sessions/{id}/receipt",
+            get(execution_receipt),
+        )
+        .route(
+            "/local/progress/sessions/{id}/cancel",
+            post(cancel_execution),
+        )
         .route("/hmesh/v1/progress", get(peer_threads))
+        .route(SCOPED_PEER_ROUTE, get(peer_threads))
 }
 
+async fn execution_receipt(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(session): Path<Uuid>,
+    Query(request): Query<ProgressRequest>,
+) -> ApiResult<hmesh_core::sessions::SessionTurnReceipt> {
+    s.owner(&headers, &c)?;
+    Ok(Json(read_execution_receipt(&s, session, request)?))
+}
+
+fn read_execution_receipt(
+    s: &AppState,
+    session: Uuid,
+    request: ProgressRequest,
+) -> Result<hmesh_core::sessions::SessionTurnReceipt> {
+    let (_, receipt) = s
+        .store
+        .session_turn_receipt(request.source_node_id, request.request_id)?
+        .filter(|(_, receipt)| receipt.session_id == session)
+        .ok_or_else(|| MeshError::new(ErrorCode::TaskUnknown, "no such execution receipt"))?;
+    Ok(receipt)
+}
+
+async fn cancel_execution(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(session): Path<Uuid>,
+    Json(request): Json<ProgressRequest>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    let receipt = read_execution_receipt(&s, session, request)?;
+    crate::sessions::cancel_turn(&s, session, Some(receipt.turn_id), None)?;
+    Ok(Json(serde_json::json!({"turn_id":receipt.turn_id})))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +1041,9 @@ mod tests {
             title: id.into(),
             state,
             summary: "字".repeat(words),
+            reply_preview: None,
+            request: None,
+            session_phase: None,
             detail: ProgressDetail::default(),
             links: vec![],
             reported: None,

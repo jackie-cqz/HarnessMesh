@@ -1056,6 +1056,20 @@ async fn shared_projects_reach_a_paired_computer_by_id_never_by_path() {
         )
         .await
         .unwrap();
+    for agent in [agent_b, worker_b] {
+        let store = Store::open(&b.dir.join("state.sqlite3")).unwrap();
+        let (_, config) = store.agent(agent).unwrap();
+        for project_id in [config.agent.project_id, shared.project_id.clone()] {
+            store
+                .set_agent_access(&AgentAccess {
+                    peer_id: a.card.node_id,
+                    agent_id: agent,
+                    project_id,
+                    mode: AgentAccessMode::Use,
+                })
+                .unwrap();
+        }
+    }
 
     // node-a sees only the shared project, by name and ID, never its folder.
     let nodes: Vec<MeshNode> = owner_a.get("/local/mesh/agents").await.unwrap();
@@ -1140,7 +1154,7 @@ async fn shared_projects_reach_a_paired_computer_by_id_never_by_path() {
     for (body, reason) in [
         (
             json!({"agent_id":agent_b,"peer_id":b.card.node_id,"project_id":kept.project_id}),
-            "not shared",
+            "not authorized",
         ),
         (
             json!({"agent_id":agent_b,"peer_id":b.card.node_id,"resume":"native-secret"}),
@@ -1148,7 +1162,7 @@ async fn shared_projects_reach_a_paired_computer_by_id_never_by_path() {
         ),
         (
             json!({"agent_id":agent_b,"peer_id":b.card.node_id,"project_id":"no-such","message":"hi"}),
-            "no such project",
+            "not authorized",
         ),
     ] {
         let refused = owner_a
@@ -1165,13 +1179,23 @@ async fn shared_projects_reach_a_paired_computer_by_id_never_by_path() {
         .post::<_, SessionRecord>("/local/sessions", &child(&kept.project_id))
         .await
         .unwrap_err();
-    assert!(refused.message.contains("not shared"), "{refused:?}");
+    assert_eq!(refused.code, ErrorCode::PermissionDenied);
     let allowed: SessionRecord = owner_b
         .post("/local/sessions", &child(&shared.project_id))
         .await
         .unwrap();
     assert_eq!(allowed.cwd.as_deref(), Some(site.as_path()));
     idle_after(&owner_b, allowed.session_id, 1).await;
+    // Sharing with one Agent does not make the project usable by another.
+    let store = Store::open(&b.dir.join("state.sqlite3")).unwrap();
+    store
+        .set_agent_access(&AgentAccess {
+            peer_id: a.card.node_id,
+            agent_id: worker_b,
+            project_id: shared.project_id.clone(),
+            mode: AgentAccessMode::Private,
+        })
+        .unwrap();
     // The MCP server node-b gives that session lists only shared projects,
     // so unshared names cannot travel back to node-a in an agent's reply.
     let mut bound = Protocol::new(
@@ -1185,7 +1209,11 @@ async fn shared_projects_reach_a_paired_computer_by_id_never_by_path() {
     for agent in seen["agents"].as_array().unwrap() {
         assert_eq!(
             agent["available_projects"],
-            json!([{"name":"site","project_id":shared.project_id}]),
+            if agent["agent_id"] == agent_b.to_string() {
+                json!([{"name":"site","project_id":shared.project_id}])
+            } else {
+                json!([])
+            },
             "{seen}"
         );
     }
@@ -1193,8 +1221,7 @@ async fn shared_projects_reach_a_paired_computer_by_id_never_by_path() {
     let mut own_mcp = initialized(&b.dir).await;
     let mine = call(&mut own_mcp, "mesh_list_agents", json!({"node":"node-b"})).await;
     assert!(mine.to_string().contains(&kept.project_id), "{mine}");
-    // The agent's own folder needs no sharing, and a request without a
-    // project (as older computers send it) works as before.
+    // Both explicit and implicit default projects use the existing scoped grant.
     let own: SessionRecord = owner_a
         .post(
             "/local/sessions",
@@ -1248,7 +1275,7 @@ async fn shared_projects_reach_a_paired_computer_by_id_never_by_path() {
         )
         .await
         .unwrap_err();
-    assert!(refused.message.contains("no longer shared"), "{refused:?}");
+    assert_eq!(refused.code, ErrorCode::PermissionDenied);
     // Nor can node-a start the agent there another way, e.g. to read its
     // commands.
     let refused = owner_a
@@ -1258,7 +1285,7 @@ async fn shared_projects_reach_a_paired_computer_by_id_never_by_path() {
         )
         .await
         .unwrap_err();
-    assert!(refused.message.contains("no longer shared"), "{refused:?}");
+    assert_eq!(refused.code, ErrorCode::PermissionDenied);
     // The agent's own folder is unaffected.
     let _: SessionRecord = owner_a
         .post(

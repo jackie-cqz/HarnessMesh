@@ -4,38 +4,24 @@
 
 > **早期实验阶段（0.0.x）。** 主要在 Mac 真机上测过，Linux 和 Windows 只测了一部分。请只配对你自己的电脑；详见[状态](#状态)和 [SECURITY.md](SECURITY.md)。
 
-在一个地方使用你所有电脑上的编程 Agent。HarnessMesh 通过 [Agent Client Protocol](https://agentclientprotocol.com)（ACP）连接 OpenCode、Claude Code、Codex、Pi、DeepSeek Harness、Hermes Agent、Kimi Code CLI 和 MiniMax Code。无论 Agent 在哪台电脑上，你都能在本机网页面板里和它对话。Agent 之间也能通过内置的 MCP 服务器跨电脑互相派活。
+HarnessMesh 让你自己的电脑上的编程 Agent 互相派活。发起端在原生客户端通过 MCP 发现获准的 Agent、委派任务、续接会话并找回原结果。执行端通过 [ACP](https://agentclientprotocol.com) 运行 Agent。本机面板负责接入、授权、审批和进展。
 
-![studio 上的 backend（Pi Agent）展示了登录修复和 laptop 返回的审查意见。](docs/images/session.png)
-
-<sub>截图来自同一台电脑上的两个回环测试节点 studio 和 laptop；对话由真实的 Pi 和 OpenCode Agent 调用模型完成（经本地网关）。</sub>
+![HarnessMesh 接入页显示两个独立的 Pi 配置档](docs/images/native-profile-onboarding.png)
 
 ## 能做什么
 
-- **一个面板用所有 Agent。** 和本机或配对电脑上的任意 Agent 开会话、多轮对话，实时看到它的思考、计划和工具调用，随时可以停下或关闭。每一轮之间可以切换模型、模式和推理强度。会话按项目分组，Agent 自己已有的会话（Claude Code、Codex、OpenCode、Pi）也列在里面，点开就能看到之前的对话并接着聊。添加项目时用电脑自带的文件夹选择框选一个文件夹，就能看到各个 Agent 在里面已有的会话。
-- **Agent 互相调用。** 每个会话都自带 HarnessMesh 的 MCP 服务器，Agent 可以和另一个 Agent 开会话（`mesh_send`）、追问、拿回答复（`mesh_wait`），对方在另一台电脑上也一样。调用最多三层，也不会绕回调用链上已有的 Agent。
-- **你说了算。** Agent 要改文件或执行命令时，问题会回到打开这个会话的人那里：允许一次，或者拒绝。由 Agent 打开的会话自动允许；把发起调用的电脑设为 `confirm`，就改成等你回答。
-- **两步配好一台电脑。** 粘贴对方的配对码，对方输入 6 位校验码批准一次，两边就都能用对方的 Agent。在自己的局域网或 VPN 里更省事：在「附近的电脑」里选中对方，输入它屏幕上的 6 位口令就行。撤销配对会关掉对方打开的会话。
-- **换了网络也连得上。** 局域网、Tailscale 和主机名一起用：电脑换了 IP，配对的电脑自己找回来；到了没认过的网络不开端口，只往外连；两台都在 NAT 后面时，经你自己服务器上的中继连。
-- **每个 Agent 单独配模型服务。** 用 Agent 自己的登录、一个 API key，或者自定义地址（带 31 个服务商预设）。Key 保留在执行端。Pi、OpenCode、DSH、Kimi Code CLI 和 MiniMax Code 可为自定义地址选择 Chat Completions、Responses 或 Anthropic Messages。[模型服务配置](docs/local-panel.md#各-agent-可选的协议)
-- **不止聊天。** 「工作待办」汇总所有等你处理的事。还有一次性任务（带产物核验）、任务模板、多阶段工作流，以及按会话、按项目的用量统计。
+- **接入 Agent。** 从「Agent 接入」配置 MCP，重新载入原生客户端完成连接登记。接单端在同一面板检查 ACP、验证运行，并按来源和项目授权。
+- **在原生客户端派活。** 用 `mesh_send` 给已获准的 Agent 派活，用 `mesh_wait` 按原请求等待结果。可以在指定项目新建，也可以续接已授权的会话。
+- **从面板核对进展。** 在侧栏「电脑与 Agent」选择实例，查看它的上报。「运行与进展」显示会话摘要、实测用量与原回执，「工作待办」集中处理审批。
+- **控制谁能调用。** 配对后可以分别设置可发现和可使用的范围，并选择自动接单或本机确认。解除接入后旧凭据失效，本机 owner 仍可核对历史回执。
+- **交接固定版本和工件。** 把选中的未提交 Git 改动发到独立工作树，核对实际运行版本，再按原请求找回封存工件。
+- **沿用现有网络。** 支持局域网、Tailscale，也可在无法直连时使用中继。模型凭据保留在执行电脑。
 
 ## 界面
 
-**选择 Agent 和执行电脑。** 打开「Agents」，可以看到 studio 上的 backend（Pi），以及 laptop 上的 frontend（OpenCode）和 reviewer（Pi）。在目标卡片上点「开会话」即可开始对话。
+**按电脑和 Agent 查看上报。** 下图来自同一台 Mac 上的两个回环节点，使用真实 Pi 与 DeepSeek Harness。
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.png">
-  <img src="docs/images/start.png" alt="Agents 目录列出 studio 和 laptop 的三个 Agent，每张卡片都有产品图标、执行电脑和「开会话」按钮">
-</picture>
-
-**被调用的电脑知道是谁在调用。** laptop 上的 reviewer 会话写明是 studio 的 backend 打开的，调用链是 studio → laptop。
-
-![laptop 上由 studio 的 backend 打开的 reviewer 会话](docs/images/delegated.png)
-
-**权限请求回到你这里。** laptop 上的 frontend 请求运行 `npm install react-loading-skeleton`。这个会话由你在 studio 打开，因此你可以在 studio 查看命令，选择「允许一次」或「拒绝」。
-
-![另一台电脑上的 Agent 发来的权限请求](docs/images/permission.png)
+![DSH 在进展页上报测试缺少输入文件](docs/images/native-agent-reports.png)
 
 **用配对码连接。** 在 studio 打开「配对新电脑 → 其他配对方式 → 粘贴对方的码」，粘贴 laptop 的配对码。studio 会显示六位校验码，在 laptop 的配对申请中输入它并点「批准」，两台电脑即完成配对。
 
@@ -176,31 +162,17 @@ cargo build --release --locked -p hmesh-cli
 ./target/release/hmesh panel --start-daemon
 ```
 
-1. 打开面板打印出来的链接。
-2. 在「Agents」页点「接入 Agent」，选择产品和默认工作项目。首次使用时点「前往添加项目」，选择本机文件夹后会返回接入向导。
-3. 在这个 Agent 的卡片上点「开会话」，在输入框下方核对执行电脑和项目，再发送第一条消息。
+1. 打开面板打印出来的链接，在「Agent 接入」点「接入 Agent」并选择产品。
+2. 展开「发起委派」，确认 MCP 接入并重新载入原生客户端。接入同一产品的另一套配置时，用同一配置目录启动 Daemon 和原生客户端，再从这里接入。Pi 用 `PI_CODING_AGENT_DIR` 选择目录。
+3. 在执行端展开「接收委派」，选择项目、检查 ACP、显式完成运行验证，再开放指定来源。从原生客户端用 `mesh_list_agents` 查找目标并用 `mesh_send` 派活，在「运行与进展」查看结果。
 
-登记 Agent 只做一次 ACP `initialize` 握手，发消息之前不会调用模型。数据在 `~/.harnessmesh`，想换目录就加 `--data-dir /absolute/path`。
+接入检查和握手不会调用模型。运行验证和实际委派会使用所选模型。用 `--data-dir /absolute/path` 可以启动独立节点。
 
 在开发 HarnessMesh 本身？`node scripts/start-tailnet.mjs --name studio`（需要 Node.js 20 或更新）会编译当前仓库，并在前台跑一个完整节点，见 [Tailscale 指南](docs/quickstart-tailnet.md)。
 
 ### 让你自己的 Agent 也能调用
 
-HarnessMesh 打开的会话会自动带上 MCP 工具。`hmesh setup` 会在你同意后把它加到 Claude Code 和 Codex。手动添加：
-
-```sh
-claude mcp add -s user harnessmesh -- /absolute/path/to/hmesh mcp
-```
-
-```toml
-# ~/.codex/config.toml
-[mcp_servers.harnessmesh]
-command = "/absolute/path/to/hmesh"
-args = ["mcp"]
-tool_timeout_sec = 660
-```
-
-用 `hmesh setup` 装过的电脑，daemon 没在运行时 MCP 服务器会自己把它启动起来。六个工具和它们的限制见 [MCP](docs/mcp.md)。
+支持的客户端可从面板或 `hmesh agent connect-mcp <产品>` 预览 MCP 接入。每个新入口绑定独立配置档，单独设置委派范围。当前原生客户端配置与此前登记的同产品配置各自识别。详见 [MCP 接入、发现与授权](docs/mcp.md)。
 
 ## 安全要点
 
@@ -233,6 +205,7 @@ tool_timeout_sec = 660
 | 受管 HTTP 服务和隧道 | [docs/managed-services.md](docs/managed-services.md) |
 | 预编译运行包（不需要 Rust） | [docs/runtime-packages.md](docs/runtime-packages.md) |
 | 线上协议 | [docs/protocol.md](docs/protocol.md) |
+| 同一台 Mac 上的双节点 Agent 验收 | [测试流程](docs/local-agent-mesh-acceptance.md) · [验收报告](docs/evidence/local-agent-mesh-acceptance-2026-12-04.html) |
 | 已实现的功能和真机验收记录 | [docs/implementation-status.md](docs/implementation-status.md) |
 
 ## 开发
@@ -243,7 +216,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked -p hmesh-cli -p hmesh-fixture
 npm ci && npx playwright install chromium
-npm run test:panel   # 以及 test:sessions-panel、test:pairing-panel 等
+npm run test:panel
+npm run test:guided-onboarding
+npm run test:progress-panel
 ```
 
 这些检查都不调用模型，也不读你的 Agent 配置。它们用的是 `test-support/hmesh-fixture`，一个按脚本回复的 ACP Agent，它跑通不算真实 Agent 跑通。真实 Agent 测试需要单独、明确地同意，并使用你自己的凭据。

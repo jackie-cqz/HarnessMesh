@@ -1,3 +1,4 @@
+import {openPanelAdvanced,openPanelTaskHistory} from './acceptance/common.mjs';
 // Two disposable loopback mTLS nodes, Git repositories, and a fixture ACP agent.
 import {execFileSync, spawn} from 'node:child_process';
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
@@ -89,6 +90,11 @@ try {
   const pairing = origin.mesh.call(['pair', 'request', '--peer', worker.card.endpoint, '--expect-fingerprint', worker.card.fingerprint]);
   worker.mesh.call(['pair', 'approve', pairing.request_id, '--expect-fingerprint', origin.card.fingerprint]);
   origin.mesh.call(['pair', 'approve', pairing.request_id, '--expect-fingerprint', worker.card.fingerprint]);
+  worker.mesh.call(['peers', 'agent-access', origin.card.node_id, '--agent', agent.agent_id, '--project', 'project-review', 'use']);
+  const policy = join(root, 'workspace-export.toml');
+  const diffPolicy=`[[grant]]\npeer="${origin.card.node_id}"\nagent="${agent.agent_id}"\nproject="project-review"\nactions=["task.diff"]\n`;
+  writeFileSync(policy,diffPolicy);
+  worker.mesh.call(['policy','--file',policy]);
   const panelInfo = await panel(origin);
   browser = await chromium.launch({headless: true, ...(process.env.HMESH_CHROME ? {executablePath: process.env.HMESH_CHROME} : {})});
   page = await browser.newPage({viewport: {width: 1280, height: 920}});
@@ -98,7 +104,7 @@ try {
   await page.locator('#local-name').filter({hasText: 'source'}).waitFor({state:'attached'});
 
   stage = 'project-first discovery and mismatch';
-  await page.locator('[data-view="inbox"]').click();
+  await openPanelAdvanced(page,'legacy-tasks');
   await page.locator('#new-task').click();
   await page.locator('#compose-discovery summary').click();
   await page.locator('#discover-project').selectOption('project-review');
@@ -120,9 +126,40 @@ try {
 
   stage = 'convert a remote session and preserve the contract';
   const session = origin.mesh.call(['session', 'open', '--agent', agent.agent_id, '--peer', worker.card.node_id, '--message', 'fixture:reply']);
-  await page.locator('[data-view="sessions"]').click();
+  await openPanelAdvanced(page,'sessions');
   await page.locator('.session-row').filter({hasText: 'fixture:reply'}).click();
   await page.locator('#conversation-stream').getByText(/build is green/).waitFor();
+  const longTitle = '修复登录时并发刷新令牌导致的 500 错误，并让另一台电脑上的 reviewer 复核测试和回滚逻辑，确认失败后旧令牌仍然有效';
+  const sessionItem = page.locator('.session-item').filter({hasText: 'fixture:reply'});
+  await sessionItem.hover();
+  await sessionItem.getByRole('button', {name: '会话操作'}).click();
+  await page.getByRole('menuitem', {name: '改名'}).click();
+  await page.locator('#name-input').fill(longTitle);
+  await page.locator('#name-save').click();
+  const heading = page.locator('#conversation-header .chat-title');
+  await page.locator('#name-dialog').waitFor({state: 'hidden'});
+  assert(await heading.getAttribute('title') === longTitle, 'The full session title is unavailable');
+  const desktop = page.viewportSize();
+  for (const width of [desktop.width, 720, 390]) {
+    await page.setViewportSize({width, height: desktop.height});
+    assert(await heading.evaluate((title, stacked) => {
+      const header = title.closest('.chat-header');
+      const actions = header.querySelector('.chat-actions');
+      const status = header.querySelector('.chat-identity .badge');
+      const titleBounds = title.getBoundingClientRect();
+      const actionBounds = actions.getBoundingClientRect();
+      return title.scrollWidth > title.clientWidth &&
+        status.getBoundingClientRect().bottom <= titleBounds.top &&
+        (stacked ? titleBounds.bottom <= actionBounds.top : titleBounds.right <= actionBounds.left) &&
+        actionBounds.right <= header.getBoundingClientRect().right &&
+        [...actions.querySelectorAll('button')].every(button => {
+          const text = document.createRange();
+          text.selectNodeContents(button);
+          return text.getClientRects().length === 1;
+        });
+    }, width <= 520), `Long session title breaks the header at ${width}px`);
+  }
+  await page.setViewportSize(desktop);
   worker.mesh.call(['peers', 'access', origin.card.node_id, 'confirm']);
   await page.getByRole('button', {name: '作为任务执行'}).click();
   assert(await page.locator('#compose-peer').isDisabled(), 'Session did not lock the execution target');
@@ -148,15 +185,16 @@ try {
   await page.locator('[data-close="task-dialog"]').click();
 
   stage = 'retain last confirmed status during outage';
-  await page.locator('[data-view="inbox"]').click();
-  await page.locator('[data-inbox-filter="execution"]').click();
-  const row = page.locator(`[data-key="task:${id}"]`);
-  await row.getByText('等待执行端审批').waitFor();
+  await openPanelTaskHistory(page);
+  const row = page.locator(`#task-list [data-task-id="${id}"]`);
+  await row.getByText(/等待 .* 审批/).waitFor();
+  await row.locator('.task-title').click();
   worker.mesh.call(['daemon', 'stop']);
   await until(() => worker.child.exitCode !== null);
-  await page.locator('#inbox-refresh').click();
-  await row.getByText(/当前读取失败/).waitFor();
-  assert(await row.getByText('等待执行端审批').count() === 1, 'Read failure changed the executor result');
+  await page.locator('#refresh-task').click();
+  await page.locator('#task-read-error').waitFor();
+  assert(await page.locator('#task-detail').getByText('待审批',{exact:true}).count()>0,'Read failure changed the executor result');
+  await page.locator('[data-close="task-dialog"]').click();
   await startNode(worker);
   worker.mesh.call(['task', 'approve', id]);
   let latest;
@@ -178,7 +216,8 @@ try {
 
   stage = 'read result, patch, and verify from original session after reload';
   await page.reload();
-  await page.locator('.session-row').filter({hasText: 'fixture:reply'}).click();
+  await openPanelAdvanced(page,'sessions');
+  await page.locator('.session-row').filter({hasText: longTitle}).click();
   await page.locator('#session-work').getByRole('button', {name: 'fixture:create'}).click();
   await page.locator('#task-detail').getByText('执行端实际提交').waitFor();
   await page.locator('#task-detail').getByRole('button', {name: '查看 Agent 执行报告'}).click();
@@ -192,8 +231,21 @@ try {
     catch (e) { return e.code === 'INVALID_INPUT'; }
   }, id);
   assert(rejected, 'A different assertion was accepted for the contracted artifact');
-  await page.locator('#task-detail').getByRole('button', {name: '核验工件'}).click();
+  const verdictPolicy=`[[acceptance_exports]]\npeer="${origin.card.node_id}"\ntask="${id}"\n`;
+  writeFileSync(policy,diffPolicy+'\n'+verdictPolicy);
+  worker.mesh.call(['policy','--file',policy]);
+  await page.locator('#task-detail').getByRole('button', {name: '核验约定条件'}).click();
   await page.locator('#acceptance-state').getByText('核验通过').waitFor();
+  await page.locator('#task-detail .verification-result').getByText('约定的验收结论').waitFor();
+  writeFileSync(policy,verdictPolicy);
+  worker.mesh.call(['policy','--file',policy]);
+  await page.locator('#refresh-task').click();
+  await page.locator('#task-detail').getByRole('button',{name:'查看修改 diff'}).waitFor({state:'hidden'});
+  assert(await page.locator('.workspace-diff').count()===0,'A revoked diff remained in the task view');
+  const withheld = await page.evaluate(async id=>{
+    try{await api(`/tasks/${id}/workspace?after=0`);return false;}catch(error){return error.code==='PERMISSION_DENIED';}
+  },id);
+  assert(withheld,'The executor allowed a revoked diff');
   assert(!errors.length, `Panel errors: ${errors.join(' | ')}`);
   console.log(JSON.stringify({ok:true, stages:['project-first', 'version-mismatch', 'session-link', 'approval', 'outage-reconnect', 'pinned-worktree', 'report-diff-verification']}));
 } catch (error) {

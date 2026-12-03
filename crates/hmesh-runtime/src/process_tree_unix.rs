@@ -175,6 +175,24 @@ pub struct ProcessTree {
     known: Mutex<BTreeMap<i32, Identity>>,
     finished: AtomicBool,
 }
+/// A conservative, read-only check for the recorded root or process group.
+/// The owner still checks for descendants that detached before a hard crash.
+pub fn workspace_process_active(pid: u32) -> Result<bool> {
+    let pid = i32::try_from(pid)?;
+    if pid <= 1 {
+        bail!("invalid recorded process ID");
+    }
+    if identity(pid)?.is_some_and(|root| root.alive) || unsafe { libc::kill(-pid, 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(false)
+    } else {
+        Err(error.into())
+    }
+}
+
 impl ProcessTree {
     pub fn configure(command: &mut Command) {
         command.process_group(0);

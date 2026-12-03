@@ -512,17 +512,22 @@ fn list_sessions(params: &Value) -> Value {
     }
     result
 }
-fn save(id: &str, session: &Session) {
-    let _ = std::fs::create_dir_all(state_dir());
+fn save(id: &str, session: &Session) -> anyhow::Result<()> {
+    let dir = state_dir();
+    std::fs::create_dir_all(&dir)?;
     let history: Vec<Value> = session
         .history
         .iter()
         .map(|(role, text)| json!([role, text]))
         .collect();
-    let _ = std::fs::write(
-        state_dir().join(format!("{id}.json")),
-        json!({"cwd":session.cwd,"history":history}).to_string(),
-    );
+    // The daemon can stop the fixture as soon as a prompt returns an error.
+    // Keep the previous session readable if a write is interrupted.
+    hmesh_security::atomic_write(
+        &dir.join(format!("{id}.json")),
+        json!({"cwd":session.cwd,"history":history})
+            .to_string()
+            .as_bytes(),
+    )
 }
 fn restore(id: &str) -> Option<Vec<(String, String)>> {
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -550,6 +555,21 @@ fn delegate(server: &Value, agent: &str, message: &str) -> Result<String, String
 }
 /// What `mesh_send` replies: a summary of the other session, as JSON text.
 fn mesh_send(server: &Value, agent: &str, message: &str) -> Result<String, String> {
+    let result = mcp_requests(server, &[(
+        "tools/call",
+        json!({"name":"mesh_send","arguments":{"agent":agent,"message":message,"wait_seconds":30}}),
+    )])?.remove(0);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    if result["isError"] == json!(true) {
+        return Err(text);
+    }
+    Ok(text)
+}
+
+fn mcp_requests(server: &Value, requests: &[(&str, Value)]) -> Result<Vec<Value>, String> {
     let command = server["command"].as_str().ok_or("no MCP server command")?;
     let args: Vec<String> = server["args"]
         .as_array()
@@ -599,21 +619,63 @@ fn mesh_send(server: &Value, agent: &str, message: &str) -> Result<String, Strin
         "initialize",
         json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"hmesh-fixture","version":"0"}}),
     )?;
-    let result = call(
-        2,
-        "tools/call",
-        json!({"name":"mesh_send","arguments":{"agent":agent,"message":message,"wait_seconds":30}}),
-    );
+    let result = requests
+        .iter()
+        .enumerate()
+        .map(|(index, (method, params))| call(index as u64 + 2, method, params.clone()))
+        .collect();
     let _ = child.kill();
-    let result = result?;
-    let text = result["content"][0]["text"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
-    if result["isError"] == json!(true) {
-        return Err(text);
-    }
-    Ok(text)
+    let _ = child.wait();
+    result
+}
+
+fn check_mcp_scope(mut server: Value, args: &Value) -> Result<Value, String> {
+    let probe = |server: &Value| -> Result<Value, String> {
+        let tool = |name, arguments| ("tools/call", json!({"name":name,"arguments":arguments}));
+        let replies = mcp_requests(
+            server,
+            &[
+                ("tools/list", json!({})),
+                tool("mesh_list_agents", json!({})),
+                tool(
+                    "mesh_get_session",
+                    json!({"session_id":args["private_session"]}),
+                ),
+                tool(
+                    "mesh_get_request",
+                    json!({"request_id":args["private_session"]}),
+                ),
+                tool(
+                    "mesh_send",
+                    json!({"agent":args["peer"],"message":"fixture:reply"}),
+                ),
+                tool(
+                    "mesh_send",
+                    json!({"agent":args["local"],"message":"fixture:reply","wait_seconds":30}),
+                ),
+            ],
+        )?;
+        Ok(json!({
+            "owner_tools_listed":replies[0]["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "mesh_get_request")),
+            "agents":replies[1]["structuredContent"]["agents"].as_array().map(|agents| agents.iter().map(|entry| &entry["ref"]).collect::<Vec<_>>()),
+            "private_session_denied":replies[2]["isError"],
+            "owner_request_denied":replies[3]["isError"],
+            "second_hop_denied":replies[4]["isError"],
+            "child_reply":replies[5]["structuredContent"]["final_text"],
+        }))
+    };
+    let injected = probe(&server)?;
+    // Same entrypoint as the native profile, with no scope arguments or
+    // explicit env overrides. The ACP process carries the credential.
+    let native_args = server["args"].as_array_mut().ok_or("missing MCP args")?;
+    let session = native_args
+        .iter()
+        .position(|value| value == "--session")
+        .ok_or("missing MCP session")?;
+    native_args.drain(session..=session + 1);
+    server["env"] = json!([]);
+    let native = probe(&server)?;
+    Ok(json!({"injected":injected,"native":native}))
 }
 
 /// Permission requests a script is waiting on, by request id.
@@ -783,7 +845,7 @@ fn run_acp() -> anyhow::Result<()> {
                 say(&session, &text);
                 if let Some(s) = sessions.get_mut(&session) {
                     s.history.push(("agent".into(), text));
-                    save(&session, s);
+                    save(&session, s)?;
                 }
                 end_turn(&id);
                 continue;
@@ -821,7 +883,7 @@ fn run_acp() -> anyhow::Result<()> {
                 say(&pending.session, text);
                 if let Some(s) = sessions.get_mut(&pending.session) {
                     s.history.push(("agent".into(), text.into()));
-                    save(&pending.session, s);
+                    save(&pending.session, s)?;
                 }
                 end_turn(&pending.prompt_id);
             }
@@ -829,6 +891,17 @@ fn run_acp() -> anyhow::Result<()> {
         }
         match method {
             "initialize" => {
+                if let Some(gate) = flag("--initialize-gate") {
+                    std::fs::write(format!("{gate}.started"), b"initializing")?;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    while !std::path::Path::new(&gate).exists() {
+                        anyhow::ensure!(
+                            std::time::Instant::now() < deadline,
+                            "fixture initialize gate timed out"
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
                 // `--start-delay-ms N` simulates an agent that starts slowly.
                 let args: Vec<String> = std::env::args().collect();
                 if let Some(ms) = args
@@ -845,6 +918,9 @@ fn run_acp() -> anyhow::Result<()> {
                 if resume_only {
                     capabilities["loadSession"] = json!(false);
                     capabilities["sessionCapabilities"] = json!({"resume":{}});
+                }
+                if std::env::args().any(|arg| arg == "--no-restore") {
+                    capabilities["loadSession"] = json!(false);
                 }
                 // `--no-list` is an agent that cannot list its sessions.
                 if !std::env::args().any(|a| a == "--no-list") {
@@ -901,7 +977,7 @@ fn run_acp() -> anyhow::Result<()> {
                     history: vec![],
                     settings: Settings::default(),
                 };
-                save(&session_id, &session);
+                save(&session_id, &session)?;
                 let options = session.settings.options();
                 sessions.insert(session_id.clone(), session);
                 if let Some(delay) = flag("--commands-delay-ms").and_then(|v| v.parse::<u64>().ok())
@@ -1009,6 +1085,9 @@ fn run_acp() -> anyhow::Result<()> {
                 }
             }
             "session/cancel" => {
+                if std::env::args().any(|a| a == "--ignore-cancel") {
+                    continue;
+                }
                 if let Some(prompt) = params["sessionId"].as_str().and_then(|s| waiting.remove(s)) {
                     respond(&prompt, json!({"stopReason":"cancelled"}));
                 }
@@ -1060,7 +1139,7 @@ fn run_acp() -> anyhow::Result<()> {
                         let process = std::env::current_dir().unwrap_or_default();
                         let text = format!("cwd={} process={}", cwd.display(), process.display());
                         reply(session, &text);
-                        save(&session_id, session);
+                        save(&session_id, session)?;
                         end_turn(&id);
                     }
                     "fixture:session-env" => {
@@ -1069,7 +1148,7 @@ fn run_acp() -> anyhow::Result<()> {
                             std::env::var("HMESH_SESSION_ID").unwrap_or_default()
                         );
                         reply(session, &text);
-                        save(&session_id, session);
+                        save(&session_id, session)?;
                         end_turn(&id);
                     }
                     "fixture:create" => {
@@ -1087,6 +1166,28 @@ fn run_acp() -> anyhow::Result<()> {
                             "written",
                         );
                         reply(session, "Created out/health.json.");
+                        end_turn(&id);
+                    }
+                    "fixture:test-version-input" => {
+                        let expected = format!("staged\nfinal {}\n", "é".repeat(40_000));
+                        let passed = std::fs::read_to_string(cwd.join("spec-input.txt"))
+                            .is_ok_and(|actual| actual == expected);
+                        std::fs::create_dir_all(cwd.join("out"))?;
+                        std::fs::write(
+                            cwd.join("out/health.json"),
+                            serde_json::to_vec(&json!({
+                                "status":if passed { "ok" } else { "failed" },
+                                "tests":{"total":1,"failed":usize::from(!passed)}
+                            }))?,
+                        )?;
+                        reply(
+                            session,
+                            if passed {
+                                "Observed the complete approved Git input."
+                            } else {
+                                "The expected Git input was missing or incomplete."
+                            },
+                        );
                         end_turn(&id);
                     }
                     "fixture:reply" => {
@@ -1248,7 +1349,10 @@ fn run_acp() -> anyhow::Result<()> {
                     "fixture:oversized" => println!("{}", "x".repeat(5 * 1024 * 1024)),
                     "fixture:crash" => std::process::exit(7),
                     "fixture:unknown" => std::process::exit(0),
-                    "fixture:wait" => {
+                    "fixture:wait" | "fixture:wait-after-output" => {
+                        if prompt == "fixture:wait-after-output" {
+                            say(&session_id, "partial reply before interruption");
+                        }
                         waiting.insert(session_id.clone(), id.clone());
                     }
                     "fixture:child" | "fixture:escaped-child" => {
@@ -1273,6 +1377,25 @@ fn run_acp() -> anyhow::Result<()> {
                         std::fs::write(cwd.join("owned-child.pid"), child.id().to_string())?;
                         std::mem::forget(child);
                         waiting.insert(session_id.clone(), id.clone());
+                    }
+                    _ if prompt.starts_with("fixture:check-mcp-scope ") => {
+                        let args: Value =
+                            serde_json::from_str(&prompt["fixture:check-mcp-scope ".len()..])?;
+                        let server = session.mcp_servers.first().cloned();
+                        let events = events.clone();
+                        let (prompt_id, session_key) = (id.clone(), session_id.clone());
+                        std::thread::spawn(move || {
+                            let text = server
+                                .ok_or("no MCP server".to_owned())
+                                .and_then(|server| check_mcp_scope(server, &args))
+                                .map(|report| report.to_string())
+                                .unwrap_or_else(|error| json!({"probe_error":error}).to_string());
+                            let _ = events.send(Event::Delegated {
+                                id: prompt_id,
+                                session: session_key,
+                                text,
+                            });
+                        });
                     }
                     _ if prompt.starts_with("fixture:delegate ") => {
                         let mut parts = prompt["fixture:delegate ".len()..].splitn(2, ' ');
@@ -1549,7 +1672,7 @@ fn run_acp() -> anyhow::Result<()> {
                     }
                 }
                 if let Some(session) = sessions.get(&session_id) {
-                    save(&session_id, session);
+                    save(&session_id, session)?;
                 }
             }
             _ if !id.is_null() => fail(
@@ -1580,6 +1703,23 @@ fn auth_status() -> Option<String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--help"] || args == ["--version"] {
+        let executable = std::env::current_exe()?;
+        match (
+            executable.file_stem().and_then(|name| name.to_str()),
+            args[0].as_str(),
+        ) {
+            (Some("pi"), "--help") => {
+                println!("  pi mcp <command>             Check MCP servers");
+                return Ok(());
+            }
+            (Some("opencode"), "--version") => {
+                println!("1.19.6");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if args.first().map(String::as_str) == Some("--exit") {
         std::process::exit(7);
     }

@@ -31,10 +31,19 @@ fn handshake() -> String {
     )
 }
 async fn run(dir: &std::path::Path, extra: &[&str], input: &[u8]) -> std::process::Output {
+    run_with_env(dir, extra, input, &[]).await
+}
+async fn run_with_env(
+    dir: &std::path::Path,
+    extra: &[&str],
+    input: &[u8],
+    env: &[(&str, &str)],
+) -> std::process::Output {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hmesh-mcp"))
         .arg("--data-dir")
         .arg(dir)
         .args(extra)
+        .envs(env.iter().copied())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -75,7 +84,7 @@ async fn server_starts_before_the_daemon_and_stdout_carries_only_json_rpc() {
     let records = records(&result);
     assert_eq!(records.len(), 4);
     assert_eq!(records[0]["error"]["code"], -32700);
-    assert_eq!(records[2]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(records[2]["result"]["tools"].as_array().unwrap().len(), 15);
     let listed = &records[3]["result"];
     assert_eq!(listed["isError"], true);
     assert_eq!(
@@ -98,6 +107,26 @@ async fn session_mode_refuses_to_start_without_an_open_session() {
     let result = run(&dir, &["--session", &session], handshake().as_bytes()).await;
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
+}
+#[tokio::test]
+async fn a_managed_native_entrypoint_never_falls_back_to_owner() {
+    use hmesh_core::progress::{MANAGED_MCP_ENV, SESSION_ENV};
+    let (_root, dir) = fixture(true);
+    let session = Uuid::new_v4().to_string();
+    let mismatched = format!("managed-session:{}:{}", Uuid::new_v4(), "1".repeat(64));
+    for env in [
+        vec![(SESSION_ENV, session.as_str())],
+        vec![(MANAGED_MCP_ENV, "unavailable")],
+        vec![
+            (SESSION_ENV, session.as_str()),
+            (MANAGED_MCP_ENV, mismatched.as_str()),
+        ],
+    ] {
+        let result = run_with_env(&dir, &[], handshake().as_bytes(), &env).await;
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(&mismatched));
+    }
 }
 #[tokio::test]
 async fn incomplete_and_oversized_stdio_frames_fail_without_echoing_input() {

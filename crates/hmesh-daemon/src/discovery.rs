@@ -235,17 +235,46 @@ fn local(s: &AppState, actor: Actor) -> std::result::Result<Directory, ApiError>
         .into());
     }
     let mut projects = BTreeMap::<String, Project>::new();
-    for card in s.store.agents()? {
+    for card in agent_access::visible(s, actor)? {
         let (_, config) = s.store.agent(card.agent_id)?;
-        let agent = inspect(&card, &config, actor, decision);
+        if !actor.owner && !card.project_ids.contains(&config.agent.project_id) {
+            continue;
+        }
+        let can_use = agent_access::can_use(s, actor, card.agent_id, &config.agent.project_id);
+        let agent = if can_use {
+            inspect(&card, &config, actor, decision)
+        } else {
+            Agent {
+                agent_id: card.agent_id,
+                name: card.name,
+                harness: card.harness,
+                ready: false,
+                session_ready: false,
+                task_ready: false,
+                verified: false,
+                requires_approval: false,
+                approval: Approval {
+                    session_open: "unavailable".into(),
+                    tool_permissions: "unavailable".into(),
+                    agent_tool_permissions: "unavailable".into(),
+                    task: "unavailable".into(),
+                },
+                checks: vec![check(
+                    "AGENT_DISCOVER_ONLY",
+                    false,
+                    "Ask the execution owner for use access to this Agent and project.",
+                )],
+            }
+        };
         let project = projects
             .entry(config.agent.project_id.clone())
             .or_insert_with(|| Project {
                 project_id: config.agent.project_id.clone(),
-                available: config.project.root.is_dir(),
+                available: false,
                 ready: false,
                 agents: vec![],
             });
+        project.available |= can_use && config.project.root.is_dir();
         project.ready |= agent.session_ready;
         project.agents.push(agent);
     }
@@ -532,7 +561,7 @@ mod tests {
 
     #[test]
     fn execution_owner_peer_mode_is_authoritative_and_not_the_legacy_project_flag() {
-        let (root, state, _, _) = fixture();
+        let (root, state, card, config) = fixture();
         let peer = Instance::init(&root.path().join("peer"), NodeConfig::default()).unwrap();
         let actor = Actor {
             node_id: peer.card.node_id,
@@ -540,6 +569,15 @@ mod tests {
         };
         assert!(local(&state, actor).is_err());
         state.store.trust_peer(&peer.card).unwrap();
+        state
+            .store
+            .set_agent_access(&AgentAccess {
+                peer_id: actor.node_id,
+                agent_id: card.agent_id,
+                project_id: config.agent.project_id,
+                mode: AgentAccessMode::Use,
+            })
+            .unwrap();
         let report = local(&state, actor).unwrap();
         let agent = &report.projects[0].agents[0];
         // The obsolete require_remote_task_approval=true is not the peer mode.
@@ -590,7 +628,7 @@ mod tests {
 
     #[tokio::test]
     async fn owner_remote_discovery_uses_the_execution_peers_actual_approval_mode() {
-        let (root, execution, _, _) = fixture();
+        let (root, execution, agent, config) = fixture();
         let origin_instance =
             Arc::new(Instance::init(&root.path().join("origin"), NodeConfig::default()).unwrap());
         let origin_store = Store::open(&origin_instance.dir.join("state.sqlite3")).unwrap();
@@ -617,6 +655,15 @@ mod tests {
         execution_card.endpoint = execution_endpoint.clone();
         origin_store.trust_peer(&execution_card).unwrap();
         execution.store.trust_peer(&origin_instance.card).unwrap();
+        execution
+            .store
+            .set_agent_access(&AgentAccess {
+                peer_id: origin_instance.card.node_id,
+                agent_id: agent.agent_id,
+                project_id: config.agent.project_id,
+                mode: AgentAccessMode::Use,
+            })
+            .unwrap();
         let execution_tls = execution.instance.clone();
         let execution_store = execution.store.clone();
         let (execution_stop, execution_rx) = watch::channel(false);

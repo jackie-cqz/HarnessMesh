@@ -11,8 +11,10 @@ use hmesh_transport::tailscale::{CliTailscale, TailscaleProvider};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, process::ExitCode};
 use uuid::Uuid;
+mod artifact_download;
 mod folder_picker;
 mod maintenance;
+mod native_observer;
 mod panel;
 mod relay;
 mod report;
@@ -74,9 +76,16 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Show build and supported database schema without opening a node.
+    Version,
     Template {
         #[command(subcommand)]
         command: TemplateCommand,
+    },
+    /// Register reviewed test recipe revisions, or list the recipes visible from this node.
+    TestRecipe {
+        #[command(subcommand)]
+        command: TestRecipeCommand,
     },
     Workflow {
         #[command(subcommand)]
@@ -103,6 +112,11 @@ enum Commands {
     Upgrade {
         #[command(subcommand)]
         command: UpgradeCommand,
+    },
+    /// Pause new execution, verify the runtime, and explicitly reopen the node.
+    Maintenance {
+        #[command(subcommand)]
+        command: MaintenanceCommand,
     },
     Startup {
         #[command(subcommand)]
@@ -155,6 +169,9 @@ enum Commands {
         /// (the notify JSON, as the last argument).
         #[arg(long, value_parser = ["claude-code", "codex"], conflicts_with_all = ["state", "summary", "title", "prompt", "thread", "client", "agent", "folder", "links"])]
         from: Option<String>,
+        /// Include prompt and answer text in this hook's local reports.
+        #[arg(long, requires = "from")]
+        include_content: bool,
         /// The event Codex passes its notify program.
         #[arg(hide = true, allow_hyphen_values = true)]
         payload: Option<String>,
@@ -164,6 +181,14 @@ enum Commands {
         /// Set by HarnessMesh for the agent sessions it runs.
         #[arg(long, hide = true)]
         session: Option<uuid::Uuid>,
+        /// Use the credentials of a specific native Agent profile.
+        #[arg(long, conflicts_with = "session")]
+        profile: Option<uuid::Uuid>,
+    },
+    /// Manage native MCP profiles, delegation consent and receive permissions.
+    Native {
+        #[command(subcommand)]
+        command: NativeCommand,
     },
     Init {
         #[arg(long, default_value = "local-node")]
@@ -344,6 +369,17 @@ enum Commands {
     Audit,
 }
 #[derive(Subcommand)]
+enum TestRecipeCommand {
+    Register {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    List {
+        #[arg(long)]
+        peer: Option<Uuid>,
+    },
+}
+#[derive(Subcommand)]
 enum TemplateCommand {
     List,
     Save {
@@ -424,6 +460,19 @@ enum BackupCommand {
         #[arg(long)]
         from: PathBuf,
     },
+    /// Show the candidate peers and execution affected by an offline restore.
+    Review,
+    /// Apply explicitly reviewed policy and peer access before normal startup.
+    Resume {
+        #[arg(long)]
+        review_id: uuid::Uuid,
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long, required_unless_present = "no_peers", value_name = "NODE_ID")]
+        keep_peer: Vec<uuid::Uuid>,
+        #[arg(long, conflicts_with = "keep_peer")]
+        no_peers: bool,
+    },
 }
 #[derive(Subcommand)]
 enum UpgradeCommand {
@@ -439,6 +488,32 @@ enum UpgradeCommand {
     },
 }
 #[derive(Subcommand)]
+enum MaintenanceCommand {
+    /// Inspect the persisted fence and, if running, the actual Daemon build.
+    Status,
+    /// Close scheduling and admission while existing work drains.
+    Begin,
+    /// Fence a legacy runtime after draining and quiescing its callers.
+    SealLegacy {
+        #[arg(long, required = true)]
+        confirm_quiescent: bool,
+    },
+    /// Bind the frozen node to a verified, maintenance-aware runtime bundle.
+    Select {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        maintenance_id: Uuid,
+    },
+    /// Resume after reviewing the original receipts and running build.
+    Resume {
+        #[arg(long)]
+        maintenance_id: Uuid,
+        #[arg(long)]
+        build_sha256: String,
+    },
+}
+#[derive(Subcommand)]
 enum StartupCommand {
     Plan,
     Install,
@@ -447,8 +522,51 @@ enum StartupCommand {
 }
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// List task and session workspace leases, including leases awaiting owner review.
+    Leases,
+    /// Release a reviewed workspace after verifying the affected process tree stopped.
+    Release {
+        /// Task ID or session ID.
+        owner_id: Uuid,
+        /// Task attempt ID or session lease ID from `workspace leases`.
+        #[arg(long)]
+        attempt: Uuid,
+        #[arg(long)]
+        confirm_stopped: bool,
+    },
+    /// Preview selected tracked changes, or confirm the displayed review for one request and target.
+    Input {
+        task_id: Uuid,
+        /// Defaults to TASK_ID, as used by the MCP task tools.
+        #[arg(long)]
+        request_id: Option<Uuid>,
+        #[arg(long)]
+        agent: Uuid,
+        /// Local registered source project ID. Defaults to the source Agent's project.
+        #[arg(long)]
+        source_project: Option<String>,
+        #[arg(long)]
+        peer: Uuid,
+        #[arg(long)]
+        target_agent: Uuid,
+        #[arg(long)]
+        project: String,
+        #[arg(long = "path", required = true)]
+        paths: Vec<String>,
+        /// Review ID shown by the source node when it displayed the diff.
+        #[arg(long, requires = "confirm_sha256")]
+        confirm_review: Option<Uuid>,
+        #[arg(long, requires = "confirm_review")]
+        confirm_sha256: Option<String>,
+    },
     /// Remove only an already-applied, unchanged worktree. The stored patch remains.
     Prune {
+        task_id: Uuid,
+        #[arg(long)]
+        sha256: String,
+    },
+    /// Remove an unchanged imported worktree after reviewing the output diff. Preserve task evidence.
+    DiscardInput {
         task_id: Uuid,
         #[arg(long)]
         sha256: String,
@@ -535,6 +653,10 @@ enum DaemonCommand {
 #[derive(Subcommand)]
 enum PeersCommand {
     List,
+    /// Inspect the wire contracts advertised by a paired computer.
+    Capabilities {
+        peer: String,
+    },
     Candidates {
         #[arg(long)]
         tailscale_executable: Option<PathBuf>,
@@ -544,6 +666,20 @@ enum PeersCommand {
         /// Peer node ID or display name.
         peer: String,
         #[arg(value_parser = ["auto", "confirm"])]
+        mode: String,
+    },
+    /// List the Agent/project permissions granted to a paired computer.
+    AgentGrants {
+        peer: Uuid,
+    },
+    /// Set access to one Agent and project on this computer.
+    AgentAccess {
+        peer: Uuid,
+        #[arg(long)]
+        agent: Uuid,
+        #[arg(long)]
+        project: String,
+        #[arg(value_parser = ["private", "discover", "use"])]
         mode: String,
     },
     /// Where else to reach a paired computer, kept only here: tried after
@@ -672,9 +808,88 @@ enum PairCommand {
     },
 }
 #[derive(Subcommand)]
+enum NativeCommand {
+    Profiles,
+    /// Read one structured measurement from stdin using the native profile's credential.
+    Observe {
+        profile_id: Uuid,
+    },
+    /// Export the local Pi extension or DSH plugin for this profile.
+    Observer {
+        profile_id: Uuid,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        with_content: bool,
+    },
+    /// Set the collection scope separately from sharing and delegation.
+    UsageScope {
+        profile_id: Uuid,
+        #[arg(value_parser=["off", "metrics", "content"])]
+        scope: String,
+    },
+    Create {
+        harness: String,
+        label: String,
+        /// Bind a legacy Agent while retaining its ID and history.
+        #[arg(long)]
+        agent_id: Option<Uuid>,
+    },
+    /// Issue a fresh local credential while keeping the profile identity.
+    Rotate {
+        profile_id: Uuid,
+    },
+    Scope {
+        profile_id: Uuid,
+        #[arg(value_parser=["denied","local","cross-computer"])]
+        scope: String,
+        #[arg(long)]
+        discoverable: bool,
+    },
+    Receive {
+        agent_id: Uuid,
+        #[arg(value_parser=["enable","disable"])]
+        action: String,
+        #[arg(long,requires_all=["source_profile","project"])]
+        source_node: Option<Uuid>,
+        #[arg(long,requires_all=["source_node","project"])]
+        source_profile: Option<Uuid>,
+        #[arg(long,requires_all=["source_node","source_profile"])]
+        project: Option<String>,
+        #[arg(long,value_parser=["task","session"],requires="project")]
+        operation: Option<String>,
+    },
+    Discovery {
+        peer_id: Uuid,
+        #[arg(value_parser=["enable","disable","list"])]
+        action: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum AgentCommand {
     /// List the ACP agent commands installed on this computer (nothing is run).
     Detect,
+    /// Show the latest owner-only startup scan.
+    Inventory,
+    /// Refresh installed products, MCP configuration and ACP capability evidence.
+    Scan {
+        /// Existing directory to use for new automatic registrations.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Preview a native MCP entry, then apply with the returned confirmation.
+    ConnectMcp {
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(hmesh_core::agent_inventory::MCP_INSTALL_KINDS))]
+        harness: String,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Associate a detected profile with an existing local Agent.
+    BindProfile {
+        profile_id: String,
+        agent_id: Uuid,
+    },
     /// The agents HarnessMesh knows (its agent catalog), for scripts.
     #[command(hide = true)]
     Catalog,
@@ -692,6 +907,14 @@ enum AgentCommand {
     },
     Summary {
         agent_id: Uuid,
+    },
+    /// Choose where new sessions open by default, or restore the Agent's own directory.
+    SessionDefault {
+        agent_id: Uuid,
+        #[arg(long, required_unless_present = "reset", conflicts_with = "reset")]
+        project: Option<String>,
+        #[arg(long)]
+        reset: bool,
     },
     Disable {
         agent_id: Uuid,
@@ -875,6 +1098,18 @@ enum TaskCommand {
     Recover {
         request_id: Uuid,
     },
+    /// List authorized sealed artifacts by the original outbound request ID.
+    Artifacts {
+        request_id: Uuid,
+    },
+    /// Resume an authorized artifact and save it after integrity verification.
+    Download {
+        request_id: Uuid,
+        #[arg(long)]
+        artifact_id: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
     List {
         #[arg(long)]
         pending: bool,
@@ -1039,6 +1274,12 @@ fn hook_invocation(args: impl Iterator<Item = String>) -> bool {
 }
 
 async fn execute(cli: Cli) -> Result<Option<Value>> {
+    if matches!(&cli.command, Commands::Version) {
+        return Ok(Some(
+            json!({"version": env!("CARGO_PKG_VERSION"), "database_schema": hmesh_store::SCHEMA_VERSION,
+                "runtime_features": [hmesh_daemon::maintenance::FEATURE,hmesh_core::native_delegation::FEATURE]}),
+        ));
+    }
     let explicit_dir = cli.data_dir.is_some();
     let dir = cli.data_dir.unwrap_or_else(|| {
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -1048,13 +1289,14 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
     });
     if let Commands::Report {
         from: Some(from),
+        include_content,
         payload,
         ..
     } = &cli.command
     {
         // A hook: whatever happens, the agent goes on.
         if let Some(hook) = report::Hook::parse(from) {
-            report::hook(&dir, hook, payload.as_deref()).await;
+            report::hook(&dir, hook, payload.as_deref(), *include_content).await;
         }
         return Ok(None);
     }
@@ -1137,9 +1379,9 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             "summary":thread.summary,
         })));
     }
-    if let Commands::Mcp { session } = &cli.command {
+    if let Commands::Mcp { session, profile } = &cli.command {
         // stdout carries only MCP frames from here on.
-        hmesh_mcp::serve_stdio(&dir, *session).await?;
+        hmesh_mcp::serve_stdio_profile(&dir, *session, *profile).await?;
         return Ok(None);
     }
     if let Commands::Peers {
@@ -1364,6 +1606,13 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                 BackupCommand::Create { out } => maintenance::create(&dir, out)?,
                 BackupCommand::Check { from } => maintenance::check(from)?,
                 BackupCommand::Restore { from } => maintenance::restore(&dir, from)?,
+                BackupCommand::Review => maintenance::restore_review(&dir)?,
+                BackupCommand::Resume {
+                    review_id,
+                    policy,
+                    keep_peer,
+                    ..
+                } => maintenance::resume_restored_node(&dir, *review_id, policy, keep_peer)?,
             }));
         }
         Commands::Upgrade { command } => {
@@ -1377,20 +1626,262 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                             "candidate cannot open this Node schema; private backup was preserved"
                         );
                     }
-                    json!({"bundle":bundle,"backup":backup,"binary_replaced":false,"next":"Start the verified bundle against this existing Node directory. Restore the matching backup before using an older schema binary."})
+                    json!({"bundle":bundle,"backup":backup,"binary_replaced":false,"next":"Start the verified bundle against this existing Node directory. To roll back to an older schema, use that release's CLI and its matching backup."})
                 }
             }));
+        }
+        Commands::Native { command } => {
+            if let NativeCommand::Observe { profile_id } = command {
+                return Ok(Some(native_observer::observe(&dir, *profile_id).await?));
+            }
+            let instance = Instance::load(&dir)?;
+            let client = hmesh_daemon::local_client(&instance)?;
+            let value: Value =
+                match command {
+                    NativeCommand::Profiles => client.get("/local/native/profiles").await?,
+                    NativeCommand::Observe { .. } => unreachable!(),
+                    NativeCommand::Observer {
+                        profile_id,
+                        output,
+                        with_content,
+                    } => {
+                        let profiles: Vec<hmesh_core::native_delegation::NativeProfile> =
+                            client.get("/local/native/profiles").await?;
+                        let profile = profiles
+                            .iter()
+                            .find(|profile| profile.profile_id == *profile_id)
+                            .context("native profile not found on this node")?;
+                        native_observer::export(&dir, profile, output, *with_content)?
+                    }
+                    NativeCommand::UsageScope { profile_id, scope } => {
+                        client
+                            .post(
+                                &format!("/local/native/profiles/{profile_id}/usage-scope"),
+                                &scope,
+                            )
+                            .await?
+                    }
+                    NativeCommand::Create {
+                        harness,
+                        label,
+                        agent_id,
+                    } => {
+                        client
+                            .post(
+                                "/local/native/profiles",
+                                &json!({"harness":harness,"label":label,"agent_id":agent_id}),
+                            )
+                            .await?
+                    }
+                    NativeCommand::Rotate { profile_id } => {
+                        client
+                            .post(
+                                &format!("/local/native/profiles/{profile_id}/rotate"),
+                                &json!({}),
+                            )
+                            .await?
+                    }
+                    NativeCommand::Scope {
+                        profile_id,
+                        scope,
+                        discoverable,
+                    } => client
+                        .post(
+                            &format!("/local/native/profiles/{profile_id}"),
+                            &json!({"scope":scope.replace('-',"_"),"discoverable":discoverable}),
+                        )
+                        .await?,
+                    NativeCommand::Receive {
+                        agent_id,
+                        action,
+                        source_node,
+                        source_profile,
+                        project,
+                        operation,
+                    } => {
+                        client
+                            .post_with_timeout(
+                                &format!("/local/native/receivers/{agent_id}"),
+                                &json!({"enabled":action=="enable","source_node":source_node,
+                        "source_profile":source_profile,"project":project,"operation":operation}),
+                                35,
+                            )
+                            .await?
+                    }
+                    NativeCommand::Discovery { peer_id, action } => {
+                        let path = format!("/local/native/discovery/{peer_id}");
+                        if action == "list" {
+                            client.get(&path).await?
+                        } else {
+                            client
+                                .post(&path, &json!({"enabled":action=="enable"}))
+                                .await?
+                        }
+                    }
+                };
+            return Ok(Some(value));
+        }
+        Commands::Maintenance { command } => {
+            return Ok(Some(maintenance::execute(&dir, command).await?));
         }
         Commands::Startup { command } => return Ok(Some(startup::execute(&dir, command)?)),
         Commands::Workspace { command } => {
             let instance = Instance::load(&dir)?;
+            match command {
+                WorkspaceCommand::Leases => {
+                    return Ok(Some(
+                        local_client(&instance)?
+                            .get("/local/workspace-leases")
+                            .await?,
+                    ));
+                }
+                WorkspaceCommand::Release {
+                    owner_id,
+                    attempt,
+                    confirm_stopped,
+                } => {
+                    return Ok(Some(
+                        local_client(&instance)?
+                            .post(
+                                &format!("/local/workspace-leases/{owner_id}/release"),
+                                &json!({"attempt_id":attempt,"confirm_stopped":confirm_stopped}),
+                            )
+                            .await?,
+                    ));
+                }
+                _ => {}
+            }
+            if let WorkspaceCommand::Input {
+                task_id,
+                request_id,
+                agent,
+                source_project,
+                peer,
+                target_agent,
+                project,
+                paths,
+                confirm_review,
+                confirm_sha256,
+            } = command
+            {
+                let runtime: Value = local_client(&instance)?.get("/local/status").await?;
+                anyhow::ensure!(
+                    runtime["schema_version"] == hmesh_store::SCHEMA_VERSION,
+                    "Git input preview requires a running Daemon with the current schema"
+                );
+                let store = hmesh_store::Store::open(&instance.dir.join("state.sqlite3"))?;
+                hmesh_core::validate_name(project)?;
+                anyhow::ensure!(
+                    !task_id.is_nil() && !target_agent.is_nil(),
+                    "Git input requires a task and target Agent ID"
+                );
+                let sender = instance.card.node_id;
+                let target = if *peer == sender {
+                    instance.card.clone()
+                } else {
+                    let paired = store.peer(*peer)?;
+                    anyhow::ensure!(
+                        paired.status == "trusted",
+                        "Git input target is not a paired peer"
+                    );
+                    paired.card
+                };
+                let config = match store.agent(*agent) {
+                    Ok((_, config)) => Some(config),
+                    Err(error)
+                        if error.code == ErrorCode::AgentUnavailable
+                            && source_project.is_some() =>
+                    {
+                        let profile = store.native_profile(*agent)?;
+                        anyhow::ensure!(
+                            profile.registered_at.is_some(),
+                            "source MCP profile is not registered"
+                        );
+                        None
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let (source_project_id, source_root) = if let Some(source_project) = source_project
+                {
+                    hmesh_core::projects::validate_project_id(source_project)?;
+                    let selected = store.project(source_project)?;
+                    anyhow::ensure!(!selected.hidden, "source project is hidden");
+                    (selected.project_id, selected.path)
+                } else {
+                    let source = config
+                        .as_ref()
+                        .context("select a registered --source-project")?;
+                    (source.agent.project_id.clone(), source.project.root.clone())
+                };
+                let source_root = std::fs::canonicalize(source_root)
+                    .context("source Git project is unavailable")?;
+                let (patch, bytes) = hmesh_runtime::input_patch::preview_at(
+                    &source_root,
+                    config
+                        .as_ref()
+                        .and_then(|source| source.project.git_executable.as_deref()),
+                    paths.clone(),
+                )?;
+                let scope = hmesh_core::input_patch::OutboundInputScope {
+                    request_id: request_id.unwrap_or(*task_id),
+                    sender_node_id: sender,
+                    target_node_id: *peer,
+                    target_fingerprint: target.fingerprint,
+                    source_agent_id: *agent,
+                    source_project_id,
+                    source_root,
+                    binding: hmesh_core::input_patch::PatchBinding {
+                        task_id: *task_id,
+                        agent_id: *target_agent,
+                        project_id: project.clone(),
+                        patch,
+                    },
+                };
+                let (state, diff, review) =
+                    if let (Some(review), Some(expected)) = (confirm_review, confirm_sha256) {
+                        anyhow::ensure!(
+                            expected == &scope.binding.patch.sha256,
+                            "source changes differ from the reviewed Git input SHA-256"
+                        );
+                        (
+                            "frozen",
+                            None,
+                            store.confirm_outbound_input(&scope, *review, &bytes)?,
+                        )
+                    } else {
+                        (
+                            "preview",
+                            Some(String::from_utf8(bytes)?),
+                            store.preview_outbound_input(&scope)?,
+                        )
+                    };
+                return Ok(Some(json!({
+                    "request_id":scope.request_id,"task_id":task_id,"source_agent_id":agent,
+                    "source_project_id":scope.source_project_id,"source_root":scope.source_root,
+                    "peer_id":peer,"target_name":target.display_name,"target_fingerprint":scope.target_fingerprint,
+                    "target_agent_id":target_agent,"project_id":project,"state":state,
+                    "review_id":review.review_id,"preview_expires_at":review.expires_at,"confirmed_at":review.confirmed_at,
+                    "input_patch":scope.binding.patch,"diff":diff,
+                })));
+            }
             let _lock = instance
                 .lock_daemon()
                 .context("stop the Daemon before offline workspace review/apply")?;
             let store = hmesh_store::Store::open(&instance.dir.join("state.sqlite3"))?;
             return Ok(Some(match command {
+                WorkspaceCommand::Input { .. }
+                | WorkspaceCommand::Leases
+                | WorkspaceCommand::Release { .. } => unreachable!(),
                 WorkspaceCommand::Prune { task_id, sha256 } => {
                     hmesh_runtime::workspace::prune(&store, *task_id, sha256, &instance.dir)?
+                }
+                WorkspaceCommand::DiscardInput { task_id, sha256 } => {
+                    hmesh_runtime::workspace::discard_input(
+                        &store,
+                        *task_id,
+                        sha256,
+                        &instance.dir,
+                    )?
                 }
                 WorkspaceCommand::Show { task_id } => store
                     .workspace(*task_id)?
@@ -1591,6 +2082,23 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
     }
     let client = local_client(&instance)?;
     let value: Value = match cli.command {
+        Commands::TestRecipe { command } => match command {
+            TestRecipeCommand::Register { file } => {
+                client
+                    .post(
+                        "/local/test-recipes",
+                        &read_spec::<hmesh_core::test_recipe::TestRecipe>(&file)?,
+                    )
+                    .await?
+            }
+            TestRecipeCommand::List { peer } => {
+                let path = peer.map_or_else(
+                    || "/local/test-recipes".into(),
+                    |id| format!("/local/test-recipes?peer_id={id}"),
+                );
+                client.get(&path).await?
+            }
+        },
         Commands::Template { command } => match command {
             TemplateCommand::List => client.get("/local/templates").await?,
             TemplateCommand::Save { file } => {
@@ -1686,6 +2194,18 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             command: PeersCommand::List,
         } => client.get("/local/peers").await?,
         Commands::Peers {
+            command: PeersCommand::Capabilities { peer },
+        } => {
+            let peers: Vec<PeerView> = client.get("/local/peers").await?;
+            let view = one_peer(&peers, &peer)?;
+            client
+                .get(&format!(
+                    "/local/peers/{}/capabilities",
+                    view.peer.card.node_id
+                ))
+                .await?
+        }
+        Commands::Peers {
             command: PeersCommand::Access { peer, mode },
         } => {
             let peers: Vec<PeerView> = client.get("/local/peers").await?;
@@ -1699,6 +2219,29 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                 .post(
                     &format!("/local/peers/{}/access", view.peer.card.node_id),
                     &PeerAccessRequest { access },
+                )
+                .await?
+        }
+        Commands::Peers {
+            command: PeersCommand::AgentGrants { peer },
+        } => {
+            client
+                .get(&format!("/local/peers/{peer}/agent-access"))
+                .await?
+        }
+        Commands::Peers {
+            command:
+                PeersCommand::AgentAccess {
+                    peer,
+                    agent,
+                    project,
+                    mode,
+                },
+        } => {
+            client
+                .post(
+                    &format!("/local/peers/{peer}/agent-access"),
+                    &json!({"agent_id":agent,"project_id":project,"mode":mode}),
                 )
                 .await?
         }
@@ -1816,6 +2359,65 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             client.post("/local/agents", &config).await?
         }
         Commands::Agent {
+            command: AgentCommand::Inventory,
+        } => client.get("/local/agent-inventory").await?,
+        Commands::Agent {
+            command: AgentCommand::ConnectMcp { harness, confirm },
+        } => {
+            let route = format!("/local/agent-inventory/mcp/{harness}");
+            match confirm {
+                Some(confirm) => {
+                    client
+                        .post(
+                            &route,
+                            &hmesh_core::agent_inventory::McpInstallRequest {
+                                confirm: confirm.clone(),
+                            },
+                        )
+                        .await?
+                }
+                None => client.get(&route).await?,
+            }
+        }
+        Commands::Agent {
+            command: AgentCommand::Scan { project },
+        } => {
+            let mut report: Value = client
+                .post(
+                    "/local/agent-inventory",
+                    &hmesh_core::agent_inventory::AgentScan {
+                        project: project.clone(),
+                    },
+                )
+                .await?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(160);
+            while report["scanning"] == true && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                report = client.get("/local/agent-inventory").await?;
+            }
+            report
+        }
+        Commands::Agent {
+            command:
+                AgentCommand::BindProfile {
+                    profile_id,
+                    agent_id,
+                },
+        } => {
+            if !profile_id.bytes().all(|value| value.is_ascii_hexdigit()) || profile_id.len() != 64
+            {
+                return Err(
+                    MeshError::input("expected a profile ID from hmesh agent inventory").into(),
+                );
+            }
+            client
+                .post(
+                    &format!("/local/agent-inventory/{profile_id}/bind"),
+                    &json!({"agent_id":agent_id}),
+                )
+                .await?
+        }
+        Commands::Agent {
             command:
                 AgentCommand::Verify {
                     agent_id,
@@ -1831,6 +2433,7 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                     &VerifyRequest {
                         allow_model,
                         prompt,
+                        request_id: None,
                         limits: RunLimits {
                             max_output_bytes,
                             timeout_seconds: timeout,
@@ -1885,6 +2488,19 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                 .post(
                     &format!("/local/agents/{agent_id}/artifacts"),
                     &ArtifactGrant { paths },
+                )
+                .await?
+        }
+        Commands::Agent {
+            command:
+                AgentCommand::SessionDefault {
+                    agent_id, project, ..
+                },
+        } => {
+            client
+                .post(
+                    &format!("/local/agents/{agent_id}/session-default"),
+                    &json!({"project_id":project}),
                 )
                 .await?
         }
@@ -2186,6 +2802,25 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                     .post(&format!("/local/requests/{request_id}/recover"), &json!({}))
                     .await?
             }
+            TaskCommand::Artifacts { request_id } => {
+                client
+                    .get(&artifact_download::manifest_path(request_id))
+                    .await?
+            }
+            TaskCommand::Download {
+                request_id,
+                artifact_id,
+                output,
+            } => serde_json::to_value(
+                artifact_download::download(
+                    &client,
+                    &instance.dir,
+                    request_id,
+                    &artifact_id,
+                    &output,
+                )
+                .await?,
+            )?,
             TaskCommand::List { pending } => {
                 let mut tasks: Value = client.get("/local/tasks").await?;
                 if pending {

@@ -15,10 +15,18 @@ function renderPreflight(box,check,error){
  }
  box.append(el('strong','',check.ready?'执行条件预检通过':'执行条件未通过'));
  const names={PEER_NOT_TRUSTED:['执行节点信任已确认','执行节点尚未配对信任'],TASK_PERMISSION_DENIED:['当前项目任务权限已确认','没有当前项目的任务权限'],PROJECT_MISMATCH:['项目与 Agent 已匹配','项目与 Agent 不匹配'],AGENT_UNSUPPORTED:['Harness 版本与能力已支持','Harness 版本或能力不兼容'],AGENT_NOT_VERIFIED:['Agent 真实运行验证已通过','Agent 尚未通过真实运行验证'],REFERENCES_INVALID:['本机凭据引用已检查','执行端凭据引用无效'],PROJECT_UNAVAILABLE:['执行端项目可用','执行端项目不可用'],TOOLS_MISMATCH:['工具约定已匹配','工具与约定不匹配'],ARTIFACT_NOT_DECLARED:['工件声明已确认','工件未在执行端声明'],GIT_UNAVAILABLE:['Git 工作区可用','执行端无法读取 Git 工作区'],GIT_COMMIT_MISMATCH:['当前提交匹配','执行端当前提交已变化，请重新选择执行版本'],GIT_DIRTY:['工作区干净','执行端工作区有未提交改动'],GIT_COMMIT_UNAVAILABLE:['指定提交存在','执行端缺少该提交，请先同步指定提交'],PREFLIGHT_UNAVAILABLE:['执行条件可读取','执行条件暂不可读取'],PEER_UNREACHABLE:['执行节点可达','执行节点不可达']};
+ names.PEER_CAPABILITY_REQUIRED=['执行端支持所需操作','请升级执行端 HarnessMesh 后重新预检'];
+ names.GIT_INPUT_SOURCE_REVIEW_REQUIRED=['发起端已确认代码交接','请在发起端预览并确认这次代码交接'];
+ names.TEST_CHECKER_CHANGED_OR_UNAVAILABLE=['已确认固定测试脚本','固定测试脚本已更改或暂不可用'];
+ names.TEST_RECIPE_REVISION_UNAVAILABLE=['测试配方修订可用','测试配方修订已变更或不可用'];
+ names.TEST_RECIPE_NOT_AUTHORIZED=['测试配方已授权','当前节点无此测试配方的使用权'];
+ names.ORIGINAL_APPROVAL_STOP_UNCONFIRMED=['已核对原任务','执行端无法证实原请求在启动前失效，请核对原回执'];
+ names.REPLACEMENT_CONSTRAINTS_CHANGED=['原约束已保留','请保留原任务的执行约束与必交工件'];
  const checks=el('ul','preflight-checks');for(const item of check.checks||[]){const name=names[String(item.code).toUpperCase()]?.[item.passed?0:1]||item.code;checks.append(el('li',item.passed?'good':'bad',`${item.passed?'✓':'×'} ${name}${item.field?` · ${item.field}`:''}`));}box.append(checks);
  const note=check.ready?(composing?(check.requires_approval?'提交后由执行端审批。':'提交后可直接开始。'):'这次检查不授权新路径。发送与审批时会再检查当前配置。'):
   (composing?'处理未通过项后重新检查。':'请在执行端保留原配置并处理未通过项，然后重新检查。不要改任务 ID 盲目重试。');
  box.append(el('p','form-note muted',note));
+ if(check.test_recipe?.reference){const {reference,checker_sha256}=check.test_recipe;box.append(meta([['固定测试配方',reference.recipe_id+' · 修订 '+reference.revision],['脚本 SHA-256',checker_sha256]]));}
  if(check.configuration_sha256&&!composing)box.append(el('p','mono preflight-digest',`配置摘要 ${check.configuration_sha256}`));
 }
 function composeArtifacts(){return [...new Set($('#compose-artifacts').value.split(',').map(p=>p.trim()).filter(Boolean))];}
@@ -33,12 +41,22 @@ function composerBody(){
  const collaboration=readCollaborationDraft();
  const artifacts=composeArtifacts();
  if(collaboration.acceptance_contract&&!artifacts.includes(collaboration.acceptance_contract.artifact))artifacts.push(collaboration.acceptance_contract.artifact);
- return {request_id:composerDraft.request_id,peer_id:$('#compose-peer').value,agent_id:$('#compose-agent').value,project_id:$('#compose-project').value,goal:$('#compose-goal').value,timeout_seconds:Number($('#compose-timeout').value),max_output_bytes:Number($('#compose-output').value),expected_artifacts:artifacts,...collaboration};
+ const draft={request_id:composerDraft.request_id,peer_id:$('#compose-peer').value,agent_id:$('#compose-agent').value,project_id:$('#compose-project').value,goal:$('#compose-goal').value,timeout_seconds:Number($('#compose-timeout').value),max_output_bytes:Number($('#compose-output').value),expected_artifacts:artifacts,...collaboration};
+ if(composerDraft.replaces_request_id){
+  for(const field of ['replaces_request_id','expected_tools','inputs'])if(composerDraft[field]!=null)draft[field]=composerDraft[field];
+  if(composerDraft.test_recipe)draft.test_recipe={recipe_id:composerDraft.test_recipe.recipe_id,revision:Number($('#compose-recipe-revision').value)};
+  if(composerDraft.input_patch){
+   try{draft.input_patch=JSON.parse($('#compose-input-manifest').value);}catch{throw Error('请输入为新请求确认的 Git 输入清单。');}
+   if(!draft.input_patch||Array.isArray(draft.input_patch)||typeof draft.input_patch!=='object')throw Error('Git 输入清单必须是 input_patch 对象。');
+  }
+ }
+ return draft;
 }
+function composerTargetLocked(){return !!(composerDraft?.source_session_id||composerDraft?.replaces_request_id);}
 function invalidateComposerPreflight(){composerCheckGeneration++;composerPreflight=null;renderPreflight($('#compose-preflight'));renderComposerSettings();$('#compose-submit').textContent=pendingDraft?'检查原请求':'预检并审阅';$('#compose-submit').disabled=composerBusy||!canWrite()||(!pendingDraft&&!$('#compose-project').value);}
 function lockComposer(locked){
- for(const id of ['compose-timeout','compose-output','compose-goal','compose-artifacts','git-mode','git-commit','contract-artifact','contract-expected'])$('#'+id).disabled=locked;
- for(const id of ['compose-peer','compose-agent','compose-project'])$('#'+id).disabled=locked||!!composerDraft.source_session_id;
+ for(const id of ['compose-timeout','compose-output','compose-goal','compose-artifacts','git-mode','git-commit','contract-artifact','contract-expected','compose-input-manifest','compose-recipe-revision'])$('#'+id).disabled=locked;
+ for(const id of ['compose-peer','compose-agent','compose-project'])$('#'+id).disabled=locked||composerTargetLocked();
 }
 
 async function checkComposer(draft){
@@ -69,7 +87,7 @@ async function loadComposerAgents(peer,selectedAgent,selectedProject){
   composerAgents=rows.filter(a=>(a.probe?.managed_run==='passed'||(hasProjectWork()&&peer===local&&a.probe?.protocol_probe==='acp_initialize_passed'))&&['idle','busy','unverified'].includes(a.availability));select.replaceChildren();
   for(const a of composerAgents)option(select,a.agent_id,`${a.name} · ${a.harness}`);
   if(!composerAgents.length)option(select,'','没有可用且已验证的 Agent');
-  if(selectedAgent)select.value=selectedAgent;select.disabled=!!pendingDraft||!!composerDraft.source_session_id||!composerAgents.length;updateProjects(selectedProject);
+  if(selectedAgent)select.value=selectedAgent;select.disabled=!!pendingDraft||composerTargetLocked()||!composerAgents.length;updateProjects(selectedProject);
  }catch(e){if(generation===composerGeneration){select.replaceChildren();option(select,'','Agent 不可读取');$('#compose-error').hidden=false;$('#compose-error').textContent=problem(e);}}
 }
 function updateProjects(selected){
@@ -78,7 +96,7 @@ function updateProjects(selected){
  for(const project of agent?.project_ids||[])option(p,project,project);
  if(typeof selected==='string')p.value=selected;
  if(!p.options.length)option(p,'','—');
- p.disabled=!!pendingDraft||!!composerDraft.source_session_id||!agent?.project_ids?.length;
+ p.disabled=!!pendingDraft||composerTargetLocked()||!agent?.project_ids?.length;
  changedProjectTarget();
  invalidateComposerPreflight();
  $('#compose-check').disabled=composerBusy||!p.value;
@@ -94,15 +112,28 @@ async function openComposer(source){
  if(composerDraft.peer_id&&!Array.from(select.options).some(o=>o.value===composerDraft.peer_id))option(select,composerDraft.peer_id,'原执行节点（当前不可见）');
  select.value=composerDraft.peer_id||local.node_id;
  lockComposer(!!pendingDraft);
- $('#compose-goal').value=composerDraft.goal||'';$('#compose-timeout').value=composerDraft.timeout_seconds||600;$('#compose-output').value=composerDraft.max_output_bytes||16777216;
+ $('#compose-goal').value=composerDraft.goal||'';$('#compose-timeout').value=composerDraft.timeout_seconds||600;
+ const output=$('#compose-output'),bytes=composerDraft.max_output_bytes||16777216;
+ output.querySelector('[data-original-limit]')?.remove();
+ if(!Array.from(output.options).some(item=>Number(item.value)===bytes)){
+  option(output,bytes,`${bytes} 字节`);output.lastElementChild.dataset.originalLimit='true';
+ }
+ output.value=bytes;
  $('#compose-artifacts').value=(composerDraft.expected_artifacts||[]).join(', ');
- $('#compose-title').textContent=source?'将会话作为任务执行':'新建委派任务';
+ $('#compose-title').textContent=composerDraft.replaces_request_id?'重新预检委派':source?'将会话作为任务执行':'新建委派任务';
+ $('#compose-replacement-input').hidden=!(composerDraft.replaces_request_id&&composerDraft.input_patch);
+ $('#compose-input-manifest').value=pendingDraft?.input_patch?JSON.stringify(pendingDraft.input_patch,null,2):'';
+ $('#compose-input-manifest').required=!$('#compose-replacement-input').hidden;
+ $('#compose-replacement-recipe').hidden=!(composerDraft.replaces_request_id&&composerDraft.test_recipe);
+ $('#compose-recipe-name').textContent=composerDraft.test_recipe?`固定测试配方 ${composerDraft.test_recipe.recipe_id} · 请确认执行端已授权本次修订` : '';
+ $('#compose-recipe-revision').value=composerDraft.test_recipe?.revision||'';
+ $('#compose-recipe-revision').required=!$('#compose-replacement-recipe').hidden;
  $('#compose-binding').textContent=`request ${composerDraft.request_id}`;$('#compose-error').hidden=true;$('#discard-pending').hidden=!pendingDraft;$('#compose-submit').textContent=pendingDraft?'检查原请求':'预检并审阅';$('#compose-check').hidden=!!pendingDraft;invalidateComposerPreflight();
  $('#compose-discovery').open=false;
  $('#compose-limits').open=false;
  $('#compose-git').open=!!composerDraft.git_version;
  $('#compose-artifact-settings').open=!!(composerDraft.expected_artifacts?.length||composerDraft.acceptance_contract);
- $('.delegation-request').open=!!pendingDraft;
+ $('.delegation-request').open=!!(pendingDraft||composerDraft.replaces_request_id);
  resetProjectWork(composerDraft);
  renderComposerSettings();
  dialog.showModal();
@@ -110,7 +141,7 @@ async function openComposer(source){
  (source?$('#compose-goal'):pendingDraft?$('#compose-submit'):select).focus({preventScroll:true});
  await loadComposerAgents(select.value,composerDraft.agent_id,composerDraft.project_id);
  if(pendingDraft){const project=$('#compose-project');project.replaceChildren();option(project,pendingDraft.project_id,pendingDraft.project_id);$('#compose-submit').disabled=false;}
- if(source&&!$('#compose-agent').value){$('#compose-error').hidden=false;$('#compose-error').textContent='会话 Agent 暂不能接收任务。请在执行端检查其验证状态。';}
+ if(source&&!$('#compose-agent').value){$('#compose-error').hidden=false;$('#compose-error').textContent='原 Agent 暂不能接收任务。请在执行端检查其共享与验证状态。';}
 }
 function composerReview(draft,check){
  const box=el('div','delegation-review');
@@ -125,6 +156,9 @@ function composerReview(draft,check){
   ['工件验收',draft.expected_artifacts.join(' · ')||'未设置']
  ];
  if(draft.acceptance_contract)rows.push(['预期字段',JSON.stringify(draft.acceptance_contract.expected)]);
+ if(draft.replaces_request_id)rows.push(['关联原请求',draft.replaces_request_id]);
+ if(draft.input_patch)rows.push(['输入 SHA-256',draft.input_patch.sha256]);
+ if(draft.test_recipe)rows.push(['测试配方',`${draft.test_recipe.recipe_id} · 修订 ${draft.test_recipe.revision}`]);
  box.append(status,meta(rows),el('h3','','任务目标'),el('pre','delegation-review-text',draft.goal));
  return box;
 }
@@ -138,13 +172,34 @@ function revealComposerCheck(){
  $('#compose-preflight').scrollIntoView({block:'nearest'});
 }
 async function recoverOriginal(id){
- if(!canWrite())return toast('当前面板只读，原请求仍保留。请查看运行能力。');
+ if(!canWrite()&&!recentRequestsAvailable())return toast('当前面板只读，原请求仍保留。请查看运行能力。');
  const release=await claimAction();
  try{
-  if(!await confirmAction('恢复原请求？',`request ${id}\n将使用本机已经持久化的原节点、Agent、目标和限额。接收端按同一 ID 去重，既有任务不会重新执行。尚未接收的请求会沿用原审批要求。`))return;
-  const task=unwrap(await api(`/requests/${id}/recover`,{method:'POST',body:'{}'}));
+  let task;
+  if(recentRequestsAvailable()){
+   const receipt=unwrap(await api(`/recent-requests/${id}?kind=task`));
+   if(receipt.observation==='confirmed')task=receipt;
+   else if(receipt.observation!=='not_found_at_executor'){
+    toast((requestObservation[receipt.observation]||'回执待核对')+'。原请求和草稿已保留。');
+    return;
+   }
+  }
+  if(!task){
+   if(!canWrite())return toast('执行端尚未接收，使用有写权限的面板后可确认重试。');
+   if(!await confirmAction('重试原请求？',`请求 ${id}\n会沿用本机已保存的执行电脑、Agent、任务内容、限额和原审批要求。`))return;
+   task=unwrap(await api(`/requests/${id}/recover`,{method:'POST',body:'{}'}));
+  }
   if(pendingDraft?.request_id===id)savePending(null);if($('#compose-dialog').open)$('#compose-dialog').close();await refresh();await openTask(allTasks().find(t=>t.task_id===task.task_id)||{...task,_request_id:id,_direction:'outbound'});toast('已读取原请求的任务状态。');
  }catch(e){toast(`恢复未确认：${problem(e)}。原草稿和请求 ID 保留。`);}finally{release();}
+}
+async function openApprovalReplacement(reply){
+ if(!canWrite()||pendingDraft)throw Error('请先处理尚未确认的委派，并检查面板写权限。');
+ const {task}=await api(`/tasks/${reply.task_id}`),original=unwrap(task),draft=original.request;
+ if(!draft||original.task_id!==reply.task_id||original.target_node_id!==reply.node_id||draft.target_agent_id!==reply.agent_id||draft.project_id!==reply.project)throw Error('原任务与回执无法匹配，请重新核对。');
+ await openComposer({
+  ...draft,replaces_request_id:reply.request_id,peer_id:reply.node_id,agent_id:reply.agent_id,
+  timeout_seconds:draft.limits.timeout_seconds,max_output_bytes:draft.limits.max_output_bytes
+ });
 }
 $('#compose-form').addEventListener('submit',async event=>{
  event.preventDefault();if(composerBusy)return;if(pendingDraft)return recoverOriginal(pendingDraft.request_id);if(!$('#compose-form').reportValidity())return;
@@ -187,10 +242,16 @@ $('#compose-check').addEventListener('click',async()=>{
 $('#compose-dialog').addEventListener('cancel',event=>{if(composerBusy)event.preventDefault();});
 $('#compose-form').addEventListener('invalid',event=>{const disclosure=event.target.closest('details');if(disclosure)disclosure.open=true;},true);
 for(const input of $('#compose-form').querySelectorAll('input,select,textarea')){input.addEventListener('input',invalidateComposerPreflight);input.addEventListener('change',invalidateComposerPreflight);}
+function testDeliveryView(delivery){
+ const states={awaiting_seal:'等待封存',storage_unavailable:'执行端暂无法写入证据',sealed:'已封存',seal_failed:'封存失败',seal_interrupted:'封存中断'};
+ const exit=delivery.process_exit;
+ return meta([['测试工件',states[delivery.state]],['测试进程',exit?(exit.exit_code===null?'已退出，退出码未知':`已退出，退出码 ${exit.exit_code}`):'退出状态未确认'],['确认退出时间',exit?fullTime(exit.observed_at):null],['执行标识',delivery.attempt_id]]);
+}
 function workflowDetail(task,response){
  const box=el('section','workflow-detail');box.append(meta([['执行节点',task.target_node_id],['原请求 ID',task._request_id||'未绑定本机发起请求']]));const observed=el('p','muted form-note','最近成功观察 '+fullTime(task._observed));observed.id='last-task-observed';box.append(observed);
- if(task._request_id&&canWrite())box.append(button('恢复原请求','button secondary',()=>recoverOriginal(task._request_id)));
- const waiting=data('queue',{}).waiting?.find(w=>w.task_id===task.task_id);if(waiting)box.append(el('p','queue-note',queueReason(waiting.reason)));
+ if(task._request_id&&(canWrite()||recentRequestsAvailable()))box.append(button('检查原请求','button secondary',()=>recoverOriginal(task._request_id)));
+ const delivery=response.test_delivery?.data;
+ if(delivery&&delivery.attempt_id===task.last_attempt_id)box.append(testDeliveryView(delivery));
  if(task.status==='PENDING_APPROVAL'){
   const local=task._direction==='local',handoff=el('section','handoff');handoff.id='approval-handoff';
   handoff.append(el('h3','',local?'本机审批待办':`等待 ${nodeName(task.target_node_id)} 审批`),el('p','form-note',local?`任务来自 ${nodeName(task.origin_node_id)}。先核对完整请求与预检，再由本机 owner 决定。`:'任务尚未开始。请执行端 owner 在自己的电脑上审阅、预检并批准；本机不能代为批准。'));
@@ -229,14 +290,36 @@ function workflowDetail(task,response){
  if(task.status!=='SUCCEEDED')return box;
  const history=response.verification?.data||[];box.append(el('h3','subheading','工件核验'));
  for(const v of history.slice(-5).reverse()){
-  const card=el('div','verification-result');card.append(el('span',`badge ${v.passed?'good':'bad'}`,v.passed?'断言通过':'断言失败'),el('strong','',v.passed?'核验通过':'核验未通过'),meta([['来源',v.source==='completion-snapshot'?'完成时快照':'历史任务 · 当前文件'],['工件',v.artifact?.name],['SHA-256',v.artifact?.sha256],['Attempt',v.attempt_id],['配置摘要',v.configuration_sha256]]));
-  for(const a of v.assertions||[])card.append(el('div',a.passed?'assertion good':'assertion bad',`${a.passed?'✓':'×'} ${a.field}`));box.append(card);
+  const card=el('div','verification-result');
+  card.append(el('strong','',v.passed?'核验通过':'核验未通过'));
+  if(v.disclosure==='summary')card.append(meta([['来源','约定的验收结论'],['执行标识',v.attempt_id]]));
+  else{
+   const source={'completion-snapshot':'完成时快照','test-recipe':'固定测试配方','legacy-current-file':'历史任务 · 当前文件'}[v.source];
+   card.append(el('span',`badge ${v.passed?'good':'bad'}`,v.passed?'断言通过':'断言失败'),meta([['来源',source],['工件',v.artifact?.name],['SHA-256',v.artifact?.sha256],['Attempt',v.attempt_id],['配置摘要',v.configuration_sha256]]));
+   for(const a of v.assertions||[])card.append(el('div',a.passed?'assertion good':'assertion bad',`${a.passed?'✓':'×'} ${a.field}`));
+  }
+  box.append(card);
  }
  const paths=response.artifacts?.data?.artifacts||[];
- if(!paths.length){box.append(el('p','muted form-note',response.artifacts?.error?`工件列表不可读取：${response.artifacts.error.code}`:response.artifacts?.data?.unavailable?.some(e=>e.reason==='purged_by_owner')?'工件快照已由 owner 清理。历史核验与 hash 记录仍保留；当前文件不替代原快照。':response.artifacts?.data?.source==='completion-snapshot'?'当前授权范围内没有可用的完成时工件快照；后补文件不会写入此任务结果。':'执行端尚未授权工件。请由执行端 owner 通过 CLI 授权需要核验的相对路径。'));return box;}
+ const contractExpired=response.artifacts?.data?.unavailable?.some(entry=>entry.name===contract?.artifact&&entry.reason==='expired');
+ const verdictRestricted=acceptance(task,response).state==='restricted';
+ if(verdictRestricted)box.append(el('p','muted form-note','执行端尚未授权查看这项约定的核验结论。'));
+ if(contract&&canWrite()&&!paths.includes(contract.artifact)&&!verdictRestricted&&!contractExpired){
+  const check=button('核验约定条件','button secondary',async()=>{
+   check.disabled=true;state.verificationBusy=true;
+   try{
+    const result=unwrap(await api(`/tasks/${task.task_id}/verify`,{method:'POST',body:JSON.stringify(contract)}));
+    toast(result.passed?'约定核验通过。':'约定核验未通过。');state.lastDetail='';state.verificationBusy=false;await readDetail(state.detailVersion,true);
+   }catch(error){toast(problem(error));}
+   finally{check.disabled=false;state.verificationBusy=false;}
+  });
+  box.append(check);
+ }
+ if(!paths.length){box.append(el('p','muted form-note',response.artifacts?.error?`工件列表不可读取：${response.artifacts.error.code}`:response.artifacts?.data?.unavailable?.some(e=>e.reason==='expired')?'工件正文已到期，历史核验与摘要仍可查看。':response.artifacts?.data?.unavailable?.some(e=>e.reason==='purged_by_owner')?'工件快照已由 owner 清理。历史核验与 hash 记录仍保留；当前文件不替代原快照。':response.artifacts?.data?.source==='completion-snapshot'?'当前授权范围内没有可用的完成时工件快照；后补文件不会写入此任务结果。':'执行端尚未授权工件。请由执行端 owner 通过 CLI 授权需要核验的相对路径。'));return box;}
  if(!canWrite()){box.append(el('p','form-note muted','当前面板只读。已有核验证据仍可查看；升级前不发送新的核验操作。'));return box;}
  const form=el('form','verify-form'),label=el('label','form-label','已授权工件'),select=el('select');select.name='artifact';select.setAttribute('aria-label','已授权工件');for(const path of paths)option(select,path,path);label.append(select);
  const expectedLabel=el('label','form-label','预期 JSON 字段'),expected=el('textarea');expected.rows=4;expected.value=contract?JSON.stringify(contract.expected,null,2):'{"status":"ok"}';expected.setAttribute('aria-label','预期 JSON');expectedLabel.append(expected);const submit=el('button','button','核验工件');submit.type='submit';const message=el('p','form-note muted');
+ expected.addEventListener('input',()=>{expected.dataset.edited='true';});
  if(contract&&paths.includes(contract.artifact)){select.value=contract.artifact;expected.readOnly=true;select.addEventListener('change',()=>{expected.readOnly=select.value===contract.artifact;if(expected.readOnly)expected.value=JSON.stringify(contract.expected,null,2);});}
  form.append(label,expectedLabel,el('p','form-note muted',response.artifacts?.data?.source==='completion-snapshot'?'检查完成时保存的工件快照，不调用模型。执行与核验分别记录。':'历史任务：读取当前授权文件，不是完成时快照。不调用模型。'),message,submit);box.append(form);
  form.addEventListener('submit',async event=>{
@@ -245,7 +328,7 @@ function workflowDetail(task,response){
   try{const result=unwrap(await api(`/tasks/${task.task_id}/verify`,{method:'POST',body:JSON.stringify({artifact:select.value,expected:value})}));toast(result.passed?'工件核验通过。':'工件核验未通过，请查看字段断言。');state.lastDetail='';state.verificationBusy=false;await readDetail(state.detailVersion,true);}catch(e){message.textContent=problem(e);}finally{state.verificationBusy=false;submit.disabled=false;}
  });return box;
 }
-function workflowFailure(error,task){const box=el('div');box.append(empty('执行端状态暂不可读取',problem(error)));if(task.request){box.append(el('div','alert',`以下为历史缓存；最后成功观察：${fullTime(task._observed)}`),badge(task.status),el('pre','goal',task.request.goal));}if(task._request_id&&canWrite())box.append(button('恢复原请求','button',()=>recoverOriginal(task._request_id)));return box;}
+function workflowFailure(error,task){const box=el('div');box.append(empty('执行端状态暂不可读取',problem(error)));if(task.request){box.append(el('div','alert',`以下为历史缓存；最后成功观察：${fullTime(task._observed)}`),badge(task.status),el('pre','goal',task.request.goal));}if(task._request_id&&(canWrite()||recentRequestsAvailable()))box.append(button('检查原请求','button',()=>recoverOriginal(task._request_id)));return box;}
 $('#new-task').addEventListener('click',()=>openComposer());$('#close-compose').addEventListener('click',()=>$('#compose-dialog').close());$('#compose-peer').addEventListener('change',()=>loadComposerAgents($('#compose-peer').value));$('#compose-agent').addEventListener('change',()=>updateProjects());$('#compose-project').addEventListener('change',()=>changedProjectTarget());
 $('#discard-pending').addEventListener('click',async()=>{if(await confirmAction('放弃本地草稿？','这不会取消已经到达执行端的任务。请先检查原请求；放弃后再次新建会得到不同任务 ID。')){savePending(null);$('#compose-dialog').close();}});
 $('#stop-panel').addEventListener('click',async()=>{if(await confirmAction('关闭本次面板？','本次面板启动的 Daemon 会一起正常停止；复用的已有 Daemon 将继续运行。')){try{unwrap(await api('/panel/stop',{method:'POST',body:'{}'}));state.stopped=true;$('#sync-state').textContent='面板已关闭';toast('本次面板正在关闭。');}catch(e){toast(problem(e));}}});

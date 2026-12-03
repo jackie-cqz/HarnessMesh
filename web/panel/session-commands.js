@@ -195,7 +195,7 @@ commandInput.addEventListener('compositionend',openSessionCommands);
 commandInput.addEventListener('focus',openSessionCommands);
 commandInput.addEventListener('keydown',event=>{
   const menu=commandMenu;
-  if(event.isComposing||event.keyCode===229||!menu||event.ctrlKey||event.metaKey||event.altKey)return;
+  if(composerIsComposing(event)||!menu||event.ctrlKey||event.metaKey||event.altKey)return;
   if(event.key==='Escape'){event.preventDefault();dismissCommands();return;}
   const draft=parseCommandDraft(commandInput.value);
   if(!draft||!menu.catalog)return;
@@ -205,6 +205,7 @@ commandInput.addEventListener('keydown',event=>{
     drawCommands();$('#command-options').children[menu.selected].scrollIntoView({block:'nearest'});return;
   }
   if(event.shiftKey||!['Tab','Enter'].includes(event.key))return;
+  if(event.key==='Enter'&&event.repeat){event.preventDefault();return;}
   if(event.key==='Enter'&&draft.hasSeparator&&(!choices.length||choices[menu.selected]?.choice?.value===draft.args)){
     event.preventDefault();submitSessionCommand();return;
   }

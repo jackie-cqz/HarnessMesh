@@ -1,4 +1,7 @@
+use crate::MaintenanceCommand;
 use anyhow::{Context, Result, bail};
+use hmesh_core::NodeMaintenance;
+use hmesh_daemon::maintenance::{FEATURE, running_build, write_fence};
 use hmesh_security::{Instance, atomic_write, file_sha256, secure_directory};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -312,6 +315,23 @@ pub fn restore(node: &Path, backup: &Path) -> Result<Value> {
         if identity.card.node_id != manifest.node_id {
             bail!("restored identity mismatch");
         }
+        let review = hmesh_store::Store::prepare_restored_state(&staging.join("state.sqlite3"))?;
+        let schema = db_check(&staging.join("state.sqlite3"))?;
+        let maintenance = identity
+            .config
+            .maintenance
+            .as_ref()
+            .map(|_| NodeMaintenance {
+                maintenance_id: uuid::Uuid::new_v4(),
+                started_at: hmesh_core::now(),
+                paused: true,
+                build_sha256: None,
+            });
+        if let Some(record) = &maintenance {
+            // Restoring an old fence must never reopen its saved selection or
+            // allow a stale resume to unfreeze the restored execution ledger.
+            write_fence(&staging, record)?;
+        }
         // Atomically reserve a NEW destination rather than allowing rename to replace an empty directory.
         private_new(&dest)?;
         reserved = true;
@@ -325,7 +345,7 @@ pub fn restore(node: &Path, backup: &Path) -> Result<Value> {
         fs::rename(staging.join("identity.json"), dest.join("identity.json"))?;
         let _ = fs::remove_dir_all(&staging);
         Ok(
-            json!({"restored":dest,"node_id":manifest.node_id,"schema":manifest.schema,"daemon_started":false,"external_references_require_owner_check":true}),
+            json!({"restored":dest,"node_id":manifest.node_id,"backup_schema":manifest.schema,"schema":schema,"daemon_started":false,"restore_review":review,"maintenance":maintenance,"external_references_require_owner_check":true}),
         )
     })();
     if result.is_err() {
@@ -335,6 +355,66 @@ pub fn restore(node: &Path, backup: &Path) -> Result<Value> {
         }
     }
     result
+}
+pub fn restore_review(node: &Path) -> Result<Value> {
+    let instance = Instance::load(node)?;
+    let db_path = instance.dir.join("state.sqlite3");
+    let Some(review) = hmesh_store::Store::read_restore_review(&db_path)? else {
+        return Ok(json!({"restore_review":null}));
+    };
+    let store = hmesh_store::Store::open(&db_path)?;
+    let peers: Vec<_> = store.peers()?.into_iter().filter(|p| p.status == "trusted").map(|peer| {
+        json!({"node_id":peer.card.node_id,"name":peer.card.display_name,"fingerprint":peer.card.fingerprint})
+    }).collect();
+    Ok(
+        json!({"restore_review":review,"candidate_peers":peers,"policy":instance.dir.join("policy.toml")}),
+    )
+}
+
+pub fn resume_restored_node(
+    node: &Path,
+    id: uuid::Uuid,
+    policy: &Path,
+    retained: &[uuid::Uuid],
+) -> Result<Value> {
+    let instance = Instance::load(node)?;
+    let _lock = instance
+        .lock_daemon()
+        .context("stop the local restore review Daemon before applying reviewed access")?;
+    let db = instance.dir.join("state.sqlite3");
+    let review = hmesh_store::Store::read_restore_review(&db)?
+        .context("node is not awaiting restore review")?;
+    if review.review_id != id {
+        bail!("restore review changed. Run hmesh backup review for the current ID");
+    }
+    let store = hmesh_store::Store::open(&db)?;
+    let peers = store.peers()?;
+    let mut retained = retained.to_vec();
+    retained.sort_unstable();
+    retained.dedup();
+    if retained.iter().any(|id| {
+        !peers
+            .iter()
+            .any(|p| p.status == "trusted" && p.card.node_id == *id)
+    }) {
+        bail!("only peers trusted in the backup can be retained");
+    }
+    regular(policy)?;
+    if fs::metadata(policy)?.len() > budget("policy.toml") {
+        bail!("reviewed policy exceeds file budget");
+    }
+    let text = fs::read_to_string(policy)?;
+    let document: hmesh_core::Policy = toml::from_str(&text)?;
+    document.validate()?;
+    if instance.config.security.policy_file != Path::new("policy.toml") {
+        bail!("restore review requires the policy file in the restored node directory");
+    }
+    // Installing policy first leaves the node in review if the DB commit fails.
+    atomic_write(&instance.dir.join("policy.toml"), text.as_bytes())?;
+    store.finish_restore_review(instance.card.node_id, id, &retained)?;
+    Ok(
+        json!({"review_id":id,"retained_peers":retained,"daemon_started":false,"restored_work_requires_reconciliation":true}),
+    )
 }
 pub fn bundle_check(bundle: &Path) -> Result<Value> {
     regular(&bundle.join("manifest.json"))?;
@@ -351,7 +431,7 @@ pub fn bundle_check(bundle: &Path) -> Result<Value> {
         || numbers.iter().any(|n| n.parse::<u64>().is_err())
         || value["database_schema"]
             .as_i64()
-            .is_none_or(|s| !(1..=8).contains(&s))
+            .is_none_or(|s| !(1..=hmesh_store::SCHEMA_VERSION).contains(&s))
     {
         bail!("unsupported version/schema metadata");
     }
@@ -408,9 +488,220 @@ pub fn bundle_check(bundle: &Path) -> Result<Value> {
             bail!("bundle checksum failed");
         }
     }
-    Ok(
-        json!({"passed":true,"version":value["version"],"commit":value["commit"],"platform":value["platform"],"arch":value["arch"],"database_schema":value["database_schema"],"publisher_signature_verified":false}),
-    )
+    Ok(json!({
+        "passed":true,"version":value["version"],"commit":value["commit"],
+        "platform":value["platform"],"arch":value["arch"],"database_schema":value["database_schema"],
+        "runtime_features":value["runtime_features"],"build_sha256":files[binary],
+        "publisher_signature_verified":false
+    }))
+}
+
+fn offline_view(instance: &Instance) -> Value {
+    json!({
+        "phase":"offline",
+        "node_id":instance.card.node_id,
+        "maintenance":instance.config.maintenance,
+        "running":false
+    })
+}
+
+fn select(node: &Path, bundle: &Path, maintenance_id: uuid::Uuid) -> Result<Value> {
+    let checked = bundle_check(bundle)?;
+    if !checked["runtime_features"]
+        .as_array()
+        .is_some_and(|features| features.iter().any(|feature| feature == FEATURE))
+    {
+        bail!("the candidate bundle does not advertise persistent maintenance support");
+    }
+    let instance = Instance::load(node)?;
+    let _lock = instance
+        .lock_daemon()
+        .context("stop the drained Daemon before selecting a build")?;
+    let instance = Instance::load(node)?;
+    let mut record = instance
+        .config
+        .maintenance
+        .clone()
+        .context("begin maintenance first")?;
+    if !record.paused || record.maintenance_id != maintenance_id {
+        bail!("the active maintenance ID changed; review maintenance status");
+    }
+    let db = instance.dir.join("state.sqlite3");
+    if db.exists()
+        && db_check(&db)?
+            > checked["database_schema"]
+                .as_i64()
+                .context("invalid candidate schema")?
+    {
+        bail!("candidate cannot open this database schema; use a compatible recovery backup");
+    }
+    record.build_sha256 = Some(
+        checked["build_sha256"]
+            .as_str()
+            .context("invalid candidate digest")?
+            .to_owned(),
+    );
+    write_fence(&instance.dir, &record)?;
+    Ok(json!({"maintenance":record,"bundle":checked,"running":false}))
+}
+
+pub(crate) async fn execute(node: &Path, command: &MaintenanceCommand) -> Result<Value> {
+    let instance = Instance::load(node)?;
+    match command {
+        MaintenanceCommand::Status => {
+            if let Some(client) = hmesh_daemon::running(node).await {
+                return client.get("/local/maintenance").await.context(
+                    "the running Daemon has no maintenance status; inspect it with daemon status",
+                );
+            }
+            let _lock = instance
+                .lock_daemon()
+                .context("a running process owns this node")?;
+            Ok(offline_view(&Instance::load(node)?))
+        }
+        MaintenanceCommand::Begin => {
+            if let Some(client) = hmesh_daemon::running(node).await {
+                return client
+                    .post("/local/maintenance/begin", &json!({}))
+                    .await
+                    .context("could not begin maintenance on the running Daemon");
+            }
+            let _lock = instance
+                .lock_daemon()
+                .context("a running process owns this node")?;
+            let instance = Instance::load(node)?;
+            if instance
+                .config
+                .maintenance
+                .as_ref()
+                .is_some_and(|record| record.paused)
+            {
+                return Ok(offline_view(&instance));
+            }
+            hmesh_daemon::maintenance::verify_pinned_build(&instance.config)?;
+            write_fence(
+                &instance.dir,
+                &NodeMaintenance {
+                    maintenance_id: uuid::Uuid::new_v4(),
+                    started_at: hmesh_core::now(),
+                    paused: true,
+                    build_sha256: Some(running_build()?.sha256.clone()),
+                },
+            )?;
+            Ok(offline_view(&Instance::load(node)?))
+        }
+        MaintenanceCommand::SealLegacy { confirm_quiescent } => {
+            if !confirm_quiescent {
+                bail!("quiesce legacy callers and finish or stop existing work before sealing");
+            }
+            // A live legacy Daemon still owns daemon.lock. Serialize seal
+            // requests before checking its observed work and writing the fence.
+            let transition = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(instance.dir.join("legacy-maintenance.lock"))?;
+            transition
+                .try_lock()
+                .context("another legacy maintenance command is already sealing this node")?;
+            let instance = Instance::load(node)?;
+            if instance.config.maintenance.is_some() {
+                bail!("this node already has a maintenance fence; use maintenance status");
+            }
+            let legacy = hmesh_daemon::running(node).await;
+            let legacy_process_stopped = legacy.is_none();
+            let _lock = if let Some(client) = legacy {
+                let status: Value = client.get("/local/status").await?;
+                if status.get("maintenance").is_some() {
+                    bail!("use maintenance begin with this Daemon");
+                }
+                let queue: Value = client.get("/local/queue").await?;
+                let sessions = if status["api_features"].as_array().is_some_and(|features| {
+                    features.iter().any(|feature| feature == "acp-sessions-v1")
+                }) {
+                    let response: Value = client.get("/local/sessions").await?;
+                    response["sessions"]
+                        .as_array()
+                        .cloned()
+                        .context("legacy session list missing")?
+                } else {
+                    // Releases before ACP had only the queue and workflows.
+                    Vec::new()
+                };
+                let tasks: Value = client.get("/local/tasks").await?;
+                let tasks = tasks["executions"]
+                    .as_array()
+                    .context("legacy execution list missing")?;
+                let workflows: Vec<Value> = client.get("/local/workflows").await?;
+                let integrations: Vec<Value> = client.get("/local/integrations").await?;
+                if queue["running"] != 0
+                    || queue["waiting"]
+                        .as_array()
+                        .is_none_or(|waiting| !waiting.is_empty())
+                    || sessions.iter().any(|session| {
+                        matches!(
+                            session["status"].as_str(),
+                            Some("running" | "waiting_permission")
+                        )
+                    })
+                    || tasks.iter().any(|task| {
+                        !serde_json::from_value::<hmesh_core::TaskStatus>(task["status"].clone())
+                            .is_ok_and(|status| status.is_terminal())
+                    })
+                    || workflows
+                        .iter()
+                        .any(|run| matches!(run["state"].as_str(), Some("running" | "cancelling")))
+                    || integrations.iter().any(|run| {
+                        !matches!(
+                            run["state"].as_str(),
+                            Some("verified" | "needs_input" | "cancelled")
+                        )
+                    })
+                {
+                    bail!(
+                        "legacy work is still active, queued or pending; finish or stop it before sealing"
+                    );
+                }
+                None
+            } else {
+                Some(
+                    instance
+                        .lock_daemon()
+                        .context("a running process owns this node")?,
+                )
+            };
+            let instance = Instance::load(node)?;
+            if instance.config.maintenance.is_some() {
+                bail!("the maintenance fence changed; review maintenance status");
+            }
+            let record = NodeMaintenance {
+                maintenance_id: uuid::Uuid::new_v4(),
+                started_at: hmesh_core::now(),
+                paused: true,
+                build_sha256: None,
+            };
+            write_fence(&instance.dir, &record)?;
+            Ok(
+                json!({"maintenance":record,"legacy_start_blocked":true,"legacy_process_stopped":legacy_process_stopped}),
+            )
+        }
+        MaintenanceCommand::Select {
+            bundle,
+            maintenance_id,
+        } => select(node, bundle, *maintenance_id),
+        MaintenanceCommand::Resume {
+            maintenance_id,
+            build_sha256,
+        } => Ok(hmesh_daemon::local_client(&instance)?
+            .post(
+                "/local/maintenance/resume",
+                &json!({
+                    "maintenance_id":maintenance_id,"build_sha256":build_sha256,
+                }),
+            )
+            .await?),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -424,6 +715,13 @@ mod tests {
     #[test]
     fn private_backup_restores_original_identity_history_and_old_config_fields() {
         let (temp, instance) = node();
+        let saved_fence = NodeMaintenance {
+            maintenance_id: uuid::Uuid::new_v4(),
+            started_at: hmesh_core::now(),
+            paused: false,
+            build_sha256: Some("a".repeat(64)),
+        };
+        write_fence(&instance.dir, &saved_fence).unwrap();
         let mut document: toml::Value =
             toml::from_str(&fs::read_to_string(instance.dir.join("node.toml")).unwrap()).unwrap();
         document["runtime"]
@@ -472,6 +770,14 @@ mod tests {
         assert_eq!(restored.card.node_id, instance.card.node_id);
         assert_eq!(restored.card.fingerprint, instance.card.fingerprint);
         assert_eq!(restored.owner_token(), instance.owner_token());
+        let restored_fence = restored.config.maintenance.unwrap();
+        assert_ne!(restored_fence.maintenance_id, saved_fence.maintenance_id);
+        assert!(restored_fence.paused);
+        assert_eq!(restored_fence.build_sha256, None);
+        assert_eq!(
+            saved["maintenance"]["maintenance_id"].as_str(),
+            Some(saved_fence.maintenance_id.to_string().as_str()),
+        );
         let store = hmesh_store::Store::open(&restored.dir.join("state.sqlite3")).unwrap();
         assert_eq!(
             store.task(task.task_id).unwrap().request.goal,
@@ -567,15 +873,62 @@ mod tests {
         } else {
             "x64"
         };
-        let mut value = json!({"schema":1,"database_schema":7,"platform":os,"arch":arch,"version":"hmesh 0.0.1","commit":"fixture","files":files});
+        let mut value = json!({"schema":1,"database_schema":hmesh_store::SCHEMA_VERSION,"platform":os,"arch":arch,"version":"hmesh 0.0.1","commit":"fixture","files":files});
         fs::write(
             bundle.join("manifest.json"),
             serde_json::to_vec(&value).unwrap(),
         )
         .unwrap();
         assert!(bundle_check(bundle).is_ok());
+        let (_node_temp, instance) = node();
+        let fence = NodeMaintenance {
+            maintenance_id: uuid::Uuid::new_v4(),
+            started_at: hmesh_core::now(),
+            paused: true,
+            build_sha256: None,
+        };
+        write_fence(&instance.dir, &fence).unwrap();
+        assert!(select(&instance.dir, bundle, fence.maintenance_id).is_err());
+        value["runtime_features"] = json!([FEATURE]);
+        fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        assert!(select(&instance.dir, bundle, uuid::Uuid::new_v4()).is_err());
+        let lock = instance.lock_daemon().unwrap();
+        assert!(select(&instance.dir, bundle, fence.maintenance_id).is_err());
+        drop(lock);
+        let selected = select(&instance.dir, bundle, fence.maintenance_id).unwrap();
+        assert_eq!(
+            selected["maintenance"]["build_sha256"],
+            value["files"][binary]
+        );
+        assert!(
+            Instance::load(&instance.dir)
+                .unwrap()
+                .config
+                .maintenance
+                .unwrap()
+                .paused
+        );
+
+        value["database_schema"] = json!(hmesh_store::SCHEMA_VERSION + 1);
+        fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        assert!(bundle_check(bundle).is_err());
+        value["database_schema"] = json!(hmesh_store::SCHEMA_VERSION);
+        fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
         fs::write(bundle.join(binary), b"changed").unwrap();
         assert!(bundle_check(bundle).is_err());
+        fs::write(bundle.join(binary), b"fixture package").unwrap();
         value["arch"] = json!("other");
         fs::write(
             bundle.join("manifest.json"),

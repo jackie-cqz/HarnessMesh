@@ -80,7 +80,8 @@ fn usage_is_attempt_bound_unknown_stays_unknown_and_cache_cost_is_not_guessed() 
 #[test]
 fn snapshot_purge_preserves_history_and_marks_unavailable_instead_of_reading_current_file() {
     let temp = tempfile::tempdir().unwrap();
-    let s = Store::open(&temp.path().join("db")).unwrap();
+    let path = temp.path().join("db");
+    let s = Store::open(&path).unwrap();
     let e = Envelope::new(
         Uuid::new_v4(),
         "task.submit",
@@ -104,11 +105,52 @@ fn snapshot_purge_preserves_history_and_marks_unavailable_instead_of_reading_cur
         }],
     )
     .unwrap();
+    drop(s);
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(include_str!("fixtures/drop_write_grants.sql"))
+        .unwrap();
+    legacy
+        .execute_batch(
+            "DROP TABLE test_delivery; DROP TABLE agent_inventory_profiles; DROP TABLE agent_inventory_settings;
+        DROP TABLE outbound_input_reviews; DROP TABLE session_workspace_waits; DROP TABLE session_workspace_leases;
+        ALTER TABLE artifact_snapshots DROP COLUMN size_bytes;
+        ALTER TABLE artifact_snapshots DROP COLUMN sha256;
+        PRAGMA user_version=22;",
+        )
+        .unwrap();
+    let s = Store::open(&path).unwrap();
+    let modify_body = |bytes: &[u8]| {
+        legacy
+            .execute(
+                "UPDATE artifact_snapshots SET bytes=?1 WHERE task_id=?2",
+                rusqlite::params![bytes, t.task_id.to_string()],
+            )
+            .unwrap();
+    };
+    modify_body(b"modified");
+    let corrupt = s.artifact_set(t.task_id).unwrap().unwrap();
+    assert_eq!(
+        corrupt.entries[0].error.as_deref(),
+        Some("snapshot_corrupt")
+    );
+    assert!(corrupt.entries[0].bytes.is_none());
+    let corrupt_chunk = s
+        .artifact_chunk(t.task_id, r.last_attempt_id.unwrap(), "out/health.json", 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(corrupt_chunk.error.as_deref(), Some("snapshot_corrupt"));
+    modify_body(b"original");
     assert_eq!(s.storage_summary().unwrap()["snapshot_bytes"], 8);
     assert_eq!(s.purge_snapshots(&[t.task_id]).unwrap(), 1);
     let set = s.artifact_set(t.task_id).unwrap().unwrap();
     assert_eq!(set.entries[0].error.as_deref(), Some("purged_by_owner"));
     assert!(set.entries[0].bytes.is_none());
+    assert_eq!(set.entries[0].size_bytes, Some(8));
+    assert_eq!(
+        set.entries[0].sha256.as_deref(),
+        Some(hmesh_security::sha256_hex(b"original").as_str())
+    );
     assert_eq!(
         s.task(t.task_id).unwrap().last_attempt_id,
         r.last_attempt_id

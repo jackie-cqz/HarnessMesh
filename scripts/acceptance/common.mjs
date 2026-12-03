@@ -154,3 +154,21 @@ export function flags(argv, names) {
   }
   return out;
 }
+
+
+export async function openPanelAdvanced(page, view){
+  // Legacy controls have no daily navigation. Exercise their retained paths directly.
+  await page.waitForFunction(()=>state.snapshot!==null);
+  await page.evaluate(name=>showView(name),view);
+}
+
+export async function openPanelTaskHistory(page){
+  await page.locator('nav [data-view="progress"]').click();
+  await page.locator('#task-history').click();
+}
+
+export async function openPanelLegacyDraft(page){
+  const start=page.locator('#new-session');
+  if(await start.isHidden())await openPanelAdvanced(page,'sessions');
+  await start.click();
+}

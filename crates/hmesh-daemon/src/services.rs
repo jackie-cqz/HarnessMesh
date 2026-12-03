@@ -660,6 +660,9 @@ async fn process_worker(
             && Instant::now() >= next
             && let Some(command) = command
         {
+            let Some(_permit) = crate::maintenance::dispatch(&s).await else {
+                continue;
+            };
             if starts >= 4 {
                 status.state = "failed_needs_input".into();
                 status.error = Some("restart budget exhausted (initial start + 3 retries)".into());
@@ -887,6 +890,7 @@ pub async fn run(s: AppState, mut shutdown: watch::Receiver<bool>) {
     }
     loop {
         tokio::select! {_=shutdown.changed()=>break,_=tick.tick()=>{
+            let Some(_permit)=crate::maintenance::dispatch(&s).await else {continue;};
             for kind in ["service","tunnel","connection"] {
                 if let Ok(records)=s.store.managed_list::<Managed<Value>>(kind) {
                     for r in records {

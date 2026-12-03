@@ -140,13 +140,84 @@ pub(super) fn place(
     })
 }
 
-/// Whether a session a paired computer started may still use its folder.
-pub(super) fn still_shared(s: &AppState, cwd: &FilePath) -> bool {
-    s.store
-        .project_at(cwd)
-        .ok()
-        .flatten()
-        .is_some_and(|p| p.shared)
+pub(super) fn authorized_place(
+    s: &AppState,
+    actor: Actor,
+    agent: Uuid,
+    requested: Option<&str>,
+) -> hmesh_core::Result<Place> {
+    let (_, config) = s.store.agent(agent)?;
+    let requested = requested.or(config.agent.session_default_project.as_deref());
+    if actor.owner {
+        return place(s, agent, requested, true);
+    }
+    let Some((project, root, AgentAccessMode::Use)) =
+        s.store
+            .agent_access_scope(actor.node_id, agent, requested)?
+    else {
+        return Err(crate::agent_access::denied());
+    };
+    if !root.is_dir() {
+        return Err(MeshError::new(
+            ErrorCode::ProjectNotFound,
+            "the authorized project folder is unavailable",
+        ));
+    }
+    Ok(Place {
+        project_id: Some(project),
+        cwd: (root != config.project.root).then_some(root),
+        ..Place::default()
+    })
+}
+
+pub(super) fn authorized_default_place(
+    s: &AppState,
+    actor: Actor,
+    agent: Uuid,
+    expected: &str,
+) -> hmesh_core::Result<Place> {
+    let (_, config) = s.store.agent(agent)?;
+    let current = config.agent.session_project_id();
+    // Check the caller's scope first so a hidden default is never disclosed.
+    let place = authorized_place(s, actor, agent, None)?;
+    let resolved = place.project_id.as_deref().unwrap_or(current);
+    if current != expected || resolved != expected {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "the Agent's default project changed; refresh its directory or specify a project",
+        ));
+    }
+    let root = match place.cwd {
+        Some(root) => root,
+        None => config.project.root,
+    };
+    Ok(Place {
+        cwd: Some(real_folder(&root)?),
+        project_id: Some(expected.to_owned()),
+        ..Place::default()
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionDefault {
+    project_id: Option<String>,
+}
+
+async fn set_session_default(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(agent): Path<Uuid>,
+    Json(body): Json<SessionDefault>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    let project_id = s
+        .store
+        .set_session_default_project(agent, body.project_id.as_deref())?;
+    Ok(Json(
+        json!({"agent_id":agent,"default_project_id":project_id}),
+    ))
 }
 
 /// Start the agent in `cwd` (or its own directory) and read its sessions.
@@ -461,6 +532,9 @@ async fn update_project(
             p.shared = shared;
         }
     })?;
+    if body.shared == Some(false) || body.hidden == Some(true) {
+        super::reap_shared_pending(&s);
+    }
     if let Some(by) = body.move_by.filter(|by| *by != 0) {
         s.store.move_project(&id, by.clamp(-1000, 1000))?;
         project = s.store.project(&id)?;
@@ -484,6 +558,7 @@ async fn remove_project(
         .iter()
         .any(|p| p.project_id == id && !p.agent_ids.is_empty());
     s.store.remove_project(&id, agent_present)?;
+    super::reap_shared_pending(&s);
     Ok(Json(json!({})))
 }
 async fn project_history(
@@ -505,6 +580,75 @@ async fn project_history(
         agents,
         observed_at: now(),
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptNative {
+    agent_id: Uuid,
+    agent_session_id: String,
+    released_by_owner: bool,
+}
+
+async fn adopt_native(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<AdoptNative>,
+) -> ApiResult<SessionRecord> {
+    s.owner(&headers, &c)?;
+    if !body.released_by_owner {
+        return Err(MeshError::input(
+            "confirm the original native process released this conversation",
+        )
+        .into());
+    }
+    validate_project_id(&id)?;
+    validate_agent_session_id(&body.agent_session_id)?;
+    let project = s.store.project(&id)?;
+    if project.hidden || !project.shared {
+        return Err(err(
+            ErrorCode::PermissionDenied,
+            "share the project's directory before adopting a conversation via this entry",
+        ));
+    }
+    let (card, config) = s.store.agent(body.agent_id)?;
+    let history = agent_history(&s, &card, &config, Some(&project.path), false).await;
+    let found = history
+        .sessions
+        .into_iter()
+        .find(|entry| entry.agent_session_id == body.agent_session_id && entry.cwd == project.path)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::TaskUnknown,
+                "this native conversation is not in the selected project's history",
+            )
+        })?;
+    let current = s.store.project(&id)?;
+    if current.hidden || !current.shared || current.path != project.path {
+        return Err(err(
+            ErrorCode::TaskConflict,
+            "the project's sharing or directory changed while reading native history",
+        ));
+    }
+    Ok(Json(
+        super::open(
+            &s,
+            OpenSession {
+                agent_id: body.agent_id,
+                peer_id: None,
+                message: None,
+                parent_session_id: None,
+                config: Default::default(),
+                project_id: Some(id),
+                resume: Some(found.agent_session_id),
+                title: found.title.map(|title| clip(&title, MAX_NAME_CHARS).0),
+            },
+            None,
+        )
+        .await?,
+    ))
 }
 /// What a folder holds before it is added: picked in this computer's own
 /// folder dialog, typed, or chosen from the agents' folders.
@@ -621,25 +765,44 @@ async fn shared_projects(
             "sender is not a currently paired peer",
         ));
     }
-    Ok(Json(
-        projects(&s)?
-            .into_iter()
-            // Hidden projects are not offered, here as on this computer.
-            .filter(|p| p.shared && !p.hidden)
-            .map(|p| SharedProject {
-                project_id: p.project_id,
-                name: p.name,
-            })
-            .collect(),
-    ))
+    Ok(Json(visible_shared_projects(&s, actor)?))
+}
+
+pub(crate) fn visible_shared_projects(
+    s: &AppState,
+    actor: Actor,
+) -> hmesh_core::Result<Vec<SharedProject>> {
+    let grants = if actor.owner {
+        vec![]
+    } else {
+        s.store.effective_agent_access(actor.node_id)?
+    };
+    Ok(projects(s)?
+        .into_iter()
+        // Hidden projects are not offered, here as on this computer.
+        .filter(|p| {
+            p.shared
+                && !p.hidden
+                && (actor.owner || grants.iter().any(|g| g.project_id == p.project_id))
+        })
+        .map(|p| SharedProject {
+            project_id: p.project_id,
+            name: p.name,
+        })
+        .collect())
 }
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/local/agents/{id}/session-default",
+            post(set_session_default),
+        )
         .route("/local/projects", get(list_projects).post(add_project))
         .route("/local/projects/{id}", post(update_project))
         .route("/local/projects/{id}/remove", post(remove_project))
         .route("/local/projects/{id}/history", get(project_history))
+        .route("/local/projects/{id}/adopt-native", post(adopt_native))
         .route("/local/history", get(history_folders))
         .route("/local/history/folder", get(folder_history))
         .route("/local/sessions/{id}/mark", post(mark_session))

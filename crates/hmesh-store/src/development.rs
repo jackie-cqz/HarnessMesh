@@ -125,8 +125,22 @@ impl Store {
     }
     pub fn storage_summary(&self) -> Result<Value> {
         self.read(|c| {
-            let scalar=|sql:&str|->Result<i64>{c.query_row(sql,[],|r|r.get(0)).map_err(internal)};
-            Ok(json!({"snapshot_bytes":scalar("SELECT coalesce(sum(length(bytes)),0) FROM artifact_snapshots")?,"snapshot_files":scalar("SELECT count(*) FROM artifact_snapshots WHERE bytes IS NOT NULL")?,"purged_snapshots":scalar("SELECT count(*) FROM artifact_snapshots WHERE error='purged_by_owner'")?,"workspace_patch_bytes":scalar("SELECT coalesce(sum(length(CAST(json_extract(record_json,'$.patch') AS BLOB))),0) FROM workspaces")?,"event_bytes":scalar("SELECT coalesce(sum(length(CAST(event_json AS BLOB))),0) FROM task_events")?,"archived_event_bytes":scalar("SELECT coalesce(sum(length(CAST(event_json AS BLOB))),0) FROM archived_task_events")?,"database_page_bytes":scalar("SELECT page_count*page_size FROM pragma_page_count(),pragma_page_size()")?,"database_free_bytes":scalar("SELECT freelist_count*page_size FROM pragma_freelist_count(),pragma_page_size()")?,"automatic_deletion":false}))
+            let scalar = |sql: &str| -> Result<i64> {
+                c.query_row(sql, [], |row| row.get(0)).map_err(internal)
+            };
+            Ok(json!({
+                "snapshot_bytes":scalar("SELECT coalesce(sum(length(bytes)),0) FROM artifact_snapshots")?,
+                "snapshot_files":scalar("SELECT count(*) FROM artifact_snapshots WHERE bytes IS NOT NULL")?,
+                "purged_snapshots":scalar("SELECT count(*) FROM artifact_snapshots WHERE error='purged_by_owner'")?,
+                "expired_snapshots":scalar("SELECT count(*) FROM artifact_snapshots WHERE error='expired'")?,
+                "workspace_patch_bytes":scalar("SELECT coalesce(sum(length(CAST(json_extract(record_json,'$.patch') AS BLOB))),0) FROM workspaces")?,
+                "event_bytes":scalar("SELECT coalesce(sum(length(CAST(event_json AS BLOB))),0) FROM task_events")?,
+                "archived_event_bytes":scalar("SELECT coalesce(sum(length(CAST(event_json AS BLOB))),0) FROM archived_task_events")?,
+                "database_page_bytes":scalar("SELECT page_count*page_size FROM pragma_page_count(),pragma_page_size()")?,
+                "database_free_bytes":scalar("SELECT freelist_count*page_size FROM pragma_freelist_count(),pragma_page_size()")?,
+                "automatic_deletion":false,
+                "automatic_snapshot_expiry":true
+            }))
         })
     }
     pub fn retention_candidates(&self, cutoff: i64, keep: usize) -> Result<Vec<TaskRecord>> {
@@ -134,11 +148,23 @@ impl Store {
             return Err(MeshError::input("keep_latest too large"));
         }
         let flows: Vec<WorkflowRun> = self.managed_list("workflow")?;
-        let protected: std::collections::HashSet<Uuid> = flows
+        let mut protected: std::collections::HashSet<Uuid> = flows
             .iter()
             .filter(|f| !matches!(f.state.as_str(), "completed" | "cancelled"))
             .flat_map(|f| f.plans.iter().flatten().map(|p| p.task.task_id))
             .collect();
+        self.read(|c| {
+            let mut q = c
+                .prepare("SELECT task_id FROM workspace_leases")
+                .map_err(internal)?;
+            for row in q
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(internal)?
+            {
+                protected.insert(Uuid::parse_str(&row.map_err(internal)?).map_err(internal)?);
+            }
+            Ok(())
+        })?;
         let mut tasks = self.tasks()?;
         tasks.sort_by_key(|t| std::cmp::Reverse((t.created_at, t.task_id)));
         Ok(tasks
@@ -158,7 +184,14 @@ impl Store {
             for id in ids {
                 let task=task_in(tx,*id)?;
                 if !task.status.is_terminal()||task.status==TaskStatus::Unknown {return Err(MeshError::input("active/unknown task cannot be purged"));}
-                count+=tx.execute("UPDATE artifact_snapshots SET bytes=NULL,error='purged_by_owner' WHERE task_id=?1 AND bytes IS NOT NULL",[id.to_string()]).map_err(internal)?;
+                let held:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM workspace_leases WHERE task_id=?1)",[id.to_string()],|row|row.get(0)).map_err(internal)?;
+                if held {return Err(MeshError::new(ErrorCode::TaskConflict,"task still holds a workspace"));}
+                count+=tx.execute(
+                    "UPDATE artifact_snapshots SET bytes=NULL,error=CASE
+                        WHEN (SELECT expires_at FROM artifact_sets WHERE task_id=?1)<=?2 THEN 'expired'
+                        ELSE 'purged_by_owner' END WHERE task_id=?1 AND bytes IS NOT NULL",
+                    params![id.to_string(), now()],
+                ).map_err(internal)?;
                 append_in(tx,&task,"retention",json!({"snapshots":"purged_by_owner","history_preserved":true}))?;
             }
             Ok(count)

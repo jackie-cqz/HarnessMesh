@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "test:panel": "node scripts/panel-smoke.mjs",
+    "test:guided-onboarding": "node scripts/guided-onboarding-smoke.mjs",
     "test:development-panel": "node scripts/development-panel-smoke.mjs",
     "test:delegation-ux": "node scripts/delegation-ux-smoke.mjs",
     "test:project-work": "node scripts/project-work-smoke.mjs",

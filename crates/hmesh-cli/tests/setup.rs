@@ -156,7 +156,9 @@ fn mcp_only_setup_creates_an_outbound_node_and_connects_both_clients_once() {
     let log = std::fs::read_to_string(home.home.join("claude.log")).unwrap();
     let added: Vec<&str> = log.lines().filter(|l| l.starts_with("mcp add")).collect();
     assert_eq!(added.len(), 1, "{log}");
-    let program = added[0]
+    let (claude_command, claude_profile) = added[0].rsplit_once(" --profile ").unwrap();
+    let claude_profile = uuid::Uuid::parse_str(claude_profile).unwrap();
+    let program = claude_command
         .strip_prefix("mcp add -s user harnessmesh -- ")
         .and_then(|rest| rest.strip_suffix(&format!(" mcp --data-dir {}", node.display())))
         .unwrap_or_else(|| panic!("unexpected claude call: {}", added[0]));
@@ -170,15 +172,23 @@ fn mcp_only_setup_creates_an_outbound_node_and_connects_both_clients_once() {
         std::fs::canonicalize(entry["command"].as_str().unwrap()).unwrap(),
         hmesh
     );
+    let args = entry["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(
-        entry["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a.as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["mcp", "--data-dir", &node.display().to_string()]
+        &args[..4],
+        [
+            "mcp",
+            "--data-dir",
+            &node.display().to_string(),
+            "--profile"
+        ]
     );
+    let codex_profile = uuid::Uuid::parse_str(args[4]).unwrap();
+    assert_ne!(claude_profile, codex_profile);
     assert_eq!(entry["tool_timeout_sec"].as_integer(), Some(660));
 
     // Again: nothing is added twice.
@@ -405,7 +415,16 @@ fn a_symlinked_codex_config_stays_a_link_and_clients_get_an_absolute_node_dir() 
         .map(|a| a.as_str().unwrap())
         .collect();
     let node = std::fs::canonicalize(&home.node).unwrap();
-    assert_eq!(args, ["mcp", "--data-dir", &node.display().to_string()]);
+    assert_eq!(
+        &args[..4],
+        [
+            "mcp",
+            "--data-dir",
+            &node.display().to_string(),
+            "--profile"
+        ]
+    );
+    uuid::Uuid::parse_str(args[4]).unwrap();
 }
 
 impl Home {

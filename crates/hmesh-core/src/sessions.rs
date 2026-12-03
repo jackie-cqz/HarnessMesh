@@ -13,6 +13,8 @@ pub const MAX_SESSION_DEPTH: usize = 3;
 pub const MAX_RUNNING_CHILDREN: usize = 4;
 /// Longest prompt accepted for one turn.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
+/// Agent-card capability carrying the visible default project ID.
+pub const DEFAULT_PROJECT_CAPABILITY: &str = "default-project:";
 /// Longest text kept in one recorded session event.
 pub const MAX_EVENT_TEXT_BYTES: usize = 16 * 1024;
 /// Most settings kept for one session, and choices kept per setting.
@@ -33,6 +35,232 @@ pub enum SessionStatus {
     WaitingPermission,
     /// Closed by an owner, by pairing revocation, or after rejection.
     Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "operation", deny_unknown_fields)]
+pub enum SessionTurnTarget {
+    Open {
+        agent_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    /// Open in the default project only if it still matches the directory selection.
+    OpenDefault {
+        agent_id: Uuid,
+        expected_project_id: String,
+    },
+    Append {
+        session_id: Uuid,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTurnRequest {
+    pub request_id: Uuid,
+    pub node_id: Uuid,
+    pub target: SessionTurnTarget,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_ledger: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_authorization: Option<crate::native_delegation::OriginAuthorization>,
+}
+
+impl SessionTurnRequest {
+    pub fn validate(&self) -> Result<()> {
+        let id = match &self.target {
+            SessionTurnTarget::Open {
+                agent_id,
+                project_id,
+            } => {
+                if let Some(project_id) = project_id {
+                    crate::projects::validate_project_id(project_id)?;
+                }
+                *agent_id
+            }
+            SessionTurnTarget::OpenDefault {
+                agent_id,
+                expected_project_id,
+            } => {
+                crate::projects::validate_project_id(expected_project_id)?;
+                *agent_id
+            }
+            SessionTurnTarget::Append { session_id } => *session_id,
+        };
+        if self.request_id.is_nil() || self.node_id.is_nil() || id.is_nil() {
+            return Err(MeshError::input("session turn IDs must be non-nil"));
+        }
+        validate_prompt(&self.message)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTurnStatus {
+    PendingApproval,
+    Running,
+    WaitingPermission,
+    Cancelling,
+    Completed,
+    Failed,
+    Cancelled,
+    Rejected,
+    Interrupted,
+}
+
+impl SessionTurnStatus {
+    pub fn active(status: SessionStatus) -> Option<Self> {
+        match status {
+            SessionStatus::PendingApproval => Some(Self::PendingApproval),
+            SessionStatus::Running => Some(Self::Running),
+            SessionStatus::WaitingPermission => Some(Self::WaitingPermission),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !matches!(
+            self,
+            Self::PendingApproval | Self::Running | Self::WaitingPermission | Self::Cancelling
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTurnStop {
+    Cancelled,
+    Timeout,
+}
+
+/// The result of one request. Further turns of the same session cannot change it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTurnReceipt {
+    pub request_id: Uuid,
+    pub node_id: Uuid,
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    pub agent_id: Uuid,
+    pub project_id: String,
+    pub status: SessionTurnStatus,
+    pub updated_at: i64,
+    pub revision: u64,
+    pub after: u64,
+    pub last_seq: u64,
+    pub final_text: Option<String>,
+    pub stop_reason: Option<String>,
+    pub error: Option<String>,
+}
+
+impl SessionTurnReceipt {
+    pub fn metadata(mut self) -> Self {
+        self.final_text = None;
+        self.stop_reason = None;
+        self.error = None;
+        self.after = 0;
+        self.last_seq = 0;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionAccess {
+    pub list: bool,
+    pub read_history: bool,
+    pub append: bool,
+}
+
+impl SessionAccess {
+    pub const FULL: Self = Self {
+        list: true,
+        read_history: true,
+        append: true,
+    };
+
+    pub fn any(self) -> bool {
+        self.list || self.read_history || self.append
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionShare {
+    pub peer: Uuid,
+    pub session: Uuid,
+    pub access: SessionAccess,
+    /// The recipient can submit prompts that run with the existing context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_context: bool,
+    /// Permits result text for rounds the caller itself requested.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_current_result: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_usage: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDirectoryCursor {
+    pub updated_at: i64,
+    pub session_id: Uuid,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionDirectoryQuery {
+    pub node_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
+    pub project_id: Option<String>,
+    pub status: Option<SessionStatus>,
+    pub cursor: Option<SessionDirectoryCursor>,
+    pub limit: Option<usize>,
+}
+
+impl SessionDirectoryQuery {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(id) = &self.project_id {
+            crate::projects::validate_project_id(id)?;
+        }
+        if self.node_id.is_some_and(|id| id.is_nil())
+            || self.agent_id.is_some_and(|id| id.is_nil())
+            || self.limit.is_some_and(|limit| !(1..=50).contains(&limit))
+            || self
+                .cursor
+                .as_ref()
+                .is_some_and(|c| c.updated_at < 0 || c.session_id.is_nil())
+        {
+            return Err(MeshError::input(
+                "invalid session directory filter or cursor",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSummary {
+    pub node_id: Uuid,
+    pub session_id: Uuid,
+    pub agent_id: Uuid,
+    pub project_id: String,
+    pub title: String,
+    pub updated_at: i64,
+    pub status: SessionStatus,
+    pub access: SessionAccess,
+    pub can_continue: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDirectoryPage {
+    pub node_id: Uuid,
+    pub sessions: Vec<SessionSummary>,
+    pub next_cursor: Option<SessionDirectoryCursor>,
 }
 impl SessionStatus {
     pub fn is_open(self) -> bool {
@@ -117,6 +345,14 @@ pub struct SessionRecord {
     /// First message held while the session waits for local approval.
     #[serde(default)]
     pub pending_message: Option<String>,
+    /// Remote participant for a pending or running turn on an existing shared session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_turn_from: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<Uuid>,
+    /// A stop accepted before this turn's terminal state was confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_requested: Option<SessionTurnStop>,
     /// The settings the agent offers in this session (model, mode, ...), as
     /// it last reported them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -143,6 +379,9 @@ impl SessionRecord {
     /// the local folder.
     pub fn for_peer(mut self) -> Self {
         self.cwd = None;
+        self.shared_turn_from = None;
+        self.active_turn_id = None;
+        self.stop_requested = None;
         self
     }
     /// This session as the newest link of a chain.

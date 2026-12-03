@@ -16,6 +16,7 @@ use hmesh_core::sessions::*;
 use hmesh_core::*;
 use hmesh_runtime::acp_conn::{AcpConnection, AgentMessage};
 use hmesh_runtime::service;
+use hmesh_store::SessionTurnOutcome;
 use hmesh_transport::{Client, ConnectionIdentity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,7 +29,13 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod commands;
+pub(crate) mod mcp_access;
 mod projects;
+pub(crate) use projects::visible_shared_projects;
+pub(crate) mod sharing;
+mod turns;
+mod workspace;
+use workspace::TurnWorkspace;
 
 /// Longest single long-poll wait; clients loop.
 pub const MAX_WAIT_SECONDS: u64 = 10;
@@ -56,6 +63,8 @@ const MAX_FINAL_TEXT: usize = 32 * 1024;
 
 struct Live {
     conn: Arc<AcpConnection>,
+    cwd: std::path::PathBuf,
+    mcp: mcp_access::ProcessGrant,
     agent_session: Mutex<String>,
     commands: Mutex<Option<(String, Vec<SessionCommand>)>>,
     harness: HarnessKind,
@@ -87,8 +96,6 @@ struct Live {
     startup_info: Mutex<Option<String>>,
     /// Tool calls the agent has started but not finished, by id and title.
     open_tools: Mutex<HashMap<String, String>>,
-    /// Which turn is running, so a budget timer for an older turn is ignored.
-    turn: std::sync::atomic::AtomicU64,
 }
 #[derive(Default)]
 struct Reply {
@@ -121,17 +128,12 @@ impl Reply {
 pub struct Sessions {
     live: Mutex<HashMap<Uuid, Arc<Live>>>,
     watchers: Mutex<HashMap<Uuid, watch::Sender<u64>>>,
-    starting: Mutex<std::collections::HashSet<Uuid>>,
+    /// Serializes transitions and remembers the ACP prompt generation on the wire.
+    starting: Mutex<HashMap<Uuid, u64>>,
+    /// Unique within this daemon, including prompts on replacement processes.
+    prompt_generation: std::sync::atomic::AtomicU64,
     /// Sessions whose settings are being changed; no turn starts meanwhile.
     configuring: Mutex<std::collections::HashSet<Uuid>>,
-    /// Sessions whose owner asked to stop the current turn: if the agent has
-    /// to be ended instead of answering, the turn still counts as cancelled.
-    cancelling: Mutex<std::collections::HashSet<Uuid>>,
-    /// Consecutive failed refreshes of this computer's copies of sessions on a
-    /// peer. A peer that stays away stops the local copy from looking busy.
-    remote_misses: Mutex<HashMap<Uuid, u32>>,
-    /// Turns stopped by the time budget rather than by the owner.
-    expired: Mutex<std::collections::HashSet<Uuid>>,
     refreshing: std::sync::atomic::AtomicBool,
     history: projects::HistoryCache,
     /// Sessions this computer's sessions opened on a paired computer:
@@ -169,43 +171,6 @@ impl Sessions {
                 entry.push((peer, child));
             }
         }
-    }
-    fn mark_cancelling(&self, id: Uuid) {
-        if let Ok(mut set) = self.cancelling.lock() {
-            set.insert(id);
-        }
-    }
-    fn mark_expired(&self, id: Uuid) {
-        if let Ok(mut set) = self.expired.lock() {
-            set.insert(id);
-        }
-    }
-    fn take_expired(&self, id: Uuid) -> bool {
-        self.expired
-            .lock()
-            .ok()
-            .is_some_and(|mut set| set.remove(&id))
-    }
-    fn note_remote_miss(&self, id: Uuid) -> u32 {
-        self.remote_misses
-            .lock()
-            .map(|mut misses| {
-                let count = misses.entry(id).or_insert(0);
-                *count += 1;
-                *count
-            })
-            .unwrap_or(0)
-    }
-    fn clear_remote_miss(&self, id: Uuid) {
-        if let Ok(mut misses) = self.remote_misses.lock() {
-            misses.remove(&id);
-        }
-    }
-    fn take_cancelling(&self, id: Uuid) -> bool {
-        self.cancelling
-            .lock()
-            .ok()
-            .is_some_and(|mut set| set.remove(&id))
     }
     fn take_delegations(&self, parent: Uuid) -> Vec<(Uuid, Uuid)> {
         self.delegations
@@ -268,8 +233,30 @@ fn record_event(s: &AppState, id: Uuid, kind: &str, payload: Value) -> hmesh_cor
 fn save(s: &AppState, record: &mut SessionRecord) -> hmesh_core::Result<()> {
     record.updated_at = now();
     s.store.update_session(record)?;
+    session_changed(s, record);
+    Ok(())
+}
+
+fn session_changed(s: &AppState, record: &SessionRecord) {
     crate::progress::session_saved(s, record);
     s.sessions.notify(record.session_id, u64::MAX);
+}
+
+fn finish_record(
+    s: &AppState,
+    record: &mut SessionRecord,
+    outcome: SessionTurnOutcome,
+    events: &[(&str, Value)],
+) -> hmesh_core::Result<()> {
+    record.updated_at = now();
+    record.shared_turn_from = None;
+    record.stop_requested = None;
+    if let Some(turn) = record.active_turn_id.take() {
+        s.store.finish_session_turn(record, turn, outcome, events)?;
+    } else {
+        s.store.update_session_and_events(record, events)?;
+    }
+    session_changed(s, record);
     Ok(())
 }
 /// Read, change and store a session record under the turn lock, so changes to
@@ -289,19 +276,6 @@ fn update_record(
     save(s, &mut record)?;
     Ok(record)
 }
-fn set_status(s: &AppState, id: Uuid, status: SessionStatus) -> hmesh_core::Result<SessionRecord> {
-    let _guard = s
-        .sessions
-        .starting
-        .lock()
-        .map_err(|_| MeshError::new(ErrorCode::Internal, "session lock poisoned"))?;
-    let mut record = s.store.session(id)?;
-    if record.status != SessionStatus::Closed {
-        record.status = status;
-        save(s, &mut record)?;
-    }
-    Ok(record)
-}
 
 /// Values to keep out of everything recorded for an agent's sessions: its
 /// configured references and its owner's model service secrets.
@@ -317,7 +291,7 @@ pub(crate) fn agent_secrets(s: &AppState, agent: Uuid) -> Vec<String> {
 }
 
 /// The `hmesh mcp` server every session receives, bound to that session.
-fn mcp_server(s: &AppState, session: Uuid) -> Vec<Value> {
+fn mcp_server(s: &AppState, session: Uuid, credential: &str) -> Vec<Value> {
     let command = std::env::var_os("HMESH_MCP_COMMAND")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_exe().ok());
@@ -331,7 +305,11 @@ fn mcp_server(s: &AppState, session: Uuid) -> Vec<Value> {
         "--session".to_owned(),
         session.to_string(),
     ];
-    vec![acp::stdio_mcp_server("harnessmesh", &command, &args, &[])]
+    let env = [(
+        hmesh_core::progress::MANAGED_MCP_ENV.to_owned(),
+        credential.to_owned(),
+    )];
+    vec![acp::stdio_mcp_server("harnessmesh", &command, &args, &env)]
 }
 
 /// A count the agent reported, when it is a plain non-negative integer.
@@ -381,15 +359,30 @@ fn turn_usage(latest: Option<&Value>, fresh: bool, reported: Option<&Value>) -> 
             field("inputTokens"),
             field("outputTokens"),
         );
-        (total.is_some() || input.is_some() || output.is_some()).then(|| {
-            json!({
+        let read = field("cachedReadTokens");
+        let write = field("cachedWriteTokens");
+        (total.is_some()
+            || input.is_some()
+            || output.is_some()
+            || read.is_some()
+            || write.is_some())
+        .then(|| {
+            let mut turn = json!({
                 "total_tokens":total,
                 "input_tokens":input,
                 "output_tokens":output,
                 "thought_tokens":field("thoughtTokens"),
-                "cached_read_tokens":field("cachedReadTokens"),
-                "cached_write_tokens":field("cachedWriteTokens"),
-            })
+                "cached_read_tokens":read,
+                "cached_write_tokens":write,
+            });
+            // An omitted ACP flag does not establish how the provider counts input.
+            if let Some(includes_cache) = u["inputIncludesCachedRead"].as_bool()
+                && (!includes_cache
+                    || matches!((read, input), (Some(read), Some(input)) if read <= input))
+            {
+                turn["input_includes_cached_read"] = json!(includes_cache);
+            }
+            turn
         })
     });
     if !fresh && tokens.is_none() {
@@ -907,11 +900,17 @@ async fn pump(
                     "tool_call_id":call_id,
                     "options":shown,
                 });
-                let approver = s
-                    .store
-                    .session(id)
-                    .map(|r| r.approver)
-                    .unwrap_or(Approver::Local);
+                let transition = s.sessions.starting.lock();
+                let recorded = s.store.session(id);
+                let (Ok(_guard), Ok(mut record)) = (transition, recorded) else {
+                    let _ = live.conn.respond(&rpc, json!({"outcome":{"outcome":"cancelled"}}));
+                    continue;
+                };
+                if record.stop_requested.is_some() || !record.status.is_busy() {
+                    let _ = live.conn.respond(&rpc, json!({"outcome":{"outcome":"cancelled"}}));
+                    continue;
+                }
+                let approver = if record.shared_turn_from.is_some() { Approver::Local } else { record.approver };
                 let _ = record_event(&s, id, "permission_request", request);
                 if approver == Approver::Auto {
                     let _ = live
@@ -927,7 +926,8 @@ async fn pump(
                     if let Ok(mut pending) = live.permissions.lock() {
                         pending.insert(key, (rpc, options));
                     }
-                    let _ = set_status(&s, id, SessionStatus::WaitingPermission);
+                    record.status = SessionStatus::WaitingPermission;
+                    let _ = save(&s, &mut record);
                 }
             }
             AgentMessage::Barrier { end_turn, done } => {
@@ -995,14 +995,14 @@ async fn pump(
 
 /// Stop a session's agent process and forget it, if it is still the
 /// registered one.
-async fn discard(s: &AppState, id: Uuid, live: &Arc<Live>) {
+async fn discard(s: &AppState, id: Uuid, live: &Arc<Live>) -> bool {
     if let Ok(mut map) = s.sessions.live.lock()
         && map.get(&id).is_some_and(|l| Arc::ptr_eq(l, live))
     {
         map.remove(&id);
+        hmesh_runtime::mcp_bridge::remove(&s.instance.dir, id);
     }
-    hmesh_runtime::mcp_bridge::remove(&s.instance.dir, id);
-    live.conn.shutdown().await;
+    live.conn.shutdown_confirmed().await
 }
 
 impl Live {
@@ -1017,16 +1017,45 @@ impl Live {
 
 /// Start (or reuse) the agent process for a session and open or reload the
 /// agent-side session, then apply the session's settings.
-async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result<Arc<Live>> {
+async fn ensure_live(
+    s: &AppState,
+    record: &SessionRecord,
+    workspace: &TurnWorkspace,
+) -> hmesh_core::Result<Arc<Live>> {
+    if startup_stopped(s, record) {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "agent startup was stopped",
+        ));
+    }
     check_place(s, record)?;
     let (card, config) = s.store.agent(record.agent_id)?;
+    let cwd = record
+        .cwd
+        .clone()
+        .unwrap_or_else(|| config.project.root.clone());
+    workspace.verify_root(&cwd)?;
     let service = service::load(&s.instance.dir, record.agent_id)
         .map_err(|e| MeshError::new(ErrorCode::Internal, e.to_string()))?;
     let digest = service.as_ref().map(|v| v.digest()).unwrap_or_default();
+    let turn = if let Some(id) = record.active_turn_id {
+        s.store
+            .native_execution_origin(hmesh_core::native_delegation::DelegationKind::Session, id)?
+            .map(|_| id)
+    } else {
+        None
+    };
     if let Some(live) = s.sessions.live(record.session_id)
         && live.conn.alive()
     {
-        if live.service_digest == digest
+        let same_directory = workspace.verify_root(&live.cwd).is_ok();
+        if same_directory {
+            workspace.observe(Some(live.conn.pid()))?;
+        }
+        let scope_changed = live.mcp.origin != mcp_access::origin(record) || live.mcp.turn != turn;
+        if same_directory
+            && !scope_changed
+            && live.service_digest == digest
             && live.managed_models.as_ref().is_none_or(|models| {
                 record
                     .config_options
@@ -1040,7 +1069,13 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
         }
         // The owner changed how this agent reaches its model service: start
         // it again so it sees the new settings (the conversation reloads).
-        discard(s, record.session_id, &live).await;
+        if !discard(s, record.session_id, &live).await {
+            return Err(MeshError::new(
+                ErrorCode::TaskConflict,
+                "the original agent process has not been confirmed stopped",
+            ));
+        }
+        workspace.quiescent();
     }
     let previous_model = record
         .config_options
@@ -1049,14 +1084,12 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
         .and_then(|o| o.current.as_str());
     let relay = |endpoint: &str, key: &str, protocol| s.relay.route(endpoint, key, protocol);
     // A session in another project runs the same agent in that folder.
-    let cwd = record
-        .cwd
-        .clone()
-        .unwrap_or_else(|| config.project.root.clone());
     let mut launch = config.clone();
     launch.project.root = cwd.clone();
-    let mcp = mcp_server(s, record.session_id);
-    let (mut command, secrets) = hmesh_runtime::agent_launch(
+    let grant = mcp_access::ProcessGrant::new(record, turn)?;
+    let credential = grant.credential(record.session_id);
+    let mcp = mcp_server(s, record.session_id, &credential);
+    let (mut command, mut secrets) = hmesh_runtime::agent_launch(
         &launch,
         &s.instance.dir,
         record.agent_id,
@@ -1071,6 +1104,8 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
         hmesh_core::progress::SESSION_ENV,
         record.session_id.to_string(),
     );
+    command.env(hmesh_core::progress::MANAGED_MCP_ENV, &credential);
+    secrets.push(credential);
     // The owner's explicit default is reported when the agent refuses it; the
     // older informational `adapter.model` applies only when the agent offers it.
     let default_model = match service
@@ -1095,18 +1130,49 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
         command.env("PI_ACP_PI_COMMAND", &bridge.command);
         command.env("PI_ACP_MCP_CONFIG", &bridge.config);
     }
-    let (conn, messages) = AcpConnection::start(command).await?;
-    if record.history_pending && acp::SessionRestore::advertised(&conn.initialize).is_none() {
-        conn.shutdown().await;
+    workspace.verify_root(&cwd)?;
+    if startup_stopped(s, record) {
         return Err(MeshError::new(
-            ErrorCode::AdapterNotSupported,
-            "this agent cannot continue its earlier sessions",
+            ErrorCode::TaskConflict,
+            "agent startup was stopped",
         ));
     }
-    let restore = record
-        .agent_session_id
-        .as_ref()
-        .zip(acp::SessionRestore::advertised(&conn.initialize));
+    if let Some(turn) = turn {
+        use hmesh_core::native_delegation::DelegationKind;
+        loop {
+            if startup_stopped(s, record) {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "agent startup was stopped",
+                ));
+            }
+            check_turn_access(s, record)?;
+            workspace.verify_root(&cwd)?;
+            if s.store
+                .native_begin_execution(DelegationKind::Session, turn)?
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let (conn, messages) = AcpConnection::start_observed(
+        command,
+        |pid| workspace.observe(pid),
+        wait_for_startup_stop(s, record),
+    )
+    .await?;
+    let restore_method = acp::SessionRestore::advertised(&conn.initialize);
+    if (record.history_pending || record.agent_session_id.is_some()) && restore_method.is_none() {
+        if conn.shutdown_confirmed().await {
+            workspace.quiescent();
+        }
+        return Err(MeshError::new(
+            ErrorCode::AdapterNotSupported,
+            "this agent cannot restore the original conversation; explicitly open a new session to continue without that context",
+        ));
+    }
+    let restore = record.agent_session_id.as_ref().zip(restore_method);
     // An earlier start may already have recorded the replayed history (the
     // daemon stopped, or the reload failed, before it was noted as kept).
     // Then this replay, answers included, is not recorded a second time.
@@ -1122,6 +1188,8 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
     }
     let live = Arc::new(Live {
         conn: conn.clone(),
+        cwd: cwd.clone(),
+        mcp: grant,
         agent_session: Mutex::new(String::new()),
         commands: Mutex::new(None),
         harness: card.harness,
@@ -1149,7 +1217,6 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
             .and_then(|svc| service::ManagedModels::from_service(svc, config.agent.harness)),
         startup_info: Mutex::new(None),
         open_tools: Mutex::new(HashMap::new()),
-        turn: std::sync::atomic::AtomicU64::new(0),
     });
     s.sessions
         .live
@@ -1159,8 +1226,10 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
     tokio::spawn(pump(s.clone(), record.session_id, live.clone(), messages));
     // Registered first, checked second: a close that ran while the agent was
     // starting either sees this process in the map or is seen here.
-    if !s.store.session(record.session_id)?.status.is_open() {
-        discard(s, record.session_id, &live).await;
+    if startup_stopped(s, record) {
+        if discard(s, record.session_id, &live).await {
+            workspace.quiescent();
+        }
         return Err(MeshError::new(
             ErrorCode::TaskConflict,
             "the session was closed while its agent was starting",
@@ -1170,8 +1239,6 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
     const CONTINUED: &str = "continued a session the agent already had";
     const CONTINUED_QUIETLY: &str =
         "continued a session the agent already had; this agent does not show its earlier messages";
-    const NO_RELOAD: &str =
-        "this agent cannot reload conversations; it continues without the earlier context";
     let started = match restore {
         Some((previous, method)) => {
             let restored = conn.restore_session(method, previous, &cwd, &mcp).await;
@@ -1207,7 +1274,6 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
             restored.map(|result| (previous.clone(), result, false, Some(note)))
         }
         None => {
-            let note = record.agent_session_id.as_ref().map(|_| NO_RELOAD);
             conn.new_session(&cwd, &mcp).await.map(|(id, result)| {
                 // Some adapters report their startup banner here and send
                 // it as an update right after; keep it out of the turn.
@@ -1218,7 +1284,7 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
                 {
                     *slot = Some(banner.to_owned());
                 }
-                (id, result, true, note)
+                (id, result, true, None)
             })
         }
     };
@@ -1235,7 +1301,9 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
                         update_record(s, record.session_id, |r| r.history_pending = false)
                     })
             {
-                discard(s, record.session_id, &live).await;
+                if discard(s, record.session_id, &live).await {
+                    workspace.quiescent();
+                }
                 return Err(error);
             }
             started
@@ -1254,7 +1322,9 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
             {
                 error.message.push_str(". This DSH session used a HarnessMesh gateway model. To continue it, restore its custom model service and retry. To use the native DSH profile, open a new session.");
             }
-            discard(s, record.session_id, &live).await;
+            if discard(s, record.session_id, &live).await {
+                workspace.quiescent();
+            }
             return Err(error);
         }
     };
@@ -1285,7 +1355,9 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
                 o.current.as_str() == Some(models.selected(record.config_values.get(&o.id)))
             })
     {
-        discard(s, record.session_id, &live).await;
+        if discard(s, record.session_id, &live).await {
+            workspace.quiescent();
+        }
         return Err(MeshError::new(
             ErrorCode::AgentUnavailable,
             "the agent did not confirm the configured model",
@@ -1316,6 +1388,70 @@ async fn ensure_live(s: &AppState, record: &SessionRecord) -> hmesh_core::Result
         )?;
     }
     Ok(live)
+}
+
+async fn ensure_live_or_stopped(
+    s: &AppState,
+    record: &SessionRecord,
+    workspace: &TurnWorkspace,
+) -> Option<Result<Arc<Live>>> {
+    let id = record.session_id;
+    let starting = ensure_live(s, record, workspace);
+    tokio::pin!(starting);
+    let result = tokio::select! {
+        biased;
+        () = wait_for_startup_stop(s, record) => {
+            // Once the process is published, stopping it wakes any in-flight
+            // ACP setup call. Before publication the initializer observes the
+            // stop itself and keeps ownership until cleanup is confirmed.
+            if let Some(live) = s.sessions.live(id)
+                && discard(s, id, &live).await
+            {
+                workspace.quiescent();
+            }
+            if let Ok(live) = starting.await
+                && discard(s, id, &live).await
+            {
+                workspace.quiescent();
+            }
+            None
+        },
+        live = &mut starting => Some(live),
+    };
+    if !matches!(result, Some(Ok(_))) {
+        if let Some(live) = s.sessions.live(id) {
+            if discard(s, id, &live).await {
+                workspace.quiescent();
+            }
+        } else {
+            hmesh_runtime::mcp_bridge::remove(&s.instance.dir, id);
+        }
+    }
+    result
+}
+
+fn startup_stopped(s: &AppState, record: &SessionRecord) -> bool {
+    *s.shutdown.borrow()
+        || !s.store.session(record.session_id).is_ok_and(|current| {
+            current.active_turn_id == record.active_turn_id
+                && current.stop_requested.is_none()
+                && if record.status == SessionStatus::Idle {
+                    current.status == SessionStatus::Idle
+                } else {
+                    current.status.is_busy()
+                }
+        })
+}
+
+async fn wait_for_startup_stop(s: &AppState, record: &SessionRecord) {
+    let mut change = s.sessions.watch(record.session_id);
+    let mut shutdown = s.shutdown.subscribe();
+    while !startup_stopped(s, record) {
+        tokio::select! {
+            result = change.changed() => if result.is_err() { break; },
+            _ = shutdown.changed() => break,
+        }
+    }
 }
 
 /// Apply this session's chosen settings (and the agent's default model when
@@ -1407,7 +1543,60 @@ fn begin_checked_turn(
     from: Value,
     command: Option<String>,
 ) -> hmesh_core::Result<SessionRecord> {
+    begin_turn_with_scope(s, id, text, from, command, TurnScope::default())
+}
+
+fn begin_shared_turn(
+    s: &AppState,
+    id: Uuid,
+    peer: Uuid,
+    text: &str,
+    approved: bool,
+) -> hmesh_core::Result<SessionRecord> {
+    begin_turn_with_scope(
+        s,
+        id,
+        text,
+        json!({"node_id":peer}),
+        None,
+        TurnScope {
+            shared: Some(peer),
+            approved,
+            ..TurnScope::default()
+        },
+    )
+}
+
+#[derive(Default)]
+struct TurnScope<'a> {
+    shared: Option<Uuid>,
+    approved: bool,
+    approved_turn: Option<Uuid>,
+    tracked: Option<&'a turns::Admission<'a>>,
+}
+
+fn message_event(record: &SessionRecord, text: &str, from: Value) -> (&'static str, Value) {
+    let kind = if record.history_pending {
+        hmesh_store::QUEUED_MESSAGE
+    } else {
+        "user_message"
+    };
+    (
+        kind,
+        json!({"text":clip(text, MAX_EVENT_TEXT_BYTES).0,"from":from}),
+    )
+}
+
+fn begin_turn_with_scope(
+    s: &AppState,
+    id: Uuid,
+    text: &str,
+    from: Value,
+    command: Option<String>,
+    scope: TurnScope<'_>,
+) -> hmesh_core::Result<SessionRecord> {
     validate_prompt(text)?;
+    let epoch = s.write_grant_epoch()?;
     let mut record = {
         let _guard = s
             .sessions
@@ -1415,6 +1604,35 @@ fn begin_checked_turn(
             .lock()
             .map_err(|_| MeshError::new(ErrorCode::Internal, "session lock poisoned"))?;
         let mut record = s.store.session(id)?;
+        if s.store.native_child_turn(id)?.is_some() && !scope.approved {
+            return Err(MeshError::new(
+                ErrorCode::PermissionDenied,
+                "a managed child session is bound to its original turn",
+            ));
+        }
+        if let Some(peer) = scope.shared
+            && !sharing::append_allowed(s, peer, &record)
+        {
+            return Err(MeshError::new(
+                ErrorCode::TaskUnknown,
+                "session is unavailable in this scope",
+            ));
+        }
+        if scope.approved
+            && (record.status != SessionStatus::PendingApproval
+                || record.active_turn_id != scope.approved_turn
+                || record.shared_turn_from != scope.shared
+                || record.pending_message.as_deref() != Some(text))
+        {
+            return Err(MeshError::new(
+                ErrorCode::TaskConflict,
+                "the pending message changed before approval",
+            ));
+        }
+        if scope.approved {
+            check_turn_access(s, &record)?;
+            s.store.require_session_write_grant(&record)?;
+        }
         match record.status {
             SessionStatus::Closed => {
                 return Err(MeshError::new(
@@ -1422,6 +1640,7 @@ fn begin_checked_turn(
                     "the session is closed",
                 ));
             }
+            SessionStatus::PendingApproval if scope.approved => {}
             SessionStatus::PendingApproval => {
                 return Err(MeshError::new(
                     ErrorCode::ApprovalRequired,
@@ -1461,10 +1680,32 @@ fn begin_checked_turn(
             ));
         }
         check_place(s, &record)?;
+        if let Some(peer) = scope.shared
+            && !scope.approved
+            && s.task_decision(Actor {
+                node_id: peer,
+                owner: false,
+            }) == Decision::ApprovalRequired
+        {
+            record.status = SessionStatus::PendingApproval;
+            record.shared_turn_from = Some(peer);
+            record.pending_message = Some(text.to_owned());
+            if let Some(tracked) = scope.tracked {
+                tracked.persist(s, &mut record, false, &[])?;
+            } else {
+                record.updated_at = now();
+                s.store.update_session_turn(&record, &[], Some(epoch))?;
+                session_changed(s, &record);
+            }
+            return Ok(record);
+        }
         if let Some(name) = &command {
             commands::require_advertised(s.sessions.live(id).as_deref(), name)?;
         }
         record.status = SessionStatus::Running;
+        record.shared_turn_from = scope.shared;
+        record.pending_message = None;
+        record.stop_requested = None;
         if record.title.is_empty() {
             let first = text
                 .lines()
@@ -1474,142 +1715,191 @@ fn begin_checked_turn(
             record.title = clip(first, 120).0;
         }
         record.last_error = None;
-        save(s, &mut record)?;
+        let events = [message_event(&record, text, from)];
+        if let Some(tracked) = scope.tracked {
+            tracked.persist(s, &mut record, false, &events)?;
+        } else {
+            record.updated_at = now();
+            s.store
+                .update_session_turn(&record, &events, (!scope.approved).then_some(epoch))?;
+            session_changed(s, &record);
+        }
         record
     };
-    let (shown, _) = clip(text, MAX_EVENT_TEXT_BYTES);
-    // An earlier session not reloaded yet: its history comes first, so the
-    // message is stored as queued and shown once the agent has started (or
-    // the session closes, or HarnessMesh restarts).
-    let kind = if record.history_pending {
-        hmesh_store::QUEUED_MESSAGE
-    } else {
-        "user_message"
-    };
-    record_event(s, id, kind, json!({"text":shown,"from":from}))?;
     let state = s.clone();
     let text = text.to_owned();
-    tokio::spawn(async move { run_turn(state, id, text, command).await });
+    let turn = record.active_turn_id;
+    tokio::spawn(async move { run_turn(state, id, text, command, turn).await });
     record.updated_at = now();
     Ok(record)
 }
 
-/// Stop a turn that outlives the budget: the owner may not be watching, and an
-/// agent can keep retrying a dead peer forever. The turn ends as `timeout`.
-async fn turn_watchdog(s: AppState, id: Uuid, live: Arc<Live>, turn: u64) {
-    tokio::time::sleep(turn_budget()).await;
-    if live.turn.load(std::sync::atomic::Ordering::SeqCst) != turn {
-        return;
-    }
-    let Ok(record) = s.store.session(id) else {
-        return;
-    };
-    if !record.status.is_busy()
-        || !s
-            .sessions
-            .live(id)
-            .is_some_and(|current| Arc::ptr_eq(&current, &live))
-    {
-        return;
-    }
-    s.sessions.mark_expired(id);
-    s.sessions.mark_cancelling(id);
-    let _ = record_event(
-        &s,
-        id,
-        "status",
-        json!({"status":"cancelling","message":"the turn exceeded its time budget; stopping it"}),
-    );
-    cancel_delegations(&s, id);
-    let agent_session = live
-        .agent_session
-        .lock()
-        .map(|a| a.clone())
-        .unwrap_or_default();
-    let _ = live.conn.cancel(&agent_session);
-    tokio::time::sleep(CANCEL_GRACE).await;
-    if s.store
-        .session(id)
-        .map(|r| r.status.is_busy())
-        .unwrap_or(false)
-        && s.sessions
-            .live(id)
-            .is_some_and(|current| Arc::ptr_eq(&current, &live))
-    {
-        discard(&s, id, &live).await;
+/// Enforce the budget and shared-session authorization on the exact prompt.
+async fn turn_watchdog(s: AppState, id: Uuid, generation: u64, check_scope: bool) {
+    let deadline = tokio::time::Instant::now() + turn_budget();
+    loop {
+        let wake = if check_scope {
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(250))
+        } else {
+            deadline
+        };
+        tokio::time::sleep_until(wake).await;
+        let Ok(guard) = s.sessions.starting.lock() else {
+            return;
+        };
+        if guard.get(&id) != Some(&generation) {
+            return;
+        }
+        let Ok(mut record) = s.store.session(id) else {
+            return;
+        };
+        if !record.status.is_busy() || record.stop_requested.is_some() {
+            return;
+        }
+        let stop = if check_scope && check_turn_access(&s, &record).is_err() {
+            Some((
+                SessionTurnStop::Cancelled,
+                "session access was withdrawn; stopping the turn",
+            ))
+        } else if tokio::time::Instant::now() >= deadline {
+            Some((
+                SessionTurnStop::Timeout,
+                "the turn exceeded its time budget; stopping it",
+            ))
+        } else {
+            None
+        };
+        if let Some((reason, message)) = stop {
+            let _ = request_stop(&s, &mut record, Some(generation), reason, message);
+            return;
+        }
     }
 }
 
-async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) {
-    let finish =
-        |s: &AppState, stop: Option<&str>, final_text: Option<String>, error: Option<String>| {
-            // A close can run at the same moment (revoking a peer, the owner
-            // closing the session). Read and write under the turn lock so a
-            // finishing turn cannot put an already closed record back to idle.
-            // What the turn did is on its progress thread before the session
-            // shows as no longer busy: whoever sees it done sees its details.
-            if stop.is_some() {
-                crate::progress::turn_finished(s, id);
-            }
-            let Ok(_guard) = s.sessions.starting.lock() else {
-                return;
-            };
-            if let Ok(mut record) = s.store.session(id) {
-                if record.status != SessionStatus::Closed {
-                    record.status = SessionStatus::Idle;
-                }
-                if stop.is_some() {
-                    record.turns += 1;
-                    record.last_stop_reason = stop.map(str::to_owned);
-                    record.last_final_text = final_text.clone();
-                }
-                record.last_error = error.clone();
-                let _ = save(s, &mut record);
-            }
-            drop(_guard);
-            if let Some(stop) = stop {
-                let (text, truncated) = final_text
-                    .as_deref()
-                    .map(|t| clip(t, MAX_FINAL_TEXT))
-                    .map_or((None, false), |(t, c)| (Some(t), c));
-                let _ = record_event(
-                    s,
-                    id,
-                    "turn_end",
-                    json!({"stop_reason":stop,"final_text":text,"truncated":truncated}),
-                );
-            }
-            if let Some(error) = error {
-                let _ = record_event(s, id, "error", json!({"message":error}));
-            }
+async fn run_turn(
+    s: AppState,
+    id: Uuid,
+    text: String,
+    command: Option<String>,
+    expected_turn: Option<Uuid>,
+) {
+    let finish = |s: &AppState,
+                  stop: Option<&str>,
+                  final_text: Option<String>,
+                  error: Option<String>| {
+        // A close can run at the same moment (revoking a peer, the owner
+        // closing the session). Read and write under the turn lock so a
+        // finishing turn cannot put an already closed record back to idle.
+        // What the turn did is on its progress thread before the session
+        // shows as no longer busy: whoever sees it done sees its details.
+        let Ok(mut guard) = s.sessions.starting.lock() else {
+            return;
         };
+        let Ok(mut record) = s.store.session(id) else {
+            return;
+        };
+        if record.active_turn_id != expected_turn {
+            return;
+        }
+        let sent = guard.remove(&id).is_some();
+        let stop_unconfirmed = stop == Some("stop_unconfirmed");
+        let (stop, final_text, error) = match record.stop_requested {
+            Some(reason)
+                if !stop_unconfirmed
+                    && (stop != Some("end_turn") || final_text.is_none() || error.is_some()) =>
+            {
+                match reason {
+                    SessionTurnStop::Cancelled => (Some("cancelled"), None, None),
+                    SessionTurnStop::Timeout => (
+                        Some("timeout"),
+                        None,
+                        Some("the turn exceeded its time budget".into()),
+                    ),
+                }
+            }
+            _ => (stop, final_text, error),
+        };
+        if record.status != SessionStatus::Closed {
+            record.status = SessionStatus::Idle;
+        }
+        if stop.is_some() && sent {
+            crate::progress::turn_finished(s, id);
+            record.turns += 1;
+        }
+        record.last_stop_reason = stop.map(str::to_owned);
+        record.last_final_text = final_text.clone();
+        record.last_error = error.clone();
+        let mut events = vec![];
+        if let Some(stop) = stop {
+            let (text, truncated) = final_text
+                .as_deref()
+                .map(|t| clip(t, MAX_FINAL_TEXT))
+                .map_or((None, false), |(t, c)| (Some(t), c));
+            events.push((
+                "turn_end",
+                json!({"stop_reason":stop,"final_text":text,"truncated":truncated}),
+            ));
+        }
+        if let Some(error) = &error {
+            events.push(("error", json!({"message":error})));
+        }
+        let status = if stop_unconfirmed {
+            SessionTurnStatus::Interrupted
+        } else if error.is_some() {
+            SessionTurnStatus::Failed
+        } else if stop == Some("cancelled") {
+            SessionTurnStatus::Cancelled
+        } else {
+            SessionTurnStatus::Completed
+        };
+        if let Err(error) = finish_record(
+            s,
+            &mut record,
+            SessionTurnOutcome {
+                status,
+                final_text,
+                stop_reason: stop.map(str::to_owned),
+                error,
+            },
+            &events,
+        ) {
+            tracing::error!(session_id=%id, code=?error.code, "failed to persist finished session turn");
+        }
+    };
     let record = match s.store.session(id) {
         Ok(record) => record,
         Err(_) => return,
     };
+    if record.active_turn_id != expected_turn || !record.status.is_busy() {
+        return;
+    }
+    let mut workspace = match TurnWorkspace::new(&s, &record) {
+        Ok(workspace) => workspace,
+        Err(error) => return finish(&s, None, None, Some(error.message)),
+    };
+    let record = match workspace.acquire(&s).await {
+        Ok(Some(record)) => record,
+        Ok(None) if *s.shutdown.borrow() => return,
+        Ok(None) => return finish(&s, None, None, None),
+        Err(error) => return finish(&s, None, None, Some(error.message)),
+    };
     // What the person asked shows while the agent starts.
     crate::progress::turn_started(&s, id, &text);
-    let started = ensure_live(&s, &record).await;
+    let started = ensure_live_or_stopped(&s, &record, &workspace).await;
     if record.history_pending {
         release_queued(&s, id);
     }
     let live = match started {
-        Ok(live) => live,
+        Some(Ok(live)) => live,
+        None => return finish(&s, None, None, None),
         // Closed while starting: the close already explains itself.
-        Err(_) if !s.store.session(id).is_ok_and(|r| r.status.is_open()) => return,
+        Some(Err(_)) if !s.store.session(id).is_ok_and(|r| r.status.is_open()) => return,
         // An agent's error text can quote its environment; keep secrets out.
-        Err(error) => {
+        Some(Err(error)) => {
             let secrets = agent_secrets(&s, record.agent_id);
             return finish(&s, None, None, Some(redact(&secrets, &error.message)));
         }
     };
-    // Closed (or revoked) while the agent was starting: never send the prompt.
-    if !matches!(
-        s.store.session(id).map(|r| r.status),
-        Ok(SessionStatus::Running)
-    ) {
-        return;
-    }
     if let Ok(mut active) = live.last_active.lock() {
         *active = Instant::now();
     }
@@ -1619,8 +1909,6 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
     if let Ok(mut open) = live.open_tools.lock() {
         open.clear();
     }
-    let turn = live.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    tokio::spawn(turn_watchdog(s.clone(), id, live.clone(), turn));
     let agent_session = live
         .agent_session
         .lock()
@@ -1631,10 +1919,75 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
         // catalogue must never authorize a command on the replacement.
         live.conn.barrier().await;
         if let Err(error) = commands::require_advertised(Some(&live), name) {
+            workspace.quiescent();
             return finish(&s, None, None, Some(error.message));
         }
     }
-    let result = live.conn.prompt(&agent_session, &text).await;
+    // Dispatch and stop serialize under the same lock. An ACP cancel can
+    // only be sent for a prompt already queued on this connection.
+    let queued = (|| -> Result<_> {
+        let mut guard = s
+            .sessions
+            .starting
+            .lock()
+            .map_err(|_| MeshError::new(ErrorCode::Internal, "session lock poisoned"))?;
+        let current = s.store.session(id)?;
+        if *s.shutdown.borrow()
+            || current.active_turn_id != expected_turn
+            || current.status != SessionStatus::Running
+            || current.stop_requested.is_some()
+        {
+            return Ok(None);
+        }
+        check_turn_access(&s, &current)?;
+        workspace.verify_root(&live.cwd)?;
+        let answer = live.conn.queue_prompt(&agent_session, &text)?;
+        let generation = s
+            .sessions
+            .prompt_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        guard.insert(id, generation);
+        Ok(Some((answer, generation)))
+    })();
+    let (answer, generation) = match queued {
+        Ok(Some(prompt)) => prompt,
+        Ok(None) => {
+            workspace.quiescent();
+            if *s.shutdown.borrow() {
+                return;
+            }
+            return finish(&s, None, None, None);
+        }
+        Err(error) => {
+            if discard(&s, id, &live).await {
+                workspace.quiescent();
+            }
+            return finish(&s, None, None, Some(redact(&live.secrets, &error.message)));
+        }
+    };
+    tokio::spawn(turn_watchdog(
+        s.clone(),
+        id,
+        generation,
+        record.shared_turn_from.is_some()
+            || record.origin.root_node_id != s.instance.card.node_id
+            || record.active_turn_id.is_some_and(|turn| {
+                s.store
+                    .native_execution_origin(
+                        hmesh_core::native_delegation::DelegationKind::Session,
+                        turn,
+                    )
+                    .is_ok_and(|source| source.is_some())
+            }),
+    ));
+    tokio::pin!(answer);
+    let result = loop {
+        tokio::select! {
+            result = &mut answer => break result,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => live.conn.refresh_owned_processes(),
+        }
+    };
     // The turn's last chunks may still be queued behind the response.
     live.conn.finish_turn().await;
     let final_text = live
@@ -1651,6 +2004,8 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
     }
     match result {
         Ok(response) => {
+            workspace.quiescent();
+            workspace.finish();
             let stop = response
                 .get("stopReason")
                 .and_then(Value::as_str)
@@ -1685,21 +2040,19 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
                     "the agent ended the turn without an answer; check its login and model service"
                         .to_owned()
                 });
-            s.sessions.take_cancelling(id);
-            let expired = s.sessions.take_expired(id);
-            if expired && final_text.is_none() {
-                finish(
-                    &s,
-                    Some("timeout"),
-                    None,
-                    Some("the turn exceeded its time budget".into()),
-                )
-            } else {
-                finish(&s, Some(&stop), final_text, error)
-            }
+            finish(&s, Some(&stop), final_text, error)
         }
         Err(error) => {
-            // The process is gone: its unfinished tools will never report.
+            let stopped = discard(&s, id, &live).await;
+            if stopped {
+                workspace.quiescent();
+            }
+            workspace.finish();
+            let stop_unconfirmed = !stopped
+                && s.store
+                    .session(id)
+                    .is_ok_and(|record| record.stop_requested.is_some());
+            // The connection ended, so its unfinished tools cannot report.
             if let Ok(mut open) = live.open_tools.lock() {
                 for (call, title) in open.drain() {
                     let _ = record_event(
@@ -1710,18 +2063,16 @@ async fn run_turn(s: AppState, id: Uuid, text: String, command: Option<String>) 
                     );
                 }
             }
-            if s.sessions.take_expired(id) {
-                finish(
-                    &s,
-                    Some("timeout"),
-                    None,
-                    Some("the turn exceeded its time budget".into()),
-                )
-            } else if s.sessions.take_cancelling(id) {
-                finish(&s, Some("cancelled"), None, None)
-            } else {
-                finish(&s, None, None, Some(redact(&live.secrets, &error.message)))
-            }
+            finish(
+                &s,
+                stop_unconfirmed.then_some("stop_unconfirmed"),
+                None,
+                Some(if stop_unconfirmed {
+                    "managed process exit could not be confirmed".into()
+                } else {
+                    redact(&live.secrets, &error.message)
+                }),
+            )
         }
     }
 }
@@ -1786,6 +2137,18 @@ fn answer(
     body: &PermissionAnswer,
     by: &str,
 ) -> hmesh_core::Result<SessionRecord> {
+    let _guard = s
+        .sessions
+        .starting
+        .lock()
+        .map_err(|_| MeshError::new(ErrorCode::Internal, "session lock poisoned"))?;
+    let mut record = s.store.session(id)?;
+    if record.stop_requested.is_some() || !record.status.is_busy() {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "the session is not accepting permission answers",
+        ));
+    }
     let live = s.sessions.live(id).ok_or_else(|| {
         MeshError::new(
             ErrorCode::TaskConflict,
@@ -1822,17 +2185,11 @@ fn answer(
         resolved["option"] = option;
     }
     record_event(s, id, "permission_resolved", resolved)?;
-    if left == 0 {
-        // Only a turn still waiting goes back to running; a turn that ended
-        // meanwhile stays idle.
-        let mut record = s.store.session(id)?;
-        if record.status == SessionStatus::WaitingPermission {
-            record.status = SessionStatus::Running;
-            save(s, &mut record)?;
-        }
-        return Ok(record);
+    if left == 0 && record.status == SessionStatus::WaitingPermission {
+        record.status = SessionStatus::Running;
+        save(s, &mut record)?;
     }
-    s.store.session(id)
+    Ok(record)
 }
 
 #[derive(Deserialize)]
@@ -1887,13 +2244,27 @@ fn cancel_delegations(s: &AppState, parent: Uuid) {
     });
 }
 
-fn cancel(s: &AppState, id: Uuid) -> hmesh_core::Result<SessionRecord> {
-    let record = s.store.session(id)?;
-    if record.status == SessionStatus::PendingApproval {
-        return close_session(s, id, "the request was withdrawn before approval");
+/// Called with the session transition lock held.
+fn request_stop(
+    s: &AppState,
+    record: &mut SessionRecord,
+    generation: Option<u64>,
+    reason: SessionTurnStop,
+    message: &str,
+) -> Result<()> {
+    if record.stop_requested.is_some() {
+        return Ok(());
     }
-    if let Some(live) = s.sessions.live(id) {
-        // ACP: pending permission requests must be answered `cancelled`.
+    let id = record.session_id;
+    record.stop_requested = Some(reason);
+    record.updated_at = now();
+    s.store.update_session_and_events(
+        record,
+        &[("status", json!({"status":"cancelling","message":message}))],
+    )?;
+    session_changed(s, record);
+    cancel_delegations(s, id);
+    if let (Some(generation), Some(live)) = (generation, s.sessions.live(id)) {
         let pending: Vec<(Value, Vec<Value>)> = live
             .permissions
             .lock()
@@ -1904,50 +2275,116 @@ fn cancel(s: &AppState, id: Uuid) -> hmesh_core::Result<SessionRecord> {
                 .conn
                 .respond(&rpc, json!({"outcome":{"outcome":"cancelled"}}));
         }
-        if record.status.is_busy() {
-            let agent_session = live
-                .agent_session
-                .lock()
-                .map(|a| a.clone())
-                .unwrap_or_default();
-            live.conn.cancel(&agent_session)?;
-            s.sessions.mark_cancelling(id);
-            record_event(
-                s,
-                id,
-                "status",
-                json!({"status":"cancelling","message":"cancel requested"}),
-            )?;
-            // The agent may be gone in a way that leaves its ACP connection
-            // open. End this session's process if the turn is still busy
-            // after a short grace, so the owner can continue.
-            let state = s.clone();
-            let watched = live.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(CANCEL_GRACE).await;
-                let Ok(now) = state.store.session(id) else {
+        let session = live
+            .agent_session
+            .lock()
+            .map(|a| a.clone())
+            .unwrap_or_default();
+        // If sending fails, the bounded cleanup still applies to this process.
+        let _ = live.conn.cancel(&session);
+        let state = s.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(CANCEL_GRACE).await;
+            let taken = {
+                let Ok(guard) = state.sessions.starting.lock() else {
                     return;
                 };
-                if !now.status.is_busy()
-                    || !state
-                        .sessions
-                        .live(id)
-                        .is_some_and(|live| Arc::ptr_eq(&live, &watched))
+                if guard.get(&id) != Some(&generation) {
+                    return;
+                }
+                let Ok(mut processes) = state.sessions.live.lock() else {
+                    return;
+                };
+                if !processes
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &live))
                 {
                     return;
                 }
+                let taken = processes.remove(&id);
+                hmesh_runtime::mcp_bridge::remove(&state.instance.dir, id);
                 let _ = record_event(
                     &state,
                     id,
                     "status",
                     json!({"status":"cancelling","message":"the agent did not stop in time; its process was ended"}),
                 );
-                discard(&state, id, &watched).await;
-            });
-        }
+                taken
+            };
+            if let Some(taken) = taken {
+                taken.conn.shutdown().await;
+            }
+        });
     }
-    cancel_delegations(s, id);
-    s.store.session(id)
+    Ok(())
+}
+
+fn cancel(s: &AppState, id: Uuid) -> Result<SessionRecord> {
+    cancel_turn(s, id, None, None)
+}
+
+pub(crate) fn cancel_turn(
+    s: &AppState,
+    id: Uuid,
+    expected: Option<Uuid>,
+    requester: Option<Actor>,
+) -> Result<SessionRecord> {
+    let guard = s
+        .sessions
+        .starting
+        .lock()
+        .map_err(|_| MeshError::new(ErrorCode::Internal, "session lock poisoned"))?;
+    let mut record = s.store.session(id)?;
+    if let Some(actor) = requester
+        && (!sharing::access(s, &s.current_policy(), actor, &record).append
+            || (expected.is_none()
+                && record
+                    .shared_turn_from
+                    .is_some_and(|peer| peer != actor.node_id)))
+    {
+        return Err(MeshError::new(
+            ErrorCode::PermissionDenied,
+            "this caller cannot stop the session turn",
+        ));
+    }
+    if expected.is_some() && record.active_turn_id != expected {
+        return Ok(record);
+    }
+    if record.status == SessionStatus::PendingApproval {
+        record.status = if record.shared_turn_from.is_some() {
+            SessionStatus::Idle
+        } else {
+            SessionStatus::Closed
+        };
+        record.pending_message = None;
+        record.last_final_text = None;
+        record.last_error = None;
+        record.last_stop_reason = Some("cancelled".into());
+        let event =
+            json!({"status":record.status,"message":"the request was withdrawn before approval"});
+        finish_record(
+            s,
+            &mut record,
+            SessionTurnOutcome {
+                status: SessionTurnStatus::Cancelled,
+                final_text: None,
+                stop_reason: Some("cancelled".into()),
+                error: None,
+            },
+            &[("status", event)],
+        )?;
+    } else if record.status.is_busy() {
+        request_stop(
+            s,
+            &mut record,
+            guard.get(&id).copied(),
+            SessionTurnStop::Cancelled,
+            "cancel requested",
+        )?;
+    } else if expected.is_none() {
+        cancel_delegations(s, id);
+    }
+    Ok(record)
 }
 
 fn close_session(s: &AppState, id: Uuid, why: &str) -> hmesh_core::Result<SessionRecord> {
@@ -1956,20 +2393,38 @@ fn close_session(s: &AppState, id: Uuid, why: &str) -> hmesh_core::Result<Sessio
     cancel_delegations(s, id);
     // The same lock a finishing turn takes: closing must not be overwritten
     // by a turn that read the record just before this close.
-    let (record, newly) = {
-        let _guard = s
+    let record = {
+        let mut guard = s
             .sessions
             .starting
             .lock()
             .map_err(|_| MeshError::new(ErrorCode::Internal, "session lock poisoned"))?;
         let mut record = s.store.session(id)?;
+        s.store.stop_native_session_children(id)?;
         let newly = record.status != SessionStatus::Closed;
         if newly {
+            guard.remove(&id);
+            let status = if record.status == SessionStatus::PendingApproval {
+                SessionTurnStatus::Rejected
+            } else {
+                SessionTurnStatus::Interrupted
+            };
             record.status = SessionStatus::Closed;
             record.pending_message = None;
-            save(s, &mut record)?;
+            release_queued(s, id);
+            finish_record(
+                s,
+                &mut record,
+                SessionTurnOutcome {
+                    status,
+                    final_text: None,
+                    stop_reason: Some("closed".into()),
+                    error: None,
+                },
+                &[("status", json!({"status":"closed","message":why}))],
+            )?;
         }
-        (record, newly)
+        record
     };
     let live = s
         .sessions
@@ -1979,10 +2434,6 @@ fn close_session(s: &AppState, id: Uuid, why: &str) -> hmesh_core::Result<Sessio
         .and_then(|mut map| map.remove(&id));
     if let Some(live) = live {
         tokio::spawn(async move { live.conn.shutdown().await });
-    }
-    if newly {
-        release_queued(s, id);
-        record_event(s, id, "status", json!({"status":"closed","message":why}))?;
     }
     Ok(record)
 }
@@ -1994,6 +2445,31 @@ fn approve(s: &AppState, id: Uuid) -> hmesh_core::Result<SessionRecord> {
             ErrorCode::TaskConflict,
             "the session is not waiting for approval",
         ));
+    }
+    check_turn_access(s, &record)?;
+    if let Some(turn) = record.active_turn_id {
+        let message = record.pending_message.as_deref().ok_or_else(|| {
+            MeshError::new(ErrorCode::TaskConflict, "pending turn message is missing")
+        })?;
+        return begin_turn_with_scope(
+            s,
+            id,
+            message,
+            json!({"node_id":record.shared_turn_from.unwrap_or(record.origin.node_id)}),
+            None,
+            TurnScope {
+                shared: record.shared_turn_from,
+                approved: true,
+                approved_turn: Some(turn),
+                tracked: None,
+            },
+        );
+    }
+    if let Some(peer) = record.shared_turn_from {
+        let message = record.pending_message.as_deref().ok_or_else(|| {
+            MeshError::new(ErrorCode::TaskConflict, "pending shared message is missing")
+        })?;
+        return begin_shared_turn(s, id, peer, message, true);
     }
     record.status = SessionStatus::Idle;
     let first = record.pending_message.take();
@@ -2010,6 +2486,91 @@ fn approve(s: &AppState, id: Uuid) -> hmesh_core::Result<SessionRecord> {
             begin_turn(s, id, &message, from)
         }
         None => Ok(record),
+    }
+}
+
+fn reject_shared_pending(
+    s: &AppState,
+    id: Uuid,
+    peer: Uuid,
+    revoked_only: bool,
+) -> hmesh_core::Result<SessionRecord> {
+    let _guard = s
+        .sessions
+        .starting
+        .lock()
+        .map_err(|_| MeshError::new(ErrorCode::Internal, "session lock poisoned"))?;
+    let mut record = s.store.session(id)?;
+    if record.status != SessionStatus::PendingApproval || record.shared_turn_from != Some(peer) {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "the pending shared message changed",
+        ));
+    }
+    if revoked_only && check_turn_access(s, &record).is_ok() {
+        return Ok(record);
+    }
+    record.status = SessionStatus::Idle;
+    record.pending_message = None;
+    let message = if revoked_only {
+        "shared continuation authorization was withdrawn"
+    } else {
+        "shared continuation rejected on this computer"
+    };
+    finish_record(
+        s,
+        &mut record,
+        SessionTurnOutcome {
+            status: SessionTurnStatus::Rejected,
+            final_text: None,
+            stop_reason: Some("rejected".into()),
+            error: None,
+        },
+        &[("status", json!({"status":"idle","message":message}))],
+    )?;
+    Ok(record)
+}
+
+pub(crate) fn reap_shared_pending(s: &AppState) {
+    if let Ok(pending) = s.store.pending_shared_sessions() {
+        for session in pending {
+            if let Some(peer) = session.shared_turn_from {
+                let _ = reject_shared_pending(s, session.session_id, peer, true);
+            }
+        }
+    }
+    if let Ok(pending) = s.store.pending_peer_sessions(s.instance.card.node_id) {
+        for session in pending {
+            if session.shared_turn_from.is_none() && check_turn_access(s, &session).is_err() {
+                let _ = close_session(
+                    s,
+                    session.session_id,
+                    "Agent or project access was withdrawn",
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn reap_native_pending(s: &AppState) {
+    let Ok(ids) = s.store.revoked_native_pending_sessions() else {
+        return;
+    };
+    for id in ids {
+        let Ok(record) = s.store.session(id) else {
+            continue;
+        };
+        if let Some(peer) = record.shared_turn_from {
+            let _ = reject_shared_pending(s, id, peer, true);
+        } else if record.status == SessionStatus::PendingApproval
+            && check_turn_access(s, &record).is_err()
+        {
+            let _ = close_session(
+                s,
+                id,
+                "origin Agent's delegation authorization was withdrawn",
+            );
+        }
     }
 }
 
@@ -2164,16 +2725,101 @@ fn running_children(s: &AppState, parent: Uuid) -> usize {
 /// A session a paired computer started may only run in a project that is
 /// still shared. Checked before every turn and every agent start.
 fn check_place(s: &AppState, record: &SessionRecord) -> hmesh_core::Result<()> {
-    if record.origin.root_node_id != s.instance.card.node_id
-        && let Some(cwd) = &record.cwd
-        && !projects::still_shared(s, cwd)
-    {
-        return Err(MeshError::new(
-            ErrorCode::PermissionDenied,
-            "this project is no longer shared with other computers",
-        ));
+    if record.origin.root_node_id == s.instance.card.node_id {
+        return Ok(());
+    }
+    let Some((_, root, AgentAccessMode::Use)) = s.store.agent_access_scope(
+        record.origin.root_node_id,
+        record.agent_id,
+        Some(&record.project_id),
+    )?
+    else {
+        return Err(crate::agent_access::denied());
+    };
+    let (_, config) = s.store.agent(record.agent_id)?;
+    if record.cwd.as_ref().unwrap_or(&config.project.root) != &root {
+        return Err(crate::agent_access::denied());
     }
     Ok(())
+}
+
+fn check_turn_access(s: &AppState, record: &SessionRecord) -> hmesh_core::Result<()> {
+    check_place(s, record)?;
+    if let Some(turn) = record
+        .active_turn_id
+        .or(s.store.native_child_turn(record.session_id)?)
+    {
+        check_native_turn(s, turn, record.agent_id, &record.project_id)?;
+    }
+    if record
+        .shared_turn_from
+        .is_some_and(|peer| !sharing::append_allowed(s, peer, record))
+    {
+        return Err(crate::agent_access::denied());
+    }
+    if record.shared_turn_from.is_some() || record.origin.root_node_id != record.node_id {
+        s.write_grant_epoch()?;
+        s.store.require_session_write_grant(record)?;
+    }
+    Ok(())
+}
+
+fn check_native_turn(
+    s: &AppState,
+    turn: Uuid,
+    agent: Uuid,
+    project: &str,
+) -> hmesh_core::Result<()> {
+    use hmesh_core::native_delegation::DelegationKind;
+    let mut target = (agent, project.to_owned());
+    let mut current = Some(turn);
+    while let Some(id) = current {
+        let Some(scope) = s.store.native_managed_turn(id)? else {
+            break;
+        };
+        if scope.revoked {
+            return Err(MeshError::new(
+                ErrorCode::PermissionDenied,
+                "origin Agent's delegation authorization was withdrawn",
+            ));
+        }
+        let actor = Actor {
+            node_id: scope.sender,
+            owner: scope.sender == s.card().node_id,
+        };
+        if s.task_decision(actor) == Decision::Denied {
+            return Err(crate::agent_access::denied());
+        }
+        s.store.require_native_turn_write_grant(id)?;
+        crate::agent_access::require_use(s, actor, target.0, &target.1)?;
+        crate::native_delegation::require_receiver(
+            s,
+            scope.sender,
+            scope.origin,
+            DelegationKind::Session,
+            target.0,
+            &target.1,
+        )?;
+        current = scope.parent;
+        if let Some(parent) = current {
+            let receipt = s.store.session_turn_by_id(parent)?;
+            let record = s.store.session(receipt.session_id)?;
+            if record.origin.node_id != scope.sender
+                && record.origin.root_node_id != scope.sender
+                && !sharing::append_allowed(s, scope.sender, &record)
+            {
+                return Err(crate::agent_access::denied());
+            }
+            target = (receipt.agent_id, receipt.project_id);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reap_running_native_children(s: &AppState) {
+    for (session, turn) in s.store.revoked_running_children().unwrap_or_default() {
+        let _ = cancel_turn(s, session, Some(turn), None);
+    }
 }
 
 /// Whether an earlier start already recorded the replayed history, e.g. when
@@ -2254,7 +2900,9 @@ fn open_here(
     message: Option<String>,
     config: BTreeMap<String, Value>,
     place: projects::Place,
+    tracked: Option<&turns::Admission<'_>>,
 ) -> hmesh_core::Result<SessionRecord> {
+    let epoch = s.write_grant_epoch()?;
     let (card, config_file) = s.store.agent(agent_id)?;
     if s.store.agent_retired(agent_id)? || card.availability == "disabled" {
         return Err(MeshError::new(
@@ -2290,12 +2938,19 @@ fn open_here(
             ));
         }
         // The same earlier session is continued once at a time.
-        if let Some(open) = s.store.sessions(1000)?.into_iter().find(|r| {
-            r.agent_id == agent_id
-                && r.status.is_open()
-                && r.agent_session_id.as_deref() == Some(resume.as_str())
+        let existing = s.store.sessions(1000)?;
+        for prior in existing.into_iter().filter(|r| {
+            r.agent_id == agent_id && r.agent_session_id.as_deref() == Some(resume.as_str())
         }) {
-            return Ok(open);
+            if prior.last_stop_reason.as_deref() == Some("native_handoff_pending") {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "the previous process release has not been confirmed",
+                ));
+            }
+            if prior.status.is_open() {
+                return Ok(prior);
+            }
         }
     }
     validate_config(&config)?;
@@ -2356,6 +3011,9 @@ fn open_here(
         last_final_text: None,
         last_error: None,
         pending_message: None,
+        shared_turn_from: None,
+        active_turn_id: None,
+        stop_requested: None,
         config_options: options,
         config_values: config,
         created_at: at,
@@ -2369,9 +3027,6 @@ fn open_here(
             record.title = clip(message.lines().next().unwrap_or("").trim(), 120).0;
         }
     }
-    s.store.create_session(&record)?;
-    crate::progress::session_saved(s, &record);
-    drop(continuing);
     let opened_by = match (&record.origin.kind, &record.origin.label) {
         (_, Some(label)) => format!("opened by {label}"),
         (OriginKind::Human, None) if record.origin.node_id == s.instance.card.node_id => {
@@ -2379,6 +3034,31 @@ fn open_here(
         }
         _ => "opened from a paired computer".into(),
     };
+    if let Some(tracked) = tracked {
+        let message = message.ok_or_else(|| MeshError::input("tracked turns require a message"))?;
+        let mut events = vec![(
+            "status",
+            json!({"status":record.status,"message":opened_by}),
+        )];
+        if !needs_approval {
+            record.status = SessionStatus::Running;
+            events[0].1["status"] = json!(record.status);
+            record.title = clip(message.lines().next().unwrap_or("").trim(), 120).0;
+            let from = json!({"node_id":record.origin.node_id});
+            events.push(message_event(&record, &message, from));
+        }
+        tracked.persist(s, &mut record, true, &events)?;
+        if !needs_approval {
+            let state = s.clone();
+            let turn = record.active_turn_id;
+            tokio::spawn(async move { run_turn(state, session_id, message, None, turn).await });
+        }
+        return Ok(record);
+    }
+    check_place(s, &record)?;
+    s.store.create_session_with_write_grant(&record, epoch)?;
+    crate::progress::session_saved(s, &record);
+    drop(continuing);
     record_event(
         s,
         session_id,
@@ -2405,13 +3085,29 @@ async fn continue_earlier(s: AppState, id: Uuid) {
     let Ok(record) = s.store.session(id) else {
         return;
     };
-    let error = match ensure_live(&s, &record).await {
-        Ok(_) => None,
-        Err(e) => Some(e.message),
+    let restoring = async {
+        check_turn_access(&s, &record)?;
+        let mut workspace = TurnWorkspace::new(&s, &record)?;
+        if let Some(record) = workspace.acquire(&s).await? {
+            match ensure_live_or_stopped(&s, &record, &workspace).await {
+                Some(Ok(_)) => workspace.quiescent(),
+                Some(Err(error)) => return Err(error),
+                None => {}
+            }
+        }
+        workspace.finish();
+        Result::<()>::Ok(())
     };
+    let error = restoring.await.err().map(|error| error.message);
+    if *s.shutdown.borrow() {
+        return;
+    }
     let _ = update_record(&s, id, |r| {
         if r.status == SessionStatus::Running {
             r.status = SessionStatus::Idle;
+        }
+        if r.stop_requested.take().is_some() {
+            r.last_stop_reason = Some("cancelled".into());
         }
         if let Some(error) = &error {
             r.last_error = Some(error.clone());
@@ -2435,7 +3131,11 @@ fn peer_client(s: &AppState, peer: Uuid) -> std::result::Result<Client, ApiError
 
 /// Open a session for this node's owner (a person, or an agent through
 /// `hmesh mcp --session`), here or on a paired node.
-pub async fn open(s: &AppState, body: OpenSession) -> std::result::Result<SessionRecord, ApiError> {
+async fn open(
+    s: &AppState,
+    body: OpenSession,
+    scope: Option<&mcp_access::Scope>,
+) -> std::result::Result<SessionRecord, ApiError> {
     let me = s.instance.card.node_id;
     let parent = match body.parent_session_id {
         Some(parent) => {
@@ -2445,10 +3145,10 @@ pub async fn open(s: &AppState, body: OpenSession) -> std::result::Result<Sessio
                     "the calling session does not exist on this computer",
                 )
             })?;
-            if !record.status.is_open() {
+            if !record.status.is_open() || record.stop_requested.is_some() {
                 return Err(err(
                     ErrorCode::PermissionDenied,
-                    "the calling session is closed",
+                    "the calling session is closed or stopping",
                 ));
             }
             if running_children(s, parent) >= MAX_RUNNING_CHILDREN {
@@ -2471,12 +3171,22 @@ pub async fn open(s: &AppState, body: OpenSession) -> std::result::Result<Sessio
                 "{} / {}",
                 s.instance.card.display_name, p.agent_name
             )),
-            p.origin.root_node_id,
+            p.shared_turn_from.unwrap_or(p.origin.root_node_id),
         ),
         None => (OriginKind::Human, vec![], None, me),
     };
+    if scope.is_some_and(|scope| scope.origin() != root) {
+        return Err(mcp_access::denied());
+    }
     let session_id = Uuid::new_v4();
     let target = body.peer_id.filter(|p| *p != me);
+    let parent_scope = scope
+        .map(|scope| scope.native_parent(s))
+        .transpose()?
+        .flatten();
+    if parent_scope.is_some() && target.is_some() {
+        return Err(mcp_access::denied());
+    }
     if let Some(project) = &body.project_id {
         hmesh_core::projects::validate_project_id(project)?;
     }
@@ -2532,20 +3242,60 @@ pub async fn open(s: &AppState, body: OpenSession) -> std::result::Result<Sessio
                     }
                 },
             };
-            let mut place =
-                projects::place(s, body.agent_id, body.project_id.as_deref(), root == me)?;
+            let mut place = projects::authorized_place(
+                s,
+                Actor {
+                    node_id: root,
+                    owner: root == me,
+                },
+                body.agent_id,
+                body.project_id.as_deref(),
+            )?;
             place.resume = body.resume;
             place.title = title.filter(|_| place.resume.is_some());
+            let digest;
+            let tracked = if let Some((parent, scope)) = parent_scope {
+                let project = match place.project_id.as_deref() {
+                    Some(project) => project.to_owned(),
+                    None => s.store.agent(body.agent_id)?.1.agent.project_id,
+                };
+                crate::native_delegation::require_receiver(
+                    s,
+                    scope.sender,
+                    scope.origin,
+                    hmesh_core::native_delegation::DelegationKind::Session,
+                    body.agent_id,
+                    &project,
+                )?;
+                digest = hmesh_security::sha256_hex(
+                    &serde_json::to_vec(&(body.agent_id, &project, &body.message))
+                        .map_err(crate::internal)?,
+                );
+                Some(turns::Admission::child(
+                    scope,
+                    parent,
+                    session_id,
+                    &digest,
+                    s.write_grant_epoch()?,
+                ))
+            } else {
+                None
+            };
             Ok(open_here(
                 s,
                 session_id,
                 body.agent_id,
                 origin,
-                approver,
+                if tracked.is_some() {
+                    Approver::Local
+                } else {
+                    approver
+                },
                 needs_approval,
                 body.message,
                 body.config,
                 place,
+                tracked.as_ref(),
             )?)
         }
         Some(peer) => {
@@ -2569,7 +3319,12 @@ pub async fn open(s: &AppState, body: OpenSession) -> std::result::Result<Sessio
                     "the paired computer returned a different session",
                 ));
             }
-            s.store.record_remote_session(peer, &record)?;
+            let title = request
+                .message
+                .as_deref()
+                .map_or("", |msg| msg.lines().next().unwrap_or("").trim());
+            s.store
+                .record_remote_session_with_title(peer, &record, &clip(title, 120).0)?;
             Ok(record)
         }
     }
@@ -2617,25 +3372,39 @@ async fn wait_events(
     }
 }
 
-/// Stop idle agent processes; restore sessions interrupted by a restart.
-pub async fn run(s: AppState, mut shutdown: watch::Receiver<bool>) {
-    if let Ok(sessions) = s.store.sessions(10_000) {
-        for record in sessions.into_iter().filter(|r| r.status.is_busy()) {
-            release_queued(&s, record.session_id);
-            let _ = set_status(&s, record.session_id, SessionStatus::Idle);
-            let _ = record_event(
-                &s,
-                record.session_id,
-                "error",
-                json!({"message":"the turn was interrupted because HarnessMesh restarted"}),
-            );
-        }
+/// Reconcile in-flight turns before the listener accepts new ones.
+pub fn recover(s: &AppState) -> hmesh_core::Result<()> {
+    s.store.recover_session_workspaces()?;
+    for mut record in s.store.sessions_in_flight()? {
+        release_queued(s, record.session_id);
+        let message = "the turn was interrupted because HarnessMesh restarted";
+        record.status = SessionStatus::Idle;
+        record.last_final_text = None;
+        record.last_stop_reason = Some("interrupted".into());
+        record.last_error = Some(message.into());
+        finish_record(
+            s,
+            &mut record,
+            SessionTurnOutcome {
+                status: SessionTurnStatus::Interrupted,
+                final_text: None,
+                stop_reason: Some("interrupted".into()),
+                error: Some(message.into()),
+            },
+            &[("error", json!({"message":message}))],
+        )?;
     }
+    Ok(())
+}
+
+/// Stop idle agent processes and clear revoked gated turns.
+pub async fn run(s: AppState, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
             changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break; } }
             _ = tick.tick() => {
+                reap_shared_pending(&s);
                 let idle: Vec<(Uuid, Arc<Live>)> = s.sessions.live.lock().map(|map| map.iter().map(|(k, v)| (*k, v.clone())).collect()).unwrap_or_default();
                 for (id, live) in idle {
                     let quiet = live.last_active.lock().map(|t| t.elapsed() >= Duration::from_secs(IDLE_PROCESS_SECONDS)).unwrap_or(false);
@@ -2672,20 +3441,26 @@ pub async fn run(s: AppState, mut shutdown: watch::Receiver<bool>) {
             }
         }
     }
-    let all: Vec<Arc<Live>> = s
+    let all: Vec<(Uuid, Arc<Live>)> = s
         .sessions
         .live
         .lock()
-        .map(|mut map| map.drain().map(|(_, v)| v).collect())
+        .map(|mut map| map.drain().collect())
         .unwrap_or_default();
-    for live in all {
-        live.conn.shutdown().await;
+    for (id, live) in all {
+        if live.conn.shutdown_confirmed().await
+            && let Ok(Some(lease)) = s.store.session_workspace_lease(id)
+            && lease.runtime_pid == Some(live.conn.pid())
+        {
+            let _ = s.store.finish_session_workspace(lease.lease_id, true);
+        }
     }
 }
 
 /// Close every session a revoked peer started here: the ones it opened and
 /// every session its agents' delegation chains opened on this computer.
 pub fn close_for_peer(s: &AppState, peer: Uuid) {
+    reap_shared_pending(s);
     for record in s.store.sessions(10_000).unwrap_or_default() {
         if (record.origin.node_id == peer || record.origin.root_node_id == peer)
             && record.status.is_open()
@@ -2697,6 +3472,14 @@ pub fn close_for_peer(s: &AppState, peer: Uuid) {
         if owner == peer && record.status.is_open() {
             record.status = SessionStatus::Closed;
             let _ = s.store.record_remote_session(peer, &record);
+        }
+    }
+}
+
+pub(super) fn close_for_detached_agent(s: &AppState, agent: Uuid) {
+    for record in s.store.sessions(10_000).unwrap_or_default() {
+        if record.agent_id == agent && record.status.is_open() {
+            let _ = close_session(s, record.session_id, "Agent was detached");
         }
     }
 }
@@ -2748,17 +3531,57 @@ async fn owner_open(
     headers: HeaderMap,
     Json(body): Json<OpenSession>,
 ) -> ApiResult<SessionRecord> {
-    s.owner(&headers, &c)?;
-    Ok(Json(open(&s, body).await?))
+    let scope = mcp_access::access(&s, &headers, &c)?;
+    if let Some(scope) = &scope
+        && (body.parent_session_id != Some(scope.parent())
+            || !body.config.is_empty()
+            || body.resume.is_some()
+            || body.title.is_some()
+            || body.message.is_none())
+    {
+        return Err(mcp_access::denied());
+    }
+    let target = body.peer_id.filter(|id| *id != s.instance.card.node_id);
+    let record = open(&s, body, scope.as_ref()).await?;
+    if let (Some(scope), Some(peer)) = (&scope, target) {
+        s.sessions
+            .add_delegation(scope.parent(), peer, record.session_id);
+    }
+    Ok(Json(project_mcp_child(scope.as_ref(), record)))
 }
-/// This computer's copy of a session it opened elsewhere.
-fn remote_record(s: &AppState, id: Uuid) -> Option<SessionRecord> {
-    s.store
-        .remote_sessions(10_000)
-        .ok()?
-        .into_iter()
-        .find(|(_, record)| record.session_id == id)
-        .map(|(_, record)| record)
+
+fn project_mcp_child(
+    scope: Option<&mcp_access::Scope>,
+    mut record: SessionRecord,
+) -> SessionRecord {
+    if scope.is_some() {
+        record = record.for_peer();
+        record.agent_session_id = None;
+        record.pending_message = None;
+        record.config_values.clear();
+        record.config_options.clear();
+    }
+    record
+}
+
+fn scoped_child_peer(
+    s: &AppState,
+    scope: Option<&mcp_access::Scope>,
+    id: Uuid,
+) -> std::result::Result<Option<Uuid>, ApiError> {
+    match scope {
+        Some(scope) => scope.child_peer(s, id),
+        None => Ok(s.store.remote_session_peer(id)?),
+    }
+}
+/// Older Daemons wrote an artificial Closed record after two missed polls.
+/// Reconfirm these records with the executor after upgrading.
+fn closed_on_executor(record: &SessionRecord) -> bool {
+    record.status == SessionStatus::Closed
+        && record.last_error.as_deref()
+            != Some(
+                "lost contact with the computer running this session; the work there may still be running",
+            )
 }
 
 async fn owner_get(
@@ -2767,20 +3590,20 @@ async fn owner_get(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<SessionRecord> {
-    s.owner(&headers, &c)?;
-    if let Some(peer) = s.store.remote_session_peer(id)? {
-        if let Some(local) = remote_record(&s, id)
-            && local.status == SessionStatus::Closed
-        {
-            return Ok(Json(local));
-        }
+    let scope = mcp_access::access(&s, &headers, &c)?;
+    let record = if let Some(peer) = scoped_child_peer(&s, scope.as_ref(), id)? {
         let record: SessionRecord = peer_client(&s, peer)?
             .get(&format!("/hmesh/v1/sessions/{id}"))
             .await?;
         mirror(&s, peer, id, &record)?;
-        return Ok(Json(record));
+        record
+    } else {
+        s.store.session(id)?
+    };
+    if let Some(scope) = &scope {
+        scope.child_peer(&s, id)?;
     }
-    Ok(Json(s.store.session(id)?))
+    Ok(Json(project_mcp_child(scope.as_ref(), record)))
 }
 async fn owner_events(
     State(s): State<AppState>,
@@ -2789,20 +3612,8 @@ async fn owner_events(
     Path(id): Path<Uuid>,
     Query(q): Query<EventQuery>,
 ) -> ApiResult<SessionEventPage> {
-    s.owner(&headers, &c)?;
-    if let Some(peer) = s.store.remote_session_peer(id)? {
-        if let Some(local) = remote_record(&s, id)
-            && local.status == SessionStatus::Closed
-        {
-            let mut events = s.store.session_events(id, q.after, MAX_PAGE_EVENTS)?;
-            fit_page(&mut events);
-            let next = events.last().map_or(q.after, |e| e.seq);
-            return Ok(Json(SessionEventPage {
-                session: local,
-                events,
-                next,
-            }));
-        }
+    let scope = mcp_access::access(&s, &headers, &c)?;
+    let mut page = if let Some(peer) = scoped_child_peer(&s, scope.as_ref(), id)? {
         let page: SessionEventPage = peer_client(&s, peer)?
             .get(&format!(
                 "/hmesh/v1/sessions/{id}/events?after={}&wait={}&status_only={}",
@@ -2812,11 +3623,15 @@ async fn owner_events(
             ))
             .await?;
         mirror(&s, peer, id, &page.session)?;
-        return Ok(Json(page));
+        page
+    } else {
+        wait_events(&s, id, q.after, q.wait, q.status_only).await?
+    };
+    if let Some(scope) = &scope {
+        scope.child_peer(&s, id)?;
     }
-    Ok(Json(
-        wait_events(&s, id, q.after, q.wait, q.status_only).await?,
-    ))
+    page.session = project_mcp_child(scope.as_ref(), page.session);
+    Ok(Json(page))
 }
 /// Keep the local copy of a session on a paired computer, refusing an answer
 /// about a different session.
@@ -2854,7 +3669,11 @@ async fn refresh_remote(s: &AppState) {
     let rows = s.store.remote_sessions(10_000).unwrap_or_default();
     let open: Vec<(Uuid, SessionRecord)> = rows
         .into_iter()
-        .filter(|(_, r)| r.status.is_busy() || r.status == SessionStatus::PendingApproval)
+        .filter(|(_, r)| {
+            r.status.is_busy()
+                || r.status == SessionStatus::PendingApproval
+                || (r.status == SessionStatus::Closed && !closed_on_executor(r))
+        })
         .take(50)
         .collect();
     let mut checks = tokio::task::JoinSet::new();
@@ -2873,7 +3692,6 @@ async fn refresh_remote(s: &AppState) {
             };
             match fetched {
                 Some(Ok(fresh)) => {
-                    s.sessions.clear_remote_miss(id);
                     let _ = mirror(&s, peer, id, &fresh);
                 }
                 // That computer no longer lets this one use the session (or
@@ -2885,32 +3703,17 @@ async fn refresh_remote(s: &AppState) {
                     ) =>
                 {
                     record.status = SessionStatus::Closed;
+                    record.last_error =
+                        Some("the executor no longer authorizes this session".into());
                     let _ = s.store.record_remote_session(peer, &record);
                 }
                 None if s.store.peer(peer).is_ok_and(|p| p.status != "trusted") => {
                     record.status = SessionStatus::Closed;
+                    record.last_error = Some("pairing was revoked".into());
                     let _ = s.store.record_remote_session(peer, &record);
                 }
-                _ => {
-                    // The peer is away. Its session may still be running
-                    // there, but this copy must not stay busy forever: after
-                    // two refresh rounds close it with an explanation, so a
-                    // parent waiting on it gets an answer instead of hanging.
-                    if s.sessions.note_remote_miss(id) >= 2 {
-                        record.status = SessionStatus::Closed;
-                        record.last_error = Some(
-                            "lost contact with the computer running this session; the work there may still be running"
-                                .into(),
-                        );
-                        let _ = s.store.record_remote_session(peer, &record);
-                        let _ = record_event(
-                            &s,
-                            id,
-                            "error",
-                            json!({"message":"lost contact with the computer running this session; the work there may still be running"}),
-                        );
-                    }
-                }
+                // A failed poll does not establish whether the remote turn ended.
+                _ => {}
             }
         });
     }
@@ -2923,12 +3726,14 @@ async fn owner_prompt(
     Path(id): Path<Uuid>,
     Json(body): Json<PromptSession>,
 ) -> ApiResult<SessionRecord> {
-    s.owner(&headers, &c)?;
-    if let Some(peer) = s.store.remote_session_peer(id)? {
-        return Ok(Json(remote_post(&s, peer, id, "prompt", &body).await?));
-    }
-    let from = json!({"node_id":s.instance.card.node_id,"label":null});
-    Ok(Json(begin_turn(&s, id, &body.message, from)?))
+    let scope = mcp_access::access(&s, &headers, &c)?;
+    let record = if let Some(peer) = scoped_child_peer(&s, scope.as_ref(), id)? {
+        remote_post(&s, peer, id, "prompt", &body).await?
+    } else {
+        let from = json!({"node_id":s.instance.card.node_id,"label":null});
+        begin_turn(&s, id, &body.message, from)?
+    };
+    Ok(Json(project_mcp_child(scope.as_ref(), record)))
 }
 async fn owner_permission(
     State(s): State<AppState>,
@@ -2957,11 +3762,13 @@ async fn owner_cancel(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<SessionRecord> {
-    s.owner(&headers, &c)?;
-    if let Some(peer) = s.store.remote_session_peer(id)? {
-        return Ok(Json(remote_post(&s, peer, id, "cancel", &json!({})).await?));
-    }
-    Ok(Json(cancel(&s, id)?))
+    let scope = mcp_access::access(&s, &headers, &c)?;
+    let record = if let Some(peer) = scoped_child_peer(&s, scope.as_ref(), id)? {
+        remote_post(&s, peer, id, "cancel", &json!({})).await?
+    } else {
+        cancel(&s, id)?
+    };
+    Ok(Json(project_mcp_child(scope.as_ref(), record)))
 }
 async fn owner_close(
     State(s): State<AppState>,
@@ -2969,11 +3776,100 @@ async fn owner_close(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<SessionRecord> {
+    let scope = mcp_access::access(&s, &headers, &c)?;
+    let record = if let Some(peer) = scoped_child_peer(&s, scope.as_ref(), id)? {
+        remote_post(&s, peer, id, "close", &json!({})).await?
+    } else {
+        close_session(
+            &s,
+            id,
+            if scope.is_some() {
+                "closed by its calling session"
+            } else {
+                "closed by its owner"
+            },
+        )?
+    };
+    Ok(Json(project_mcp_child(scope.as_ref(), record)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeHandback {
+    #[serde(default)]
+    confirm_process_stopped: bool,
+}
+
+async fn owner_native_handback(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<NativeHandback>,
+) -> ApiResult<Value> {
     s.owner(&headers, &c)?;
-    if let Some(peer) = s.store.remote_session_peer(id)? {
-        return Ok(Json(remote_post(&s, peer, id, "close", &json!({})).await?));
+    let (native_id, live) = {
+        let _guard = s.sessions.starting.lock().map_err(crate::internal)?;
+        let mut record = s.store.session(id)?;
+        let native_id = record
+            .agent_session_id
+            .clone()
+            .filter(|_| record.origin.node_id == s.card().node_id)
+            .ok_or_else(|| {
+                MeshError::input("only a local owner's native conversation can be handed back")
+            })?;
+        let live = s.sessions.live(id);
+        if record.status != SessionStatus::Idle && record.status != SessionStatus::Closed {
+            return Err(err(
+                ErrorCode::TaskConflict,
+                "wait for the current turn to end or stop it before handback",
+            ));
+        }
+        if s.store
+            .session_workspace_leases()?
+            .iter()
+            .any(|lease| lease.session_id == id)
+        {
+            return Err(err(
+                ErrorCode::TaskConflict,
+                "workspace release has not been confirmed",
+            ));
+        }
+        if record.status == SessionStatus::Closed
+            && record.last_stop_reason.as_deref() != Some("native_handoff_released")
+            && !body.confirm_process_stopped
+        {
+            return Err(err(
+                ErrorCode::TaskConflict,
+                "the old process has not been confirmed stopped",
+            ));
+        }
+        record.status = SessionStatus::Closed;
+        record.last_stop_reason = Some("native_handoff_pending".into());
+        save(&s, &mut record)?;
+        (native_id, live)
+    };
+    if let Some(live) = live
+        && !discard(&s, id, &live).await
+    {
+        return Err(err(
+            ErrorCode::TaskConflict,
+            "the old process has not been confirmed stopped",
+        ));
     }
-    Ok(Json(close_session(&s, id, "closed by its owner")?))
+    cancel_delegations(&s, id);
+    update_record(&s, id, |record| {
+        record.last_stop_reason = Some("native_handoff_released".into())
+    })?;
+    record_event(
+        &s,
+        id,
+        "status",
+        json!({"status":"closed","phase":"native_handoff_released"}),
+    )?;
+    Ok(Json(
+        json!({"session_id":id,"agent_session_id":native_id,"released":true}),
+    ))
 }
 async fn owner_approve(
     State(s): State<AppState>,
@@ -2997,6 +3893,9 @@ async fn owner_reject(
             ErrorCode::TaskConflict,
             "the session is not waiting for approval",
         ));
+    }
+    if let Some(peer) = record.shared_turn_from {
+        return Ok(Json(reject_shared_pending(&s, id, peer, false)?));
     }
     Ok(Json(close_session(&s, id, "rejected on this computer")?))
 }
@@ -3165,14 +4064,23 @@ fn peer_session(
     actor: Actor,
     id: Uuid,
 ) -> std::result::Result<SessionRecord, ApiError> {
-    let record = s.store.session(id)?;
-    if actor.owner || record.origin.node_id == actor.node_id {
+    let forbidden = || {
+        err(
+            ErrorCode::PermissionDenied,
+            "this session is not available to the current computer",
+        )
+    };
+    let record = s.store.session(id).map_err(|error| {
+        if !actor.owner && error.code == ErrorCode::TaskUnknown {
+            forbidden()
+        } else {
+            error.into()
+        }
+    })?;
+    if actor.owner || (record.origin.node_id == actor.node_id && check_place(s, &record).is_ok()) {
         Ok(record)
     } else {
-        Err(err(
-            ErrorCode::PermissionDenied,
-            "only the computer that opened this session may use it",
-        ))
+        Err(forbidden())
     }
 }
 async fn peer_open(
@@ -3182,6 +4090,7 @@ async fn peer_open(
     Json(body): Json<PeerOpenSession>,
 ) -> ApiResult<SessionRecord> {
     let actor = s.actor(&headers, &c)?;
+    crate::native_delegation::require_legacy_allowed(&s, actor, body.agent_id)?;
     let decision = s.task_decision(actor);
     if decision == Decision::Denied {
         return Err(err(
@@ -3202,7 +4111,7 @@ async fn peer_open(
         chain: body.chain,
         root_node_id: actor.node_id,
     };
-    let place = projects::place(&s, body.agent_id, body.project_id.as_deref(), actor.owner)?;
+    let place = projects::authorized_place(&s, actor, body.agent_id, body.project_id.as_deref())?;
     Ok(Json(
         open_here(
             &s,
@@ -3214,6 +4123,7 @@ async fn peer_open(
             body.message,
             body.config,
             place,
+            None,
         )?
         .for_peer(),
     ))
@@ -3237,7 +4147,7 @@ async fn peer_events(
     let actor = s.actor(&headers, &c)?;
     peer_session(&s, actor, id)?;
     let mut page = wait_events(&s, id, q.after, q.wait, q.status_only).await?;
-    page.session = page.session.for_peer();
+    page.session = peer_session(&s, actor, id)?.for_peer();
     Ok(Json(page))
 }
 async fn peer_prompt(
@@ -3249,6 +4159,7 @@ async fn peer_prompt(
 ) -> ApiResult<SessionRecord> {
     let actor = s.actor(&headers, &c)?;
     let record = peer_session(&s, actor, id)?;
+    crate::native_delegation::require_legacy_allowed(&s, actor, record.agent_id)?;
     let from = json!({"node_id":actor.node_id,"label":record.origin.label});
     Ok(Json(begin_turn(&s, id, &body.message, from)?.for_peer()))
 }
@@ -3261,7 +4172,7 @@ async fn peer_permission(
 ) -> ApiResult<SessionRecord> {
     let actor = s.actor(&headers, &c)?;
     let record = peer_session(&s, actor, id)?;
-    if record.approver != Approver::Origin {
+    if record.approver != Approver::Origin || record.shared_turn_from.is_some() {
         return Err(err(
             ErrorCode::PermissionDenied,
             "permission requests in this session are answered on the agent's computer",
@@ -3277,7 +4188,7 @@ async fn peer_cancel(
 ) -> ApiResult<SessionRecord> {
     let actor = s.actor(&headers, &c)?;
     peer_session(&s, actor, id)?;
-    Ok(Json(cancel(&s, id)?.for_peer()))
+    Ok(Json(cancel_turn(&s, id, None, Some(actor))?.for_peer()))
 }
 async fn peer_close(
     State(s): State<AppState>,
@@ -3312,8 +4223,11 @@ async fn peer_config(
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(turns::routes())
         .merge(projects::routes())
         .merge(commands::routes())
+        .merge(sharing::routes())
+        .route("/local/mcp/context", get(mcp_access::context))
         .route("/local/sessions", get(list).post(owner_open))
         .route("/local/sessions/{id}", get(owner_get))
         .route("/local/sessions/{id}/events", get(owner_events))
@@ -3325,6 +4239,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/local/sessions/{id}/cancel", post(owner_cancel))
         .route("/local/sessions/{id}/close", post(owner_close))
+        .route(
+            "/local/sessions/{id}/native-handback",
+            post(owner_native_handback),
+        )
         .route("/local/sessions/{id}/approve", post(owner_approve))
         .route("/local/sessions/{id}/reject", post(owner_reject))
         .route("/local/sessions/{id}/config", post(owner_config))
@@ -3352,7 +4270,7 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use super::{chosen_outcome, is_retry_notice, is_startup_banner};
+    use super::{chosen_outcome, is_retry_notice, is_startup_banner, turn_usage};
     use hmesh_core::ErrorCode;
     use serde_json::{Value, json};
 
@@ -3430,5 +4348,33 @@ mod tests {
         ));
         assert!(!is_retry_notice("Retry finished, resuming. 好的"));
         assert!(!is_retry_notice("答案是 4"));
+    }
+
+    #[test]
+    fn turn_usage_keeps_only_reported_and_consistent_cache_scope() {
+        let cases = [
+            (json!({"inputTokens":10,"cachedReadTokens":5}), None),
+            (
+                json!({"inputTokens":10,"cachedReadTokens":5,"inputIncludesCachedRead":true}),
+                Some(true),
+            ),
+            (
+                json!({"inputTokens":10,"cachedReadTokens":15,"inputIncludesCachedRead":false}),
+                Some(false),
+            ),
+            (
+                json!({"inputTokens":10,"cachedReadTokens":15,"inputIncludesCachedRead":true}),
+                None,
+            ),
+        ];
+        for (report, expected) in cases {
+            let usage = turn_usage(None, false, Some(&report)).unwrap();
+            assert_eq!(
+                usage
+                    .pointer("/turn/input_includes_cached_read")
+                    .and_then(Value::as_bool),
+                expected
+            );
+        }
     }
 }

@@ -1,3 +1,4 @@
+import {openPanelAdvanced,openPanelTaskHistory} from './acceptance/common.mjs';
 // Real headless browser and two disposable loopback TLS Nodes. Explicit fixture only.
 // Never reads a personal Harness configuration, connects to Tailnet or calls a model.
 import { spawn, spawnSync } from 'node:child_process';
@@ -84,8 +85,7 @@ async function preflight(page, expectedReady) {
 }
 
 async function openFromList(page, id) {
-  await page.locator('[data-view="inbox"]').click();
-  await page.locator('[data-work-area="tasks"]').click();
+  await openPanelTaskHistory(page);
   await page.locator('[data-filter="all"]').click();
   await page.locator('#refresh').click();
   const row = page.locator(`#task-list tr[data-task-id="${id}"]`);
@@ -112,8 +112,15 @@ try {
   const pairing = origin.mesh.call(['pair', 'request', '--peer', worker.card.endpoint, '--expect-fingerprint', worker.card.fingerprint]);
   worker.mesh.call(['pair', 'approve', pairing.request_id, '--expect-fingerprint', origin.card.fingerprint]);
   origin.mesh.call(['pair', 'approve', pairing.request_id, '--expect-fingerprint', worker.card.fingerprint]);
+  worker.mesh.call(['peers', 'agent-access', origin.card.node_id, '--agent', agent.agent_id, '--project', 'ux-project', 'use']);
   const policy = join(root, 'worker-policy.toml');
-  writeFileSync(policy, ['[default]', 'action="deny"', '[peers]', 'default="confirm"', '[[grant]]', `peer="${origin.card.node_id}"`, `agent="${agent.agent_id}"`, 'project="ux-project"', 'actions=["agent.read","task.submit"]', 'require_approval=true', ''].join('\n'));
+  writeFileSync(policy, [
+    '[default]', 'action="deny"', '[peers]', 'default="confirm"',
+    '[[grant]]', `peer="${origin.card.node_id}"`, `agent="${agent.agent_id}"`,
+    'project="ux-project"', 'actions=["agent.read","task.submit"]', 'require_approval=true',
+    '[[artifact_exports]]', `peer="${origin.card.node_id}"`, `agent="${agent.agent_id}"`,
+    'project="ux-project"', 'paths=["out/health.json"]', '',
+  ].join('\n'));
   worker.mesh.call(['policy', '--file', policy]);
   // --allow-model reaches only this explicitly registered test double, never a real Harness.
   const probe = worker.mesh.call(['agent', 'verify', agent.agent_id, '--allow-model', '--prompt', 'fixture:create']);
@@ -137,7 +144,7 @@ try {
   const runtime = await panelApi(page, '/runtime');
   assert(runtime.mode === 'full' && runtime.capabilities.task_workflow && runtime.capabilities.task_preflight && runtime.capabilities.development_workflows, 'Current daemon capabilities were not detected');
   assert(runtime.cli_version && Number.isInteger(runtime.cli_schema_version) && runtime.daemon.running, 'Runtime version information missing');
-  await page.locator('[data-view="settings"]').click();
+  await openPanelAdvanced(page,'settings');
   await page.locator('#runtime-summary').filter({ hasText: runtime.cli_version }).waitFor();
   pass(stage);
 
@@ -145,8 +152,7 @@ try {
   const before = counts(origin, worker);
   let taskPosts = 0;
   page.on('request', request => { if (new URL(request.url()).pathname === '/api/tasks' && request.method() === 'POST') taskPosts++; });
-  await page.locator('[data-view="inbox"]').click();
-  await page.locator('[data-work-area="tasks"]').click();
+  await openPanelAdvanced(page,'legacy-tasks');
   await page.locator('#new-task').click();
   await page.locator('#compose-peer').selectOption(worker.card.node_id);
   await page.waitForFunction(id => document.querySelector('#compose-agent').value === id && !document.querySelector('#compose-agent').disabled, agent.agent_id);
@@ -216,15 +222,14 @@ try {
   pass(stage);
 
   stage = 'receiver-inbox-and-approval-preflight';
-  // The start page (sessions) counts pending approvals in the navigation; the banner is on the other pages.
+  // The start page counts pending approvals in the navigation.
   await owner.locator('#nav-inbox-count').filter({ hasText: '1' }).waitFor();
   await owner.locator('[data-view="inbox"]').click();
-  await owner.locator('[data-work-area="tasks"]').click();
   await owner.locator('#refresh').click();
   await owner.locator('#approval-inbox').getByRole('button', { name: /审阅本机待审批.*1/ }).waitFor();
   assert(await owner.locator('#nav-inbox-count').innerText() === '1', 'Receiver did not count its own pending task');
   await owner.locator('#approval-inbox').getByRole('button', { name: /审阅本机待审批/ }).click();
-  await owner.locator(`#task-list tr[data-task-id="${id}"] .task-title`).click();
+  await owner.locator(`#inbox-items [data-key="task:${id}"]`).getByRole('button',{name:'查看任务与验收'}).click();
   await owner.locator('#task-preflight[data-ready="true"]').waitFor();
   worker.mesh.call(['agent', 'artifacts', agent.agent_id, '--path', 'out/other.json']);
   await owner.locator('#task-approve').click();
@@ -244,8 +249,7 @@ try {
 
   stage = 'execution-success-is-not-artifact-acceptance';
   await page.locator('[data-close="task-dialog"]').click();
-  await page.locator('[data-view="inbox"]').click();
-  await page.locator('[data-work-area="tasks"]').click();
+  await openPanelTaskHistory(page);
   await page.locator('#refresh').click();
   const taskRow = page.locator(`#task-list tr[data-task-id="${id}"]`);
   await taskRow.locator('.acceptance-state').filter({ hasText: '待验收' }).waitFor();
@@ -271,12 +275,12 @@ try {
   // toolbar button that would itself move focus away from the active textarea.
   await page.evaluate(() => readDetail(state.detailVersion));
   await page.locator('#task-read-error').waitFor();
-  assert(interrupted && await expectedInput.inputValue() === unsentValue, 'A failed detail read discarded the unsent verification draft');
-  assert(await originalInput.evaluate(node => node.isConnected && node === document.activeElement), 'A failed detail read replaced the active input or stole focus');
+  assert(interrupted && await expectedInput.count() === 0, 'A failed detail read left a protected artifact form visible');
+  assert(!await originalInput.evaluate(node => node.isConnected), 'A failed detail read kept the protected form attached');
   await page.unroute(taskDetailsUrl, interruptOneRead);
   await page.evaluate(() => readDetail(state.detailVersion));
   await page.locator('#task-read-error').waitFor({ state: 'hidden' });
-  assert(await expectedInput.inputValue() === unsentValue && await originalInput.evaluate(node => node.isConnected && node === document.activeElement), 'Successful read recovery discarded the active draft or focus');
+  assert(await expectedInput.inputValue() === unsentValue && await expectedInput.evaluate(node => node === document.activeElement), 'Successful read recovery discarded the active draft or focus');
   await originalInput.dispose();
   pass(stage);
 
@@ -339,10 +343,9 @@ try {
   await legacy.locator('#runtime-summary').filter({ hasText: '只读' }).waitFor();
   await legacy.locator('#local-name').filter({ hasText: 'ux-origin' }).waitFor({state:'attached'});
   assert(await legacy.locator('#new-task').isDisabled() || await legacy.locator('#new-task').isHidden(), 'Legacy read-only mode exposed task creation');
-  await legacy.locator('[data-view="inbox"]').click();
-  await legacy.locator('[data-work-area="tasks"]').click();
+  await openPanelTaskHistory(legacy);
   assert(await legacy.locator('#development-view').isHidden() && await legacy.locator('#create-pipeline').isHidden(), 'Legacy mode exposed unsupported development actions');
-  await legacy.locator('[data-view="settings"]').click();
+  await openPanelAdvanced(legacy,'settings');
   assert(await legacy.locator('#operations-view').isHidden() && await legacy.locator('#services-view').isVisible(), 'Legacy settings showed unsupported diagnostics or lost services');
   assert(await legacy.locator('#stop-panel').isEnabled(), 'Read-only mode disabled closing the owned panel');
   await legacy.setViewportSize({ width: 390, height: 844 });

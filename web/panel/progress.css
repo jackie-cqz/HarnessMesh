@@ -42,3 +42,20 @@
 .progress-row-actions{flex-shrink:0}
 .progress-foot{margin-top:4px}
 @media(max-width:700px){.progress-row{flex-direction:column;padding:12px 14px;gap:10px}.progress-filters button{padding:7px 9px}.progress-row .button{max-width:100%}}
+
+body:not([data-panel-view="sessions"]) #sidebar-directory { display: none; }
+.legacy-sessions-link { color: var(--muted); }
+.progress-reply { margin: .4rem 0 .55rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+.progress-row[data-stale="true"] .progress-meta { opacity: .8; }
+.progress-usage { display: flex; flex-wrap: wrap; gap: .25rem .7rem; margin: .35rem 0 0; }
+.agent-report-heading{display:flex;align-items:center;gap:10px;margin:0 0 16px}
+.agent-report-heading .product-icon{flex-shrink:0}
+.agent-report-heading h2{margin:0;font-size:17px;font-weight:600;overflow-wrap:anywhere}
+.agent-report-heading .form-note{margin:3px 0 0}
+
+@media (max-width: 700px) {
+  body:not([data-panel-view="sessions"]) #sidebar-toggle { display: none; }
+  .sidebar-bottom { display: flex; padding: 0; border: 0; margin: 4px 0 0; }
+  .sidebar-bottom .local-scope { display: none; }
+  #sidebar-agent-list { max-height: 150px; }
+}
