@@ -87,7 +87,14 @@ fn legacy_non_git_project_stays_shared_and_optional_observation_does_not_fail() 
     assert!(!git_version::inspect(&config, None).available);
     let prepared = workspace::prepare(&store, &task, &config, &temp.path().join("run")).unwrap();
     assert_eq!(prepared.project.root, config.project.root);
-    assert!(store.workspace(task.task_id).unwrap().is_none());
+    assert_eq!(
+        store.workspace(task.task_id).unwrap(),
+        Some(json!({
+            "task_id": task.task_id,
+            "attempt_id": task.last_attempt_id,
+            "state": "shared",
+        }))
+    );
 }
 
 #[test]
