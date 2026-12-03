@@ -319,6 +319,7 @@ function workflowDetail(task,response){
  if(!canWrite()){box.append(el('p','form-note muted','当前面板只读。已有核验证据仍可查看；升级前不发送新的核验操作。'));return box;}
  const form=el('form','verify-form'),label=el('label','form-label','已授权工件'),select=el('select');select.name='artifact';select.setAttribute('aria-label','已授权工件');for(const path of paths)option(select,path,path);label.append(select);
  const expectedLabel=el('label','form-label','预期 JSON 字段'),expected=el('textarea');expected.rows=4;expected.value=contract?JSON.stringify(contract.expected,null,2):'{"status":"ok"}';expected.setAttribute('aria-label','预期 JSON');expectedLabel.append(expected);const submit=el('button','button','核验工件');submit.type='submit';const message=el('p','form-note muted');
+ expected.addEventListener('input',()=>{expected.dataset.edited='true';});
  if(contract&&paths.includes(contract.artifact)){select.value=contract.artifact;expected.readOnly=true;select.addEventListener('change',()=>{expected.readOnly=select.value===contract.artifact;if(expected.readOnly)expected.value=JSON.stringify(contract.expected,null,2);});}
  form.append(label,expectedLabel,el('p','form-note muted',response.artifacts?.data?.source==='completion-snapshot'?'检查完成时保存的工件快照，不调用模型。执行与核验分别记录。':'历史任务：读取当前授权文件，不是完成时快照。不调用模型。'),message,submit);box.append(form);
  form.addEventListener('submit',async event=>{

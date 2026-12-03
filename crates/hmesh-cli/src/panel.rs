@@ -47,6 +47,7 @@ const KNOWN_FEATURES: &[&str] = &[
     "agent-projects-v1",
     "agent-project-access-v1",
     "progress-v1",
+    "native-panel-controls-v1",
     recent_requests::FEATURE,
     crate::artifact_download::FEATURE,
     hmesh_core::agent_inventory::FEATURE,
@@ -249,6 +250,11 @@ pub async fn run(
             }),
         )
         .route("/api/runtime", get(runtime))
+        .route("/api/startup", get(read_startup).post(save_startup))
+        .route(
+            "/api/peers/{id}/session-shares",
+            get(read_session_shares).post(save_session_share),
+        )
         .route("/api/overview", get(overview))
         .route("/api/panel/stop", post(stop_panel))
         .route("/api/tasks", post(create_task))
@@ -263,6 +269,10 @@ pub async fn run(
         .route("/api/requests/{id}/recover", post(recover))
         .route("/api/recent-requests", get(recent_request_page))
         .route("/api/recent-requests/{id}", get(recent_request_detail))
+        .route(
+            "/api/recent-requests/{id}/cancel-session",
+            post(cancel_origin_session),
+        )
         .route(
             "/api/recent-requests/{id}/artifacts",
             get(request_artifacts).post(save_request_artifact),
@@ -405,6 +415,22 @@ pub async fn run(
         .route("/api/native/profiles", get(read_native_profiles))
         .route("/api/native/profiles/{id}", post(save_native_profile))
         .route(
+            "/api/native/receivers/{id}",
+            get(read_native_receiver).post(save_native_receiver),
+        )
+        .route(
+            "/api/native/discovery/{id}",
+            get(read_native_discovery).post(save_native_discovery),
+        )
+        .route(
+            "/api/agents/{id}/session-default",
+            post(save_session_default),
+        )
+        .route(
+            "/api/peers/{id}/capabilities",
+            get(inspect_peer_capabilities),
+        )
+        .route(
             "/api/agents/install",
             get(installable_agents).post(install_agent),
         )
@@ -425,6 +451,14 @@ pub async fn run(
         .route("/api/sessions", get(sessions).post(open_session))
         .route("/api/sessions/summary", get(session_summary))
         .route("/api/progress", get(progress))
+        .route(
+            "/api/progress/sessions/{id}/receipt",
+            get(progress_execution_receipt),
+        )
+        .route(
+            "/api/progress/sessions/{id}/cancel",
+            post(cancel_progress_execution),
+        )
         .route("/api/sessions/{id}/events", get(session_events))
         .route("/api/sessions/{id}/prompt", post(session_prompt))
         .route("/api/sessions/{id}/config", post(session_config))
@@ -1333,6 +1367,154 @@ async fn save_native_profile(
     )
 }
 
+async fn read_native_receiver(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(s.client.get(&format!("/local/native/receivers/{id}")).await)
+}
+
+async fn save_native_receiver(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/native/receivers/{id}"), &body)
+            .await,
+    )
+}
+
+async fn read_native_discovery(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/native/discovery/{id}/settings"))
+            .await,
+    )
+}
+
+async fn save_native_discovery(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/native/discovery/{id}"), &body)
+            .await,
+    )
+}
+
+async fn save_session_default(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/agents/{id}/session-default"), &body)
+            .await,
+    )
+}
+
+async fn inspect_peer_capabilities(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/peers/{id}/capabilities"))
+            .await,
+    )
+}
+
+async fn read_session_shares(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/peers/{id}/session-shares"))
+            .await,
+    )
+}
+
+async fn save_session_share(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<hmesh_core::sessions::SessionShare>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/peers/{id}/session-shares"), &body)
+            .await,
+    )
+}
+
+fn panel_setup_record(dir: &std::path::Path) -> anyhow::Result<Value> {
+    let path = dir.join("setup.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn panel_startup_status(dir: &std::path::Path) -> anyhow::Result<Value> {
+    let record = panel_setup_record(dir)?;
+    let login_supported = cfg!(any(target_os = "macos", target_os = "windows"));
+    let login = if login_supported {
+        crate::startup::execute(dir, &crate::StartupCommand::Status)?
+    } else {
+        json!({"installed":false})
+    };
+    Ok(
+        json!({"on_demand":record["start_daemon_on_demand"] == true, "login_supported":login_supported, "login":login}),
+    )
+}
+
+async fn read_startup(State(s): State<Panel>) -> Response {
+    match tokio::task::spawn_blocking(move || panel_startup_status(&s.data_dir)).await {
+        Ok(Ok(status)) => Json(json!({"data":status})).into_response(),
+        _ => error(StatusCode::BAD_REQUEST, "STARTUP_STATUS_UNAVAILABLE"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "action", deny_unknown_fields)]
+enum PanelStartupChange {
+    OnDemand { enabled: bool },
+    Install,
+    Uninstall,
+}
+
+async fn save_startup(State(s): State<Panel>, Json(change): Json<PanelStartupChange>) -> Response {
+    let changed = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        match change {
+            PanelStartupChange::OnDemand { enabled } => {
+                let mut record = panel_setup_record(&s.data_dir)?;
+                let fields = record
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow::anyhow!("invalid setup record"))?;
+                fields.insert("start_daemon_on_demand".into(), json!(enabled));
+                hmesh_security::atomic_write(
+                    &s.data_dir.join("setup.json"),
+                    &serde_json::to_vec_pretty(&record)?,
+                )?;
+            }
+            PanelStartupChange::Install => {
+                crate::startup::execute(&s.data_dir, &crate::StartupCommand::Install)?;
+            }
+            PanelStartupChange::Uninstall => {
+                crate::startup::execute(&s.data_dir, &crate::StartupCommand::Uninstall)?;
+            }
+        }
+        panel_startup_status(&s.data_dir)
+    })
+    .await;
+    match changed {
+        Ok(Ok(status)) => Json(json!({"data":status})).into_response(),
+        Ok(Err(reason)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"code":"STARTUP_CHANGE_FAILED","detail":reason.to_string()}})),
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::CONFLICT, "STARTUP_CHANGE_FAILED"),
+    }
+}
+
 async fn installable_agents() -> Json<Value> {
     let entries: Vec<_> = hmesh_runtime::agent_install::recommended(hmesh_core::CATALOG)
         .into_iter()
@@ -1418,6 +1600,48 @@ async fn progress(State(s): State<Panel>) -> Json<Value> {
         });
     Json(json!({"observed_at":now(),"progress":result(board)}))
 }
+
+async fn progress_execution_receipt(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Query(request): Query<hmesh_core::progress::ProgressRequest>,
+) -> Response {
+    session_reply(
+        s.client
+            .get::<Value>(&format!(
+                "/local/progress/sessions/{id}/receipt?request_id={}&source_node_id={}",
+                request.request_id, request.source_node_id
+            ))
+            .await,
+    )
+}
+async fn cancel_progress_execution(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<hmesh_core::progress::ProgressRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/progress/sessions/{id}/cancel"), &request)
+            .await,
+    )
+}
+
+async fn cancel_origin_session(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    if body != json!({}) {
+        return error(StatusCode::BAD_REQUEST, "UNSUPPORTED_ACTION");
+    }
+    mutation(
+        s.client
+            .post(&format!("/local/session-requests/{id}/cancel"), &body)
+            .await,
+    )
+}
+
 /// Session errors carry the daemon's explanation; it is shown as text.
 fn session_reply(value: Result<Value, MeshError>) -> Response {
     match value {

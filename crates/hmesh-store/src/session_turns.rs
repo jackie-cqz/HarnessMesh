@@ -115,6 +115,38 @@ impl Store {
         self.read(|c| by_turn(c, turn))
     }
 
+    pub fn latest_session_turn(
+        &self,
+        session: Uuid,
+        sender: Option<Uuid>,
+        with_reply: bool,
+    ) -> Result<Option<(Uuid, SessionTurnReceipt)>> {
+        self.read(|c| {
+            let row = c
+                .query_row(
+                    "SELECT sender_node_id,receipt_json FROM session_turn_requests
+                 WHERE session_id=?1 AND (?2 IS NULL OR sender_node_id=?2)
+                   AND (NOT ?3 OR length(trim(json_extract(receipt_json,'$.final_text')))>0)
+                 ORDER BY rowid DESC LIMIT 1",
+                    params![
+                        session.to_string(),
+                        sender.map(|id| id.to_string()),
+                        with_reply
+                    ],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(internal)?;
+            row.map(|(source, receipt)| {
+                Ok((
+                    Uuid::parse_str(&source).map_err(internal)?,
+                    decode(&receipt)?,
+                ))
+            })
+            .transpose()
+        })
+    }
+
     pub fn session_turn_receipt(
         &self,
         sender: Uuid,

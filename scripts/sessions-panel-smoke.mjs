@@ -255,8 +255,9 @@ try{
  await page.locator('#composer-input').fill('fixture:config');await page.locator('#composer-send').click();
  await stream(page).getByText('model=fixture-large mode=ask effort=low').waitFor({timeout:30000});
  await settle(page);await page.screenshot({path:join(shots,'settings-composer.png')});
- stage='reload keeps the conversation';
+ stage='reload keeps the conversation available from the compatibility view';
  await page.reload();await page.locator('#local-name').filter({hasText:'mac-a'}).waitFor({state:'attached'});
+ await page.locator('#new-session').click();
  await page.locator('.session-row').filter({hasText:'fixture:permission'}).first().click();
  await stream(page).getByText('Echo #2: from the panel').waitFor({timeout:30000});
  await stream(page).getByText('Permission granted: notes.txt edited.').waitFor();
@@ -453,6 +454,7 @@ try{
  assert(usageText.includes('1.2k / 128.0k')&&usageText.includes('总 40 · 输入 30 / 输出 10')&&usageText.includes('累计费用合计 $0.0125'),'session usage row incomplete: '+usageText);
  await settle(page);await usageBox.screenshot({path:join(shots,'session-usage.png')});
  stage='compact navigation on mobile';
+ await page.locator('#new-session').click();
  await page.setViewportSize({width:390,height:720});
  const directory=page.locator('#sidebar-directory'),directoryToggle=page.locator('#sidebar-toggle');
  assert(await directory.isHidden(),'mobile directory takes up space before being opened');
@@ -482,6 +484,7 @@ try{
  await page.locator('#service-cancel').click();
  await page.locator('.theme-options label[title="浅色"]').click();
  stage='narrow window';
+ await page.locator('#new-session').click();
  await page.locator('.session-row').filter({hasText:'fixture:permission'}).first().click();
  await page.setViewportSize({width:720,height:900});await settle(page);await page.screenshot({path:join(shots,'sessions-narrow.png'),fullPage:true});
  await page.locator('[data-view="agents"]').click();

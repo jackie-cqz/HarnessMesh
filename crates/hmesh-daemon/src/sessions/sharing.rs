@@ -7,6 +7,10 @@ use crate::capabilities;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/local/peers/{peer}/session-shares",
+            get(owner_shares).post(owner_save_share),
+        )
         .route("/local/session-directory", post(owner_list))
         .route(
             "/local/session-directory/{node}/{id}/events",
@@ -27,6 +31,72 @@ pub(super) fn routes() -> Router<AppState> {
             "/hmesh/v1/native/session-directory/{profile}/{id}/events",
             get(native_peer_events),
         )
+}
+
+async fn owner_shares(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(peer): Path<Uuid>,
+) -> ApiResult<Vec<SessionShare>> {
+    s.owner(&headers, &c)?;
+    s.store.peer(peer)?;
+    Ok(Json(
+        s.current_policy()
+            .session_shares
+            .into_iter()
+            .filter(|share| share.peer == peer)
+            .collect(),
+    ))
+}
+
+async fn owner_save_share(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(peer): Path<Uuid>,
+    Json(share): Json<SessionShare>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    if share.peer != peer || s.store.peer(peer)?.status != "trusted" {
+        return Err(err(
+            ErrorCode::PermissionDenied,
+            "peer is not currently trusted",
+        ));
+    }
+    let keep = share.access.any();
+    if keep && !shared_folder(&s, &s.store.session(share.session)?) {
+        return Err(MeshError::input("share the session's project first").into());
+    }
+    {
+        let mut current = s.policy.write().map_err(crate::internal)?;
+        s.refresh_policy(&mut current)?;
+        let mut policy = current.clone();
+        policy
+            .session_shares
+            .retain(|entry| entry.peer != peer || entry.session != share.session);
+        if keep {
+            policy.session_shares.push(share.clone());
+        }
+        policy.validate()?;
+        crate::atomic_write(
+            &crate::policy_path(&s.instance),
+            toml::to_string_pretty(&policy)
+                .map_err(crate::internal)?
+                .as_bytes(),
+        )
+        .map_err(crate::internal)?;
+        s.adopt_policy(&mut current, policy)?;
+    }
+    super::reap_shared_pending(&s);
+    s.store.audit(
+        Some(s.card().node_id),
+        "session.share",
+        &share.session.to_string(),
+        if keep { "updated" } else { "revoked" },
+        Uuid::new_v4(),
+    )?;
+    Ok(Json(json!({"shared":keep})))
 }
 
 fn missing() -> MeshError {
@@ -104,7 +174,7 @@ pub(crate) fn access(
     })
 }
 
-pub(super) fn read_current_result(
+pub(crate) fn read_current_result(
     policy: &Policy,
     actor: Actor,
     record: &SessionRecord,

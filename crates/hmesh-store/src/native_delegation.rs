@@ -684,6 +684,29 @@ impl Store {
         })
     }
 
+    pub fn native_receiver_grants(&self, agent: Uuid) -> Result<Vec<serde_json::Value>> {
+        self.read(|c| {
+            let mut q = c
+                .prepare(
+                    "SELECT node_id,profile_id,project_id,kind
+                FROM native_receiver_grants WHERE agent_id=?1
+                ORDER BY node_id,profile_id,project_id,kind",
+                )
+                .map_err(internal)?;
+            let rows = q
+                .query_map([agent.to_string()], |row| {
+                    Ok(serde_json::json!({
+                        "source_node": row.get::<_, String>(0)?,
+                        "source_profile": row.get::<_, String>(1)?,
+                        "project": row.get::<_, String>(2)?,
+                        "operation": row.get::<_, String>(3)?,
+                    }))
+                })
+                .map_err(internal)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(internal)
+        })
+    }
+
     pub fn native_receiver_configured(&self, agent: Uuid) -> Result<bool> {
         self.read(|c| {
             c.query_row(

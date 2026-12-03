@@ -547,3 +547,218 @@ onboard('form').addEventListener('submit',async event=>{
   renderOnboard(moved);
  }
 });
+
+function nativePanelControls(){
+ return state.runtime?.daemon?.api_features?.includes('native-panel-controls-v1')===true;
+}
+
+function nativePanelDialog(title){
+ const dialog=$('#native-settings-dialog'),content=$('#native-settings-content');
+ $('#native-settings-title').textContent=title;
+ const status=el('p','form-note','正在读取…');status.setAttribute('role','status');
+ content.replaceChildren(status);
+ dialog.showModal();
+ return {dialog,content,status};
+}
+
+function nativeSettingsField(label,control){
+ const field=el('label','form-label',label);
+ field.append(control);
+ return field;
+}
+
+async function openNativeAgentSettings(agent){
+ const {dialog,content,status}=nativePanelDialog(agent.name+' · 接单与默认项目');
+ const route='/native/receivers/'+agent.agent_id;
+ const post=(path,value)=>api(path,{method:'POST',body:JSON.stringify(value)}).then(unwrap);
+ let version=0;
+ async function refresh(){
+  const current=++version;
+  const [receiver,projects]=await Promise.all([api(route).then(unwrap),api('/projects').then(unwrap)]);
+  if(!dialog.open||version!==current||!status.isConnected)return;
+  status.textContent=receiver.enabled?'已开启原生 MCP 接单':receiver.configured?'原生 MCP 接单已停用':'尚未设置原生 MCP 接单';
+  const select=el('select');
+  const projectOptions=projects.filter(project=>!project.hidden&&project.project_id!==receiver.own_project_id);
+  option(select,'',`Agent 自带目录 · ${receiver.own_project_id}`);
+  for(const project of projectOptions)option(select,project.project_id,project.name);
+  if(receiver.default_project_id!==receiver.own_project_id&&!projectOptions.some(p=>p.project_id===receiver.default_project_id)){
+   option(select,receiver.default_project_id,receiver.default_project_id);
+  }
+  select.value=receiver.default_project_id===receiver.own_project_id?'':receiver.default_project_id;
+  const fields=el('div','form-grid');
+  const actions=el('div','detail-toolbar');
+  const run=async control=>{
+   for(const button of content.querySelectorAll('button'))button.disabled=true;
+   try{await control();await refresh();}
+   catch(error){
+    if(status.isConnected)status.textContent=problem(error);
+    for(const button of content.querySelectorAll('button'))button.disabled=!canWrite();
+   }
+  };
+  const saveDefault=button('保存默认项目','button secondary',()=>run(async()=>{
+   await post('/agents/'+agent.agent_id+'/session-default',{project_id:select.value||null});
+  }));
+  const toggle=button(receiver.enabled?'停用原生接单':'开启原生接单','button secondary',async()=>{
+   const enable=!receiver.enabled;
+   const explanation=enable?'开启后，跨机写请求须使用获准的原生配置档。':'停用此 Agent 的原生接单，并撤销受此开关管理的执行授权。';
+   if(await confirmAction(toggle.textContent+'？',explanation))await run(()=>post(route,{enabled:enable}));
+  });
+  fields.append(nativeSettingsField('默认会话项目',select),saveDefault);
+  actions.append(toggle);
+  const grantList=el('div','entity-list');
+  for(const grant of receiver.grants){
+   const row=el('article','entity-card');
+   row.append(meta([['来源电脑',nodeName(grant.source_node)],['配置档 ID',grant.source_profile],['项目',grant.project],
+    ['权限',grant.operation==='session'?'会话':'任务']]));
+   row.append(button('撤回授权','text-button',async()=>{
+    if(await confirmAction('撤回该来源授权？',nodeName(grant.source_node)+' · '+grant.project)){
+     await run(()=>post(route,{...grant,enabled:false}));
+    }
+   }));
+   grantList.append(row);
+  }
+  if(!receiver.grants.length)grantList.append(el('p','form-note','暂无已保存的来源授权。'));
+  const form=el('form','form-grid');
+  const source=el('select'),profile=el('input'),project=el('select'),operation=el('select');
+  const local=data('node',{}).node;
+  option(source,'','选择来源电脑');
+  if(local)option(source,local.node_id,nodeName(local.node_id));
+  for(const peer of data('peers').filter(peer=>peer.status==='trusted'))option(source,peer.card.node_id,peer.card.display_name);
+  source.required=profile.required=true;
+  profile.placeholder='来源电脑的原生 MCP 配置档 ID';profile.autocomplete='off';
+  profile.pattern='[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}';
+  option(project,receiver.own_project_id,receiver.own_project_id);
+  for(const p of projectOptions)option(project,p.project_id,p.name);
+  if([...project.options].some(item=>item.value===receiver.default_project_id))project.value=receiver.default_project_id;
+  option(operation,'session','会话');option(operation,'task','任务');
+  const save=el('button','button','授权来源');save.type='submit';
+  form.append(nativeSettingsField('来源电脑',source),nativeSettingsField('原生配置档 ID',profile),
+   nativeSettingsField('项目',project),nativeSettingsField('接单操作',operation),save);
+  form.addEventListener('submit',event=>{
+   event.preventDefault();
+   run(()=>post(route,{enabled:true,source_node:source.value,source_profile:profile.value.trim(),project:project.value,operation:operation.value}));
+  });
+  content.replaceChildren(status,fields,actions,el('h3','','来源授权'),grantList,form);
+  for(const control of content.querySelectorAll('button,input,select'))control.disabled=!canWrite();
+ }
+ try{await refresh();}catch(error){status.textContent=problem(error);}
+}
+
+async function openNativePeerSettings(peer){
+ const {dialog,content,status}=nativePanelDialog(peer.card.display_name+' · 发现与连通性');
+ const route='/native/discovery/'+peer.card.node_id;
+ try{
+  const settings=unwrap(await api(route));
+  if(!dialog.open||!status.isConnected)return;
+  const checked=el('input');checked.type='checkbox';checked.checked=settings.enabled;
+  const label=nativeSettingsField('交换原生 Agent 名片',checked);
+  const save=button('保存发现设置','button secondary',async()=>{
+   save.disabled=checked.disabled=true;
+   try{await api(route,{method:'POST',body:JSON.stringify({enabled:checked.checked})});status.textContent='已保存发现设置。';}
+   catch(error){status.textContent=problem(error);}
+   finally{save.disabled=checked.disabled=!canWrite();}
+  });
+  save.disabled=checked.disabled=!canWrite();
+  const result=el('p','form-note');result.setAttribute('role','status');
+  const check=button('检查连接与能力','button secondary',async()=>{
+   check.disabled=true;
+   try{
+    const caps=unwrap(await api('/peers/'+peer.card.node_id+'/capabilities'));
+    result.textContent=({advertised:'已通过配对认证，能力协商成功。',legacy:'连接成功，对端需要升级以使用新版委派。',outbound_only:'对端为仅发起节点。'})[caps.status]||caps.status;
+   }catch(error){result.textContent='暂时无法核对对端：'+problem(error);}
+   finally{check.disabled=false;}
+  });
+  const cards=el('div','entity-list');
+  for(const card of settings.cards||[])cards.append(meta([['Agent',card.label],['配置档 ID',card.profile_id]]));
+  status.textContent='双方开启此设置后交换名片。接单权限由执行端另行配置。';
+  content.append(label,save,cards,check,result);
+ }catch(error){status.textContent=problem(error);}
+}
+
+async function openSessionShares(peer){
+ const {dialog,content,status}=nativePanelDialog(peer.card.display_name+' · 会话共享');
+ const route='/peers/'+peer.card.node_id+'/session-shares';
+ try{
+  const [shares,sessions]=await Promise.all([api(route).then(unwrap),api('/sessions/summary').then(reply=>unwrap(reply.sessions))]);
+  if(!dialog.open||!status.isConnected)return;
+  const available=new Map(sessions.sessions.map(session=>[session.session_id,session.title||session.session_id]));
+  for(const share of shares)if(!available.has(share.session))available.set(share.session,share.session);
+  const choice=el('select');
+  for(const [id,title] of available)option(choice,id,title);
+  const flags={
+   list:'列出会话',read_history:'读取历史',append:'追加消息',use_context:'允许使用原会话上下文',
+   read_current_result:'读取自己发起的轮次结果',read_usage:'读取用量'
+  };
+  const form=el('form','form-grid');
+  form.append(nativeSettingsField('本机会话',choice));
+  const inputs={};
+  for(const [key,label] of Object.entries(flags)){
+   const field=el('label','native-profile-discovery'),input=el('input');
+   input.type='checkbox';inputs[key]=input;field.append(input,el('span','',label));form.append(field);
+  }
+  const save=el('button','button','保存共享权限');save.type='submit';form.append(save);
+  function update(){
+   const share=shares.find(row=>row.session===choice.value);
+   for(const [key,input] of Object.entries(inputs))input.checked=Boolean(share?.access?.[key]??share?.[key]);
+   save.disabled=!choice.value||!canWrite();
+  }
+  choice.addEventListener('change',update);
+  form.addEventListener('submit',async event=>{
+   event.preventDefault();
+   if(save.disabled)return;
+   const access={list:inputs.list.checked,read_history:inputs.read_history.checked,append:inputs.append.checked};
+   if(access.append&&!inputs.use_context.checked){status.textContent='追加消息需要明确允许使用原会话上下文。';return;}
+   const session=choice.value;
+   const value={peer:peer.card.node_id,session,access,use_context:inputs.use_context.checked,
+    read_current_result:inputs.read_current_result.checked,read_usage:inputs.read_usage.checked};
+   save.disabled=true;
+   try{
+    const saved=unwrap(await api(route,{method:'POST',body:JSON.stringify(value)}));
+    const index=shares.findIndex(row=>row.session===session);
+    if(index>=0)shares.splice(index,1);
+    if(saved.shared)shares.push(value);
+    status.textContent=saved.shared?'会话共享已保存。':'会话共享已撤回。';
+    update();
+   }catch(error){status.textContent=problem(error);save.disabled=false;}
+  });
+  status.textContent=available.size?'先共享会话所属项目，再选择这个配对节点可以访问的内容。':'本机没有可配置的会话。';
+  content.append(form);update();
+ }catch(error){status.textContent=problem(error);}
+}
+
+async function loadStartupSettings(){
+ const box=$('#startup-content');
+ const status=el('p','form-note','正在读取启动设置…');status.setAttribute('role','status');
+ box.replaceChildren(status);
+ async function draw(settings){
+  if(!status.isConnected)return;
+  const onDemand=el('input');onDemand.type='checkbox';onDemand.checked=settings.on_demand;
+  const label=nativeSettingsField('MCP 连接时按需启动 Daemon',onDemand);
+  const save=button('保存按需启动','button secondary',()=>change({action:'on_demand',enabled:onDemand.checked}));
+  const registration=settings.login;
+  const install=button(registration.record_exists?'移除登录自启':'启用登录自启','button secondary',async()=>{
+   const removing=registration.record_exists;
+   if(await confirmAction(install.textContent+'？',removing?'移除当前节点的登录注册。':'下次登录时由当前用户启动这个节点。'))await change({action:removing?'uninstall':'install'});
+  });
+  onDemand.disabled=save.disabled=!canWrite();
+  install.disabled=!canWrite()||!settings.login_supported;
+  const stateText=settings.login_supported?(registration.installed?'已启用':registration.record_exists?'需要核对旧的登录注册':'未启用'):'当前平台不支持';
+  box.replaceChildren(status,label,save,meta([['登录自启',stateText]]),install);
+ }
+ async function change(value){
+  for(const control of box.querySelectorAll('button,input'))control.disabled=true;
+  try{
+   const next=unwrap(await api('/startup',{method:'POST',body:JSON.stringify(value)}));
+   status.textContent='启动设置已保存。';
+   await draw(next);
+  }catch(error){
+   status.textContent=error.detail||problem(error);
+   try{await draw(unwrap(await api('/startup')));}catch{}
+  }
+ }
+ try{
+  const settings=unwrap(await api('/startup'));
+  status.textContent='';
+  await draw(settings);
+ }catch(error){status.textContent=problem(error);}
+}

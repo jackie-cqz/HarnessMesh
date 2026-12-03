@@ -147,6 +147,12 @@ pub struct ProgressThread {
     pub title: String,
     pub state: ProgressState,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ProgressRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_phase: Option<String>,
     #[serde(default)]
     pub detail: ProgressDetail,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -159,6 +165,12 @@ pub struct ProgressThread {
     /// Earlier states, newest last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<ProgressEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressRequest {
+    pub request_id: Uuid,
+    pub source_node_id: Uuid,
 }
 
 /// What an agent reports about its work.

@@ -41,7 +41,7 @@ function badge(value) { let tone=''; if(['SUCCEEDED','idle','healthy','online','
 const short=value=>value?String(value).slice(0,8):'—';
 const time=value=>value?new Date(value*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}):'—';
 const fullTime=value=>value?new Date(value*1000).toLocaleString('zh-CN',{hour12:false}):'—';
-const state={snapshot:null,runtime:null,details:new Map(),view:'sessions',filter:'all',agentFilter:'all',agentPeer:'',refreshing:false,selected:null,cursor:0,events:0,eventsLoading:false,detailLoading:false,detailVersion:0,actionBusy:false,verificationBusy:false,detailObserved:0};
+const state={snapshot:null,runtime:null,details:new Map(),view:'progress',filter:'all',agentFilter:'all',agentPeer:'',refreshing:false,selected:null,cursor:0,events:0,eventsLoading:false,detailLoading:false,detailVersion:0,actionBusy:false,verificationBusy:false,detailObserved:0};
 let access='';
 try { access=new URLSearchParams(location.hash.slice(1)).get('access')||sessionStorage.getItem('hmesh.panel.access')||''; if(access)sessionStorage.setItem('hmesh.panel.access',access); } catch { access=new URLSearchParams(location.hash.slice(1)).get('access')||''; }
 if(location.hash)history.replaceState(null,'',location.pathname);
@@ -117,8 +117,8 @@ function toast(message) { clearTimeout(toastTimer); $('#toast').textContent=mess
 // Each page shows one or more sections. Templates and workflows belong with
 // tasks; services, diagnostics and usage form the settings page. Sections that
 // need development workflows stay hidden when the daemon lacks them.
-const pages={sessions:['sessions'],inbox:['inbox'],progress:['progress'],tasks:['tasks','development'],agents:['agents'],nodes:['nodes'],settings:['operations','services']};
-const pageNames={sessions:['会话','和本机、配对电脑上的 Agent 对话；它们也能互相调用。'],inbox:['工作待办','集中查看审批、执行和验收进度。'],progress:['进展','本机和配对电脑上，每个 Agent 在做什么、做到哪、哪里卡住或在等你。'],tasks:['工作待办','搜索委派记录，查看执行结果与工件验收。'],agents:['Agents','查看本机和已配对电脑上的 Agent，选择一个开始会话。'],nodes:['配对节点','和这台电脑配对的电脑。配对后，两边可以互相使用对方的 Agent。'],settings:['设置与诊断','运行版本、Agent 检查、用量与磁盘，以及本机发布的服务和连接。']};
+const pages={sessions:['sessions'],inbox:['inbox'],progress:['progress'],tasks:['tasks','development'],agents:['agents'],nodes:['nodes'],settings:['startup','operations','services']};
+const pageNames={sessions:['会话','和本机、配对电脑上的 Agent 对话；它们也能互相调用。'],inbox:['工作待办','集中查看审批、执行和验收进度。'],progress:['运行与进展','查看本机和配对电脑上的执行状态、回复和原请求回执。'],tasks:['工作待办','搜索委派记录，查看执行结果与工件验收。'],agents:['Agent 接入','检查本机接入、配置接单，并查看配对电脑开放的 Agent。'],nodes:['电脑与授权','管理配对、Agent 使用范围和接单审批。'],settings:['设置与诊断','运行版本、Agent 检查、用量与磁盘，以及本机发布的服务和连接。']};
 function shownSections(name=state.view){return (pages[name]||[]).filter(part=>!['development','operations'].includes(part)||hasDevelopment());}
 // The development part of the current page: 'development' (templates and
 // workflows) on tasks, 'operations' (diagnostics and usage) on settings.
@@ -126,7 +126,7 @@ function devPart(){return shownSections().find(part=>['development','operations'
 function applySections(){const shown=shownSections();for(const view of document.querySelectorAll('.view'))view.hidden=!shown.includes(view.id.replace(/-view$/,''));}
 function showView(name) {
   if(!pageNames[name])return;
-  state.view=name;$('#app').dataset.page=name;
+  state.view=name;$('#app').dataset.page=name;document.body.dataset.panelView=name;
   const nav=name==='tasks'?'inbox':name;
   for(const b of document.querySelectorAll('[data-view]')){b.classList.toggle('selected',b.dataset.view===nav);b.setAttribute('aria-current',b.dataset.view===nav?'page':'false');}
   $('#work-nav').hidden=nav!=='inbox';
@@ -142,6 +142,7 @@ function showView(name) {
   if(name==='agents'&&typeof loadSessions==='function')loadSessions();
   if(name==='inbox'&&typeof refreshInbox==='function')refreshInbox();
   if(name==='progress'&&typeof refreshProgress==='function')refreshProgress(true);
+  if(name==='settings')loadStartupSettings();
 }
 function renderPending() {
   const localTasks=allTasks().filter(t=>t._direction==='local');
@@ -209,6 +210,7 @@ function agentCard(agent,node,retired=false) {
     start.title=ready?`使用 ${node.name} 上的 ${agent.name} 开会话`:'当前无法在这台电脑上开会话';
     actions.append(start);
   }
+  if(node.local&&!retired&&nativePanelControls())actions.append(button('接单与默认项目','button secondary',()=>openNativeAgentSettings(agent)));
   if(node.local&&canWrite()){
     if(!retired&&state.runtime?.capabilities?.agent_settings===true)actions.append(button('模型服务','button secondary',()=>openService(agent,product.kind)));
     actions.append(button(retired?'恢复 Agent':'退役 Agent','button secondary',()=>act('agents',agent.agent_id,retired?'restore':'retire',retired?'恢复 Agent？':'退役 Agent？',`${agent.name}
@@ -426,6 +428,9 @@ function renderNodes() {
     view.disabled=peer.status!=='trusted'||calls;
     const actions=el('div','paired-actions');actions.append(details);
     if(!calls)actions.append(view);
+    if(peer.status==='trusted'&&nativePanelControls())actions.append(
+      button('发现与连通性','button secondary',()=>openNativePeerSettings(peer)),
+      button('会话共享','button secondary',()=>openSessionShares(peer)));
     if(peer.status==='trusted'&&state.runtime?.daemon?.api_features?.includes('agent-project-access-v1')){
       actions.append(button('本机 Agent 权限','button secondary',()=>openAgentAccess(peer)));
     }
@@ -513,10 +518,19 @@ async function claimAction(){
 }
 async function openTask(task) {
   state.selected=task;state.cursor=0;state.events=0;const version=++state.detailVersion;
+  state.verificationDraft=null;
   state.lastDetail='';state.deferredDetail=null;$('#detail-updates').hidden=true;$('#task-read-error').hidden=true;
   $('#task-detail').replaceChildren(empty('正在读取任务…'));$('#event-list').replaceChildren();$('#event-count').textContent='0 events';$('#load-events').disabled=false;$('#load-events').textContent='加载后续事件';
   if(!$('#task-dialog').open)$('#task-dialog').showModal();
   await Promise.all([readDetail(version),loadEvents(version)]);
+}
+function captureVerificationDraft(editedOnly=false){
+ const form=$('#task-detail .verify-form'),expected=form?.querySelector('textarea');
+ if(!expected||(editedOnly&&!expected.dataset.edited))return null;
+ const select=form.querySelector('select'),focused=document.activeElement;
+ return {artifact:select?.value,expected:expected.value,edited:expected.dataset.edited,
+  focus:focused===expected||focused===select?focused.tagName:null,
+  start:focused===expected?expected.selectionStart:null,end:focused===expected?expected.selectionEnd:null};
 }
 async function readDetail(version,force=false) {
   if(state.detailLoading===version)return;state.detailLoading=version;
@@ -536,7 +550,9 @@ async function readDetail(version,force=false) {
     if(state.lastDetail===detailKey){const observed=$('#last-task-observed');if(observed)observed.textContent='最近成功观察 '+fullTime(response.observed_at);return;}
     const focused=document.activeElement,editing=focused&&$('#task-detail').contains(focused)&&focused.matches('input,textarea,select');
     if(!disclosureReduced&&(state.verificationBusy||editing&&!force)){state.deferredDetail=true;$('#detail-updates').hidden=false;return;}
-    const oldForm=$('#task-detail .verify-form'),draft=oldForm?{artifact:oldForm.querySelector('select')?.value,expected:oldForm.querySelector('textarea')?.value,focus:editing?focused.tagName:null,start:editing&&focused.tagName==='TEXTAREA'?focused.selectionStart:null,end:editing&&focused.tagName==='TEXTAREA'?focused.selectionEnd:null}:null;
+    const originalDraft=captureVerificationDraft(disclosureReduced);
+    const draft=originalDraft||state.verificationDraft;
+    if(disclosureReduced)state.verificationDraft=draft;
     state.lastDetail=detailKey;state.deferredDetail=null;$('#detail-updates').hidden=true;
     const title=el('div','detail-id',task.task_id),status=el('div','task-outcome'),grid=el('dl','detail-grid');status.append(badge(task.status));
     if(task.status==='SUCCEEDED'){const checkBadge=acceptanceBadge(task,response);checkBadge.id='acceptance-state';status.append(checkBadge);}
@@ -562,11 +578,21 @@ async function readDetail(version,force=false) {
     const children=[status,title,grid,el('h3','','任务请求'),goal,actions];
     if(selected._direction==='local'&&task.status==='PENDING_APPROVAL'){const preflight=el('section','preflight');preflight.id='task-preflight';renderPreflight(preflight,response.preflight?.data,response.preflight?.error);children.push(preflight);}
     if(task.error)children.push(el('div','alert',`${task.error.code}: ${task.error.message}`));if(typeof workflowDetail==='function')children.push(workflowDetail(state.selected,response));$('#task-detail').replaceChildren(...children);
-    const newForm=$('#task-detail .verify-form');if(draft&&newForm){const select=newForm.querySelector('select'),textarea=newForm.querySelector('textarea');if(Array.from(select.options).some(o=>o.value===draft.artifact))select.value=draft.artifact;textarea.value=draft.expected;if(draft.focus){const input=draft.focus==='TEXTAREA'?textarea:select;input.focus({preventScroll:true});if(draft.start!==null)textarea.setSelectionRange(draft.start,draft.end);}}
+    const newForm=$('#task-detail .verify-form');
+    if(draft&&newForm){
+      const select=newForm.querySelector('select'),textarea=newForm.querySelector('textarea');
+      if(Array.from(select.options).some(o=>o.value===draft.artifact)){
+        select.value=draft.artifact;textarea.value=draft.expected;
+        if(draft.edited)textarea.dataset.edited=draft.edited;
+        if(draft.focus){const input=draft.focus==='TEXTAREA'?textarea:select;input.focus({preventScroll:true});if(draft.start!==null)textarea.setSelectionRange(draft.start,draft.end);}
+      }
+      state.verificationDraft=null;
+    }
   }catch(e){
     if(version===state.detailVersion){
       if($('#task-detail .detail-id')?.textContent===selected.task_id){
         if(selected._direction==='outbound'){
+          state.verificationDraft=captureVerificationDraft(true)||state.verificationDraft;
           state.details.delete(selected.task_id);state.lastDetail='';
           $('#task-detail .workflow-detail')?.remove();
         }
@@ -602,12 +628,12 @@ for(const b of document.querySelectorAll('[data-filter]'))b.addEventListener('cl
 for(const b of document.querySelectorAll('[data-agent-filter]'))b.addEventListener('click',()=>{state.agentFilter=b.dataset.agentFilter;state.agentPeer='';renderAgents();});
 $('#agent-peer select').addEventListener('change',event=>{state.agentPeer=event.target.value;renderAgents();});
 for(const b of document.querySelectorAll('[data-close]'))b.addEventListener('click',()=>$('#'+b.dataset.close).close());
-$('.brand').addEventListener('click',e=>{e.preventDefault();showView('sessions');});
+$('.brand').addEventListener('click',e=>{e.preventDefault();showView('progress');});
 $('#task-search').addEventListener('input',renderTasks);$('#show-inactive').addEventListener('change',renderServices);
 $('#load-events').addEventListener('click',()=>loadEvents());$('#refresh').addEventListener('click',refresh);
 $('#refresh-task').addEventListener('click',()=>Promise.all([readDetail(state.detailVersion,true),loadEvents()]));
 $('#apply-detail-updates').addEventListener('click',()=>readDetail(state.detailVersion,true));
-$('#task-dialog').addEventListener('close',()=>{state.selected=null;state.detailVersion++;state.deferredDetail=null;$('#detail-updates').hidden=true;});
+$('#task-dialog').addEventListener('close',()=>{state.selected=null;state.detailVersion++;state.deferredDetail=null;state.verificationDraft=null;$('#detail-updates').hidden=true;});
 $('#clear-access').addEventListener('click',()=>{try{sessionStorage.removeItem('hmesh.panel.access');}catch{}access='';toast('已清除，请重新打开终端中的访问链接。');});
 // The initial render uses the agent catalog and the other deferred modules.
 document.addEventListener('DOMContentLoaded',async()=>{

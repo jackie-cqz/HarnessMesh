@@ -13,7 +13,10 @@ const PROGRESS_INBOX_SECONDS=24*3600;
 
 function progressAvailable(){return state.runtime?.capabilities?.progress===true;}
 function recentRequestsAvailable(){return state.runtime?.daemon?.api_features?.includes('recent-requests-v1')===true;}
-function progressNeedsYou(t){return t.state!=='closed'&&(['waiting','blocked'].includes(t.state)||['waiting','blocked'].includes(t.reported?.state));}
+function progressNeedsYou(t){
+ const local=progressState.board?.node_id;
+ return !t.stale&&(!local||t.node_id===local)&&t.state!=='closed'&&(['waiting','blocked'].includes(t.state)||['waiting','blocked'].includes(t.reported?.state));
+}
 function progressStale(t,now=Date.now()/1000){return t.source==='report'&&t.state==='working'&&now-(t.updated_at||0)>PROGRESS_STALE_SECONDS;}
 function progressMatches(t,filter){
  if(filter==='attention')return progressNeedsYou(t);
@@ -65,20 +68,53 @@ function progressSummaryText(t){
  return text==='正在处理'?'':text;
 }
 function progressStateLabel(name,text){const [label,tone]=progressStates[name]||['未知状态','muted'];return el('span',`progress-state ${tone}`,text??label);}
-// A session can be opened here when it runs here, or when this computer
-// opened it on a paired one.
-function progressSessionRow(t){return typeof allSessions==='function'?allSessions().find(s=>s.session_id===t.session_id):null;}
-async function progressOpenSession(t){
- const known=progressSessionRow(t);
- showView('sessions');
- if(known){selectSession(known);return;}
- try{const page=unwrap(await api(`/sessions/${t.session_id}/events?after=0&wait=0&status_only=true`));selectSession({...page.session,_remote:false});}
- catch(error){toast(`打不开这个会话：${error.code||error.message}`);}
+const progressPhases={pending_approval:'待审批',waiting_permission:'等待工具授权',waiting_workspace:'等待共享工作区',waiting_origin_confirmation:'等待发起端确认',cancelling:'正在停止'};
+const usageTokens=[['input_tokens','输入'],['output_tokens','输出'],['total_tokens','总计'],['cached_read_tokens','缓存读取'],['cached_write_tokens','缓存写入']];
+function progressUsage(usage){
+ const metrics=el('div','progress-meta progress-usage');
+ const tokens=usage?.turn||{};
+ const count=value=>Number.isSafeInteger(value)&&value>=0;
+ for(const [key,label] of usageTokens){
+  metrics.append(el('span','',`${label} ${count(tokens[key])?tokens[key].toLocaleString()+' token':'未上报'}`));
+ }
+ if(tokens.input_includes_cached_read===true&&count(tokens.input_tokens)&&tokens.input_tokens>0&&
+    count(tokens.cached_read_tokens)&&tokens.cached_read_tokens<=tokens.input_tokens){
+  metrics.append(el('span','',`输入缓存命中率 ${(tokens.cached_read_tokens/tokens.input_tokens).toLocaleString(undefined,{style:'percent',maximumFractionDigits:1})}`));
+ }
+ const cost=usage?.cost;
+ const validCost=Number.isFinite(cost?.amount)&&cost.amount>=0&&typeof cost.currency==='string'&&cost.currency;
+ const costText=validCost?`${cost.amount.toLocaleString(undefined,{maximumSignificantDigits:8})} ${cost.currency}（${cost.source==='estimated'?'估算':'执行端上报'}）`:'未上报';
+ metrics.append(el('span','',`费用 ${costText}`));
+ const context=usage?.context;
+ if(count(context?.used)&&count(context?.size)&&context.size>0){
+  metrics.append(el('span','',`上下文 ${context.used.toLocaleString()} / ${context.size.toLocaleString()}`));
+ }
+ return metrics;
 }
 function progressRow(t,localNode,now){
  const row=el('article','progress-row');row.dataset.thread=t.thread_id;row.dataset.node=t.node_id;row.dataset.state=progressStates[t.state]?t.state:'other';
  if(progressNeedsYou(t))row.dataset.attention='true';
+ if(t.stale)row.dataset.stale='true';
  const main=el('div','progress-row-main'),heading=el('div','progress-row-heading');
+ if(t.source==='session'){
+  heading.append(progressStateLabel(t.state,progressPhases[t.session_phase]),el('strong','progress-title',t.title||'会话'));
+  main.append(heading);
+  if(t.stale)main.append(el('p','progress-meta',`上次确认 ${fullTime(t.observed_at)}`));
+  else{
+   if(t.reply_preview)main.append(el('p','progress-reply',t.reply_preview));
+   main.append(progressUsage(t.detail?.usage));
+  }
+  row.append(main);
+  if(t.request?.request_id&&recentRequestsAvailable()&&!t.stale&&
+     (t.node_id===localNode||t.request.source_node_id===localNode)){
+   const actions=el('div','progress-row-actions');
+   actions.append(button('查看原回执','button secondary',()=>openRecentRequests({
+    ...t.request,kind:'session',node_id:t.node_id,session_id:t.session_id,local:t.node_id===localNode
+   })));
+   row.append(actions);
+  }
+  return row;
+ }
  heading.append(progressStateLabel(t.state),el('strong','progress-agent',t.agent||'Agent'));
  if(t.source==='report'){const tag=el('span','progress-tag','自报');tag.title='名字、目录和进展都是这个 Agent 自己报的';heading.append(tag);}
  if(t.title)heading.append(el('span','progress-title',t.title));
@@ -95,25 +131,10 @@ function progressRow(t,localNode,now){
  if(d.plan_total)facts.append(el('span','',`计划 ${d.plan_done||0}/${d.plan_total}`));
  if(d.files_changed){const files=el('span','',`改了 ${d.files_changed} 个文件`);if(d.files?.length)files.title=d.files.join('\n');facts.append(files);}
  if(d.failed_steps)facts.append(el('span','bad',`失败 ${d.failed_steps} 步`));
- if(d.usage){
-  const tokens=d.usage.turn||{};
-  for(const [key,label] of [['input_tokens','输入'],['output_tokens','输出'],['total_tokens','总计'],['cached_read_tokens','缓存读取'],['cached_write_tokens','缓存写入']]){
-   if(Number.isSafeInteger(tokens[key])&&tokens[key]>=0)facts.append(el('span','',`${label} ${tokens[key].toLocaleString()} token`));
-  }
-  const context=d.usage.context;
-  if(Number.isSafeInteger(context?.used)&&Number.isSafeInteger(context?.size)&&context.used>=0&&context.size>0){
-   facts.append(el('span','',`上下文 ${context.used.toLocaleString()} / ${context.size.toLocaleString()}`));
-  }
- }else if(t.source==='session'&&t.node_id===localNode&&t.state==='done'){
-  facts.append(el('span','','用量未上报'));
- }
  if(t.source==='report'&&t.client&&t.client!==String(t.agent||'').toLowerCase().replace(/\s+/g,'-'))facts.append(el('span','',`经 ${t.client}`));
  facts.append(...(t.links||[]).map(progressLink).filter(Boolean));
  main.append(facts);
  row.append(main);
- if(t.session_id&&(t.node_id===localNode||progressSessionRow(t))){
-  const actions=el('div','progress-row-actions');actions.append(button('打开会话','button secondary',()=>progressOpenSession(t)));row.append(actions);
- }
  return row;
 }
 // A paired computer whose lines could not be read gets its heading and
@@ -179,7 +200,16 @@ function renderProgress(){
 async function refreshProgress(force=false){
  if(progressState.loading||!access||!progressAvailable()||(!force&&Date.now()-progressState.lastRefresh<7500))return;
  progressState.loading=true;progressState.lastRefresh=Date.now();renderProgress();
- try{const reply=await api('/progress');progressState.board=unwrap(reply.progress);progressState.error=null;}
+ try{
+  const reply=await api('/progress'),board=unwrap(reply.progress);
+  const unreachable=new Set(board.peers.filter(peer=>peer.status==='unreachable').map(peer=>peer.node_id));
+  const stale=(progressState.board?.threads||[]).filter(thread=>unreachable.has(thread.node_id)&&thread.source==='session').map(thread=>({
+   thread_id:thread.thread_id,node_id:thread.node_id,source:thread.source,state:thread.state,
+   title:'共享会话',updated_at:thread.updated_at,observed_at:thread.observed_at,stale:true
+  }));
+  progressState.board={...board,threads:[...board.threads.map(thread=>({...thread,observed_at:board.observed_at})),...stale]};
+  progressState.error=null;
+ }
  catch(error){
   progressState.error=error.code||'PROGRESS_UNAVAILABLE';
   const board=progressState.board;
@@ -200,7 +230,7 @@ const recentRequestKind={task:'任务',session:'会话轮次'};
 const recentRequestStatus={pending_approval:'待审批',running:'执行中',waiting_permission:'等待工具授权',cancelling:'正在停止',completed:'已完成',failed:'失败',cancelled:'已取消',rejected:'已拒绝',interrupted:'执行中断'};
 const requestObservation={current_local:'本机当前状态',last_confirmed:'最近确认状态',reserved:'尚未确认送达',confirmed:'已向执行端核对',executor_unreachable:'执行端暂不可达',result_unconfirmed:'结果待核对',not_found_at_executor:'执行端尚未接收',not_received:'执行端尚未接收'};
 
-function openRecentRequests(){
+function openRecentRequests(original){
  const dialog=$('#recent-requests-dialog'),content=$('#recent-requests-content');
  const list=el('div'),details=el('div'),filters=el('div','form-grid'),rows=el('div','progress-list');
  details.hidden=true;
@@ -252,26 +282,47 @@ function openRecentRequests(){
 
  async function readReceipt(request){
   list.hidden=true;details.hidden=false;
-  const back=button('返回列表','button secondary',()=>{details.hidden=true;list.hidden=false;});
+  const back=button('返回列表','button secondary',()=>{details.hidden=true;list.hidden=false;if(!rows.childElementCount)readPage(true);});
   const message=el('p','form-note','正在只读核对原回执…');message.setAttribute('role','status');
   details.replaceChildren(back,el('h3','',recentRequestKind[request.kind]),el('p','mono',request.request_id),message);
   const query=new URLSearchParams({kind:request.kind,include_result:'true'});
   try{
-   const reply=unwrap(await api(`/recent-requests/${request.request_id}?${query}`));
+   const localQuery=new URLSearchParams({request_id:request.request_id,source_node_id:request.source_node_id});
+   const path=request.local?`/progress/sessions/${request.session_id}/receipt?${localQuery}`:`/recent-requests/${request.request_id}?${query}`;
+   const reply=unwrap(await api(path));
    if(!message.isConnected||!dialog.open||details.hidden)return;
    const receipt=reply.receipt||reply.last_confirmed||reply;
+   if(request.session_id&&((receipt.session_id&&receipt.session_id!==request.session_id)||
+      (receipt.node_id&&receipt.node_id!==request.node_id))){
+    throw Error('回执与选中的会话不匹配');
+   }
    message.textContent=requestObservation[reply.observation]||'原回执已读取';
    const wait=reply.workspace_wait;
-   const status=wait?(wait.needs_review?'等待 owner 核对原进程':'等待共享工作目录'):(recentRequestStatus[receipt.status]||labels[receipt.status]||'待确认');
+   const status=reply.execution_wait==='waiting_origin_confirmation'?'等待发起端确认':wait?(wait.needs_review?'等待 owner 核对原进程':'等待共享工作目录'):(recentRequestStatus[receipt.status]||labels[receipt.status]||'待确认');
    details.append(meta([['执行电脑',nodeName(request.node_id)],['状态',status],['最后确认',fullTime(reply.last_observed_at||request.last_observed_at)],['执行标识',receipt.attempt_id||receipt.turn_id]]));
+   if(reply.revocation_delivery)details.append(meta([['撤权',reply.revocation_delivery==='delivered'?'已送达':'待送达']]));
    if(reply.input_transfer){
     const {received_bytes,size_bytes}=reply.input_transfer;
     message.textContent='执行端尚未受理任务';
     details.append(meta([['Git 输入',`${received_bytes.toLocaleString()} / ${size_bytes.toLocaleString()} 字节已核对`]]));
    }
    if(wait)details.append(meta([['开始等待',fullTime(wait.since)],['目录占用开始',fullTime(wait.occupied_since)]]));
-   const text=reply.result?.final_text??receipt.final_text;
+   const text=['executor_unreachable','result_unconfirmed','last_confirmed'].includes(reply.observation)?null:(reply.result?.final_text??receipt.final_text);
    if(text)details.append(el('h3','','已授权的最后回复'),el('pre','goal',text));
+   const activeTurn=request.kind==='session'&&receipt.turn_id&&
+    ['pending_approval','running','waiting_permission'].includes(receipt.status)&&
+    (request.local||reply.observation==='confirmed');
+   if(activeTurn&&canWrite()){
+    const stop=button('停止本轮','button secondary',async()=>{
+     if(!await confirmAction('停止本轮执行？',`请求 ${request.request_id}`))return;
+     stop.disabled=true;
+     const path=request.local?`/progress/sessions/${request.session_id}/cancel`:`/recent-requests/${request.request_id}/cancel-session`;
+     const body=request.local?{request_id:request.request_id,source_node_id:request.source_node_id}:{};
+     try{unwrap(await api(path,{method:'POST',body:JSON.stringify(body)}));await readReceipt(request);refreshProgress(true);}
+     catch(error){message.textContent='停止请求暂未确认：'+problem(error);stop.disabled=false;}
+    });
+    details.append(stop);
+   }
    if(reply.result_error_code)details.append(el('p','form-note','结果暂不可读取：'+reply.result_error_code));
    if(reply.replaces_request_id)details.append(meta([['关联原请求',reply.replaces_request_id]]));
    if(reply.test_delivery)details.append(testDeliveryView(reply.test_delivery));
@@ -299,7 +350,7 @@ function openRecentRequests(){
  }
 
  for(const filter of [kind,target,period])filter.addEventListener('change',()=>readPage(true));
- readPage(true);
+ if(original?.request_id)readReceipt(original);else readPage(true);
 }
 
 function requestArtifactDelivery(requestId){

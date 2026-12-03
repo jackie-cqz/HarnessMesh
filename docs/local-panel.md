@@ -13,11 +13,13 @@ cargo +stable build --locked -p hmesh-cli
 
 ## 页面
 
-面板默认打开「新会话」。在「工作待办」处理审批和验收，点「新建委派任务」发起委派，或切换到「任务记录」搜索历史、查看模板和多阶段工作流。「进展」按电脑、再按项目列出每个 Agent 在做什么：HarnessMesh 开的会话自动记录，终端里的 Claude Code、Codex 等用钩子或 `mesh_report` 上报（标「自报」），超过 30 分钟没有新消息的「进行中」标「可能停了」，读不到的配对电脑写明原因；一天内上报「等你」「卡住」的同时进「工作待办」的「需要处理」。见 [进展上报](progress-reports.md)。侧栏还可进入「Agents」「配对节点」和「设置与诊断」。设置页包含运行版本、Agent 检查、任务用量与项目预算、会话用量、磁盘与保留、协议兼容矩阵，以及本机发布的服务和转发连接。
+面板默认打开「运行与进展」，按电脑和项目查看执行状态。会话行显示标题、状态、最近一条获准的回复预览和用量。可从对应工作行或「最近委派」打开原请求回执。配对电脑离线时，面板显示上次确认的状态和时间。Claude Code、Codex 等原生客户端可通过钩子或 `mesh_report` 上报进展，面板标明「自报」。 [进展上报](progress-reports.md)
+
+在「工作待办」处理本机审批、工具授权和工件验收，切到「任务记录」查看历史、模板与工作流。「Agent 接入」负责 MCP／ACP 配置、接单授权和默认项目。「电脑与授权」用于配对、诊断连通性、设置名片发现和管理对端使用权限。「设置与诊断」包含运行版本、Agent 检查、用量与预算、磁盘保留和本机服务。切换验收期间，从侧栏底部的「旧版会话」可返回现有会话入口。
 
 ## 本机接入扫描
 
-在「Agents → 本机接入扫描」查看产品命令、MCP 配置、ACP 握手及登记状态。「已配置 · 等客户端加载」表示在用户配置中找到了本节点入口。需要实际派活时，先在原生客户端载入 MCP，再查目标 Agent。扫描显示最近一次结果，点「重新扫描」可刷新。缺少执行目录时可填写绝对路径，用于新登记的 Agent。已有多条匹配记录时，请在列表中绑定要沿用的 Agent。 [CLI 接入状态](mcp.md#查看本机接入状态)
+在「Agent 接入 → 本机接入扫描」查看产品命令、MCP 配置、ACP 握手及登记状态。「已配置 · 等客户端加载」表示在用户配置中找到了本节点入口。需要实际派活时，先在原生客户端载入 MCP，再查目标 Agent。扫描显示最近一次结果，点「重新扫描」可刷新。缺少执行目录时可填写绝对路径，用于新登记的 Agent。已有多条匹配记录时，请在列表中绑定要沿用的 Agent。 [CLI 接入状态](mcp.md#查看本机接入状态)
 
 Pi、DSH 和 OpenCode 在用户配置中尚无 HarnessMesh 时，卡片提供「预览 MCP 接入」。查看本机配置路径与将写入的命令，确认后保存。缺少可安装的 ACP 适配器时，从「设置 ACP」打开所选 Agent 的接入向导。 [原生 MCP 接入](mcp.md#pidsh-和-opencode)
 
@@ -25,7 +27,7 @@ Pi、DSH 和 OpenCode 在用户配置中尚无 HarnessMesh 时，卡片提供「
 
 ![在「接入 Agent」选择产品，查看本机检测或安装状态](images/agent-onboarding.png)
 
-在运行 Agent 的电脑打开面板，进入「Agents → 接入 Agent」。选择 Codex、Claude Code、Pi 或 DeepSeek Harness 后，面板会先找本机已经安装的 ACP 命令。缺少时可以点「安装推荐版本」，确认后使用本机 Node.js 和 npm 下载。推荐版本以界面显示为准。
+在运行 Agent 的电脑打开面板，进入「Agent 接入 → 接入 Agent」。选择 Codex、Claude Code、Pi 或 DeepSeek Harness 后，面板会先找本机已经安装的 ACP 命令。缺少时可以点「安装推荐版本」，确认后使用本机 Node.js 和 npm 下载。推荐版本以界面显示为准。
 
 - Pi：装的是适配器 `pi-acp`，它会启动本机的 `pi`，所以要先装好 Pi 本体（`npm install -g @earendil-works/pi-coding-agent`，0.81 或更新）。
 - DeepSeek Harness：需要 Node.js 24.9 或更新版本，装好后约 1.4 GB，下载要几分钟。PATH 上第一个 `node` 版本不够时，会在 PATH 其余位置和 nvm、fnm、Volta、asdf、mise、Homebrew、Pi 自带的 Node.js 目录里找一个够新的来安装和运行，并在登记时写入 `adapter.node_executable`。都不够新时会提示需要的版本和找到的最高版本。
@@ -105,7 +107,7 @@ Pi 的独立模型配置沿用本机的提示模板、技能、扩展和主题�
 
 在执行任务的电脑上安装官方 CLI。选「用它自己的登录」时，先在 `kimi` 内输入 `/login`，或运行 `mcode login` 登录 MiniMax（国际站使用 `mcode login --region global`）。选「自定义地址」时，为这个 Agent 填写服务地址、协议、Key 和模型 ID。Kimi Code 会员可以沿用 CLI 的登录；国内开放平台的 Key 请在「自定义地址」选择对应的国内站预设。[Kimi Code 安装指南](https://www.kimi.com/code/docs/kimi-code-cli/guides/getting-started.html) · [MiniMax Code 安装指南](https://github.com/MiniMax-AI/minimax-code#quick-start)
 
-在「Agents → 接入 Agent」选择对应产品，再选择项目并登记。HarnessMesh 会以 `kimi acp` 或 `mcode acp` 启动它。新会话中输入 `/` 即可查看这个项目里 Agent 公布的命令。当 Agent 通过 ACP 提供可选模型时，也可以在会话中切换模型。[Kimi ACP 文档](https://www.kimi.com/code/docs/kimi-code-cli/reference/kimi-acp.html) · [MiniMax ACP 命令](https://github.com/MiniMax-AI/minimax-code/blob/main/docs/tui-capabilities.md#acp-skill-commands)
+在「Agent 接入 → 接入 Agent」选择对应产品，再选择项目并登记。HarnessMesh 会以 `kimi acp` 或 `mcode acp` 启动它。新会话中输入 `/` 即可查看这个项目里 Agent 公布的命令。当 Agent 通过 ACP 提供可选模型时，也可以在会话中切换模型。[Kimi ACP 文档](https://www.kimi.com/code/docs/kimi-code-cli/reference/kimi-acp.html) · [MiniMax ACP 命令](https://github.com/MiniMax-AI/minimax-code/blob/main/docs/tui-capabilities.md#acp-skill-commands)
 
 MiniMax Code 0.8.1 默认使用 `Auto` 权限模式。在会话设置中可将 `Permission mode` 切为 `Ask`。MiniMax 在这两种模式下都可能直接允许项目内的写入。它向客户端请求许可时，HarnessMesh 会转给该会话的审批人。
 
@@ -114,7 +116,7 @@ MiniMax Code 0.8.1 默认使用 `Auto` 权限模式。在会话设置中可将 `
 ## DeepSeek Harness（DSH）
 
 1. 在执行 Agent 的电脑上安装 Node.js 24.9 或更新版本，然后在面板里点「安装推荐版本」，或运行 `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`。可用 `hmesh agent detect` 检查 HarnessMesh 能否找到 `dsh`。
-2. 在面板「Agents → 接入 Agent」选择「DeepSeek Harness (DSH)」，选择默认工作项目，预览后登记。执行端以 `dsh --profile acp` 启动。旧 headless 登记可用 `hmesh agent update <原 Agent ID> --config <ACP 配置文件>` 保留原 ID。
+2. 在面板「Agent 接入 → 接入 Agent」选择「DeepSeek Harness (DSH)」，选择默认工作项目，预览后登记。执行端以 `dsh --profile acp` 启动。旧 headless 登记可用 `hmesh agent update <原 Agent ID> --config <ACP 配置文件>` 保留原 ID。
 3. 在 HarnessMesh「Agents → 这个 Agent 的模型服务」选择「单独给它一个 key」连接 DeepSeek 官方服务。使用网关时，选「自定义地址」，填写协议、地址、Key 和网关的模型 ID。选「用它自己的登录」会沿用 DSH 的本机账号和模型设置。[官方模型设置指南](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/user/guide/providers.zh.md)
 4. 在「会话 → 新会话」选择刚登记的 Agent。输入 `/` 可查看可用操作，有模型选项时可用面板快捷方式 `/model` 切换。模型和推理强度均取自当前 DSH 会话。`/compact` 不在此版本的官方 ACP 接口中。执行进程重启后，下一轮会通过 `session/resume` 继续已有的 DSH 会话，历史消息由 HarnessMesh 展示。[官方 ACP 协议](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/acp/acp/README.md#protocol-contract)
 

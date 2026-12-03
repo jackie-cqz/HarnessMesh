@@ -13,12 +13,19 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/local/native/profiles/{id}", post(set_profile))
         .route("/local/native/profiles/{id}/rotate", post(rotate_profile))
         .route("/local/native/connect", post(connect))
-        .route("/local/native/receivers/{id}", post(set_receiver))
+        .route(
+            "/local/native/receivers/{id}",
+            get(receiver_settings).post(set_receiver),
+        )
         .route(
             "/local/native/discovery/{id}",
             get(cached_cards).post(set_discovery),
         )
         .route("/hmesh/v1/native/control", post(control))
+        .route(
+            "/local/native/discovery/{id}/settings",
+            get(discovery_settings),
+        )
         .route(
             "/hmesh/v1/native/requests/{kind}/{id}/waiting-origin",
             get(waiting_origin),
@@ -401,6 +408,23 @@ async fn set_receiver(
     Ok(Json(json!({"agent_id":id,"enabled":change.enabled})))
 }
 
+async fn receiver_settings(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    let (_, config) = s.store.agent(id)?;
+    Ok(Json(json!({
+        "enabled":s.store.native_receiver_enabled(id)?,
+        "configured":s.store.native_receiver_configured(id)?,
+        "own_project_id":config.agent.project_id,
+        "default_project_id":config.agent.session_project_id(),
+        "grants":s.store.native_receiver_grants(id)?,
+    })))
+}
+
 fn require_trusted(s: &AppState, node: Uuid) -> Result<()> {
     if node != s.card().node_id && s.store.peer(node)?.status != "trusted" {
         return Err(MeshError::new(
@@ -445,6 +469,20 @@ async fn cached_cards(
     } else {
         s.store.native_cards(id)?
     }))
+}
+
+async fn discovery_settings(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    require_trusted(&s, id)?;
+    Ok(Json(json!({
+        "enabled":s.store.native_discovery_enabled(id)?,
+        "cards":s.store.native_cards(id)?,
+    })))
 }
 
 pub(super) fn cards(s: &AppState) -> Result<Vec<PresenceCard>> {

@@ -1,6 +1,6 @@
 'use strict';
 // One read-only view of task execution, artifact acceptance and ACP owner work.
-// Links reuse existing inspectors; this module never submits or approves work.
+// Owner actions are explicit and read the current session before displaying choices.
 const inboxState={sessions:null,sessionsObserved:null,sessionError:null,overviewError:null,taskRows:[],taskListError:null,taskObserved:null,taskObservations:new Map(),sessionObservations:new Map(),failures:new Map(),loading:false,lastRefresh:0,daemonPid:null,epoch:0,cursor:0,filter:'attention'};
 const inboxCategoryNames={attention:'需要处理',approval:'本机审批',permission:'工具授权',execution:'执行中与等待',acceptance:'待验收',recent:'最近结果',all:'全部'};
 const inboxTaskLabels={PENDING_APPROVAL:'待审批',QUEUED:'已排队',RUNNING:'执行中',CANCELLING:'取消中',WAITING_INPUT:'等待输入',SUCCEEDED:'执行成功',FAILED:'执行失败',CANCELLED:'已取消',REJECTED:'已拒绝',EXPIRED:'已过期',UNKNOWN:'执行结果不确定',UNCONFIRMED:'提交尚未确认'};
@@ -13,6 +13,7 @@ function buildInboxItems({tasks=[],sessions=[],pairs=[],progress=[],localNodeId=
  const items=[];
  // An agent's own report that it waits for someone or cannot go on.
  for(const thread of progress){
+  if(localNodeId&&thread.node_id!==localNodeId)continue;
   const waiting=thread.state==='waiting';
   items.push({key:`progress:${thread.node_id}:${thread.thread_id}`,kind:'progress',id:thread.thread_id,title:thread.summary||thread.title||'Agent 的进展',nodeId:thread.node_id,category:'attention',status:thread.state,statusLabel:waiting?'Agent 在等你':'Agent 卡住了',acceptance:null,observedAt:progressObserved,cached:false,record:thread,needsOwner:false});
  }
@@ -96,7 +97,72 @@ async function inboxOpen(item){
  if(item.kind==='task'){await openTask(item.record);return;}
  if(item.kind==='progress'){progressShow(item.record);return;}
  if(item.kind==='pair'){showView('nodes');setTimeout(()=>document.querySelector(`.pair-check[data-request="${item.id}"]`)?.focus(),0);return;}
- showView('sessions');selectSession(item.record);
+ if(item.needsOwner)return reviewSessionWork(item);
+ const thread=progressState.board?.threads.find(thread=>thread.node_id===item.nodeId&&thread.session_id===item.id);
+ if(thread)progressShow(thread);else showView('progress');
+}
+
+async function reviewSessionWork(item){
+ const dialog=$('#session-work-dialog'),content=$('#session-work-content');
+ const note=el('p','form-note','正在核对会话状态…');
+ note.setAttribute('role','status');
+ content.replaceChildren(note);
+ dialog.showModal();
+ let busy=false;
+ const write=async(path,value)=>{
+  if(busy||!dialog.open)return;
+  busy=true;
+  for(const control of content.querySelectorAll('button'))control.disabled=true;
+  try{
+   const updated=unwrap(await api(path,{method:'POST',body:JSON.stringify(value)}));
+   noteInboxSession(updated);
+   dialog.close();
+   await refreshInbox(true);
+  }catch(error){
+   note.textContent=inboxProblem(error.code||error.message);
+   for(const control of content.querySelectorAll('button'))control.disabled=!canWrite();
+  }finally{busy=false;}
+ };
+ try{
+  const path=`/sessions/${item.id}`;
+  const page=unwrap(await api(`${path}/events?after=0&wait=0&status_only=true`));
+  if(!dialog.open||!note.isConnected)return;
+  const session=page.session;
+  const heading=el('h3','',session.title||'会话');
+  content.prepend(heading,meta([['执行电脑',nodeName(session.node_id)],['项目',session.project_id],['Agent',session.agent_name]]));
+  if(session.status==='pending_approval'&&!item.record._remote){
+   note.textContent='等待本机审批';
+   if(session.pending_message)content.append(el('pre','goal',session.pending_message));
+   const actions=el('div','detail-toolbar');
+   actions.append(button('拒绝','button secondary',()=>write(`${path}/reject`,{})),
+     button('批准','button',()=>write(`${path}/approve`,{})));
+   content.append(actions);
+  }else if(session.status==='waiting_permission'){
+   const pending=new Map();
+   let after=0;
+   for(let i=0;i<100;i++){
+    const batch=unwrap(await api(`${path}/events?after=${after}&wait=0`));
+    if(!dialog.open||!note.isConnected)return;
+    if(batch.session.status!=='waiting_permission')break;
+    for(const {kind,payload} of batch.events){
+     if(kind==='permission_request')pending.set(payload.key,payload);
+     if(kind==='permission_resolved')pending.delete(payload.key);
+     if(kind==='turn_end'||kind==='error')pending.clear();
+    }
+    if(!batch.events.length){after=null;break;}
+    after=batch.next;
+   }
+   if(after!==null)pending.clear();
+   note.textContent=pending.size?'等待工具授权':'授权请求已处理或当前无法读取';
+   for(const request of pending.values()){
+    const actions=el('div','detail-toolbar');
+    actions.append(...permissionButtons(request,item.record._remote,
+     (key,value)=>write(`${path}/permissions/${encodeURIComponent(key)}`,value)));
+    content.append(el('h4','',request.title||'工具授权'),actions);
+   }
+  }else note.textContent='当前会话没有待审批的操作';
+  for(const control of content.querySelectorAll('button'))control.disabled=!canWrite();
+ }catch(error){if(note.isConnected)note.textContent=inboxProblem(error.code||error.message);}
 }
 // Plain words for the read failures people meet most; other codes as they are.
 function inboxProblem(code){return ({PEER_UNREACHABLE:'对方电脑连不上',READ_UNAVAILABLE:'暂时读不到',VERIFICATION_UNAVAILABLE:'验收结果暂时读不到',UNAUTHENTICATED:'对方不认这台电脑',PERMISSION_DENIED:'对方不允许读取'})[code]||code;}
@@ -113,7 +179,7 @@ function inboxCard(item){
  const details=el('p','inbox-location',observedText?`${where} · ${observedText}`:where);details.title=item.id;if(item.observedAt)details.dataset.observedAt=item.observedAt;
  text.append(heading,title,details);
  const failure=inboxState.failures.get(item.key);if(failure)text.append(el('p','inbox-connection-note',`当前读取失败（${inboxProblem(failure)}），显示的是上次同步到的状态，没有重新执行。`));
- const actions=el('div','inbox-item-actions'),label=item.kind==='pair'?(item.needsOwner?'去批准':'查看'):item.kind==='progress'?'查看进展':item.kind==='task'?'查看任务与验收':item.category==='permission'?'审阅工具授权':item.category==='approval'?'审阅会话审批':'打开会话';
+ const actions=el('div','inbox-item-actions'),label=item.kind==='pair'?(item.needsOwner?'去批准':'查看'):item.kind==='progress'?'查看进展':item.kind==='task'?'查看任务与验收':item.category==='permission'?'审阅工具授权':item.category==='approval'?'审阅会话审批':'查看会话摘要';
  actions.append(button(label,'button secondary',()=>inboxOpen(item)));
  if(item.kind==='task'&&item.status==='UNCONFIRMED'&&item.requestId&&typeof recoverOriginal==='function'){
   const recover=button('检查原请求','text-button',()=>recoverOriginal(item.requestId));recover.disabled=!canWrite();actions.append(recover);

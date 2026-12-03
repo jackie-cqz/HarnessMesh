@@ -6,7 +6,12 @@
 //! report with `hmesh report` or the `mesh_report` MCP tool. A paired
 //! computer reads this computer's threads, and only speaks for its own.
 use crate::{Actor, ApiResult, AppState, sessions::sharing};
-use axum::{Extension, Json, Router, extract::State, http::HeaderMap, routing::get};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    routing::{get, post},
+};
 use hmesh_core::progress::*;
 use hmesh_core::sessions::{SessionRecord, SessionStatus};
 use hmesh_core::*;
@@ -157,6 +162,9 @@ fn update_session(
         title: String::new(),
         state: ProgressState::Working,
         summary: String::new(),
+        reply_preview: None,
+        request: None,
+        session_phase: None,
         detail: ProgressDetail::default(),
         links: vec![],
         reported: None,
@@ -168,6 +176,10 @@ fn update_session(
     thread.project = Some(progress_text(&project, MAX_PROGRESS_NAME_CHARS));
     let secrets = crate::sessions::agent_secrets(s, record.agent_id);
     thread.title = clean(&secrets, first_line_text(&title), MAX_PROGRESS_TITLE_CHARS);
+    if let Some(text) = record.last_final_text.as_deref() {
+        thread.reply_preview =
+            Some(progress_summary(&redact(&secrets, text))).filter(|preview| !preview.is_empty());
+    }
     change(&mut thread);
     thread.detail.turns = Some(record.turns);
     let (state, summary) = session_state(record, &thread.detail);
@@ -428,6 +440,9 @@ pub fn report(
         title: String::new(),
         state: report.state,
         summary: String::new(),
+        reply_preview: None,
+        request: None,
+        session_phase: None,
         detail: ProgressDetail::default(),
         links: vec![],
         reported: None,
@@ -503,7 +518,68 @@ fn own_threads(s: &AppState) -> Result<Vec<ProgressThread>> {
         .progress_threads(hmesh_store::MAX_PROGRESS_THREADS)?
         .into_iter()
         .filter(|t| t.node_id == node && !t.session_id.is_some_and(|id| hidden.contains(&id)))
+        .map(|mut thread| {
+            if let Some(session) = thread.session_id.and_then(|id| s.store.session(id).ok()) {
+                project_session_thread(s, &session, &mut thread, None);
+            }
+            thread
+        })
         .collect())
+}
+
+fn project_session_thread(
+    s: &AppState,
+    session: &SessionRecord,
+    thread: &mut ProgressThread,
+    sender: Option<Uuid>,
+) {
+    thread.request = s
+        .store
+        .latest_session_turn(session.session_id, sender, false)
+        .ok()
+        .flatten()
+        .map(|(source_node_id, receipt)| ProgressRequest {
+            request_id: receipt.request_id,
+            source_node_id,
+        });
+    thread.session_phase = session
+        .stop_requested
+        .map(|_| "cancelling")
+        .or_else(|| {
+            (session.status == SessionStatus::Running
+                && s.store
+                    .session_workspace_wait(session.session_id, session.active_turn_id)
+                    .ok()
+                    .flatten()
+                    .is_some())
+            .then_some("waiting_workspace")
+        })
+        .or_else(|| {
+            let request = thread.request.as_ref()?;
+            (session.status == SessionStatus::Running
+                && s.store
+                    .native_waiting_on_origin(
+                        request.source_node_id,
+                        session.node_id,
+                        hmesh_core::native_delegation::DelegationKind::Session,
+                        request.request_id,
+                    )
+                    .unwrap_or(false))
+            .then_some("waiting_origin_confirmation")
+        })
+        .or(match session.status {
+            SessionStatus::PendingApproval => Some("pending_approval"),
+            SessionStatus::WaitingPermission => Some("waiting_permission"),
+            _ => None,
+        })
+        .map(str::to_owned);
+    if thread.reply_preview.is_none() {
+        thread.reply_preview = session
+            .last_final_text
+            .as_deref()
+            .map(progress_summary)
+            .filter(|preview| !preview.is_empty());
+    }
 }
 
 fn scope_thread(
@@ -518,6 +594,22 @@ fn scope_thread(
             let access = sharing::access(s, policy, actor, &session);
             if !access.list {
                 return None;
+            }
+            project_session_thread(s, &session, &mut thread, Some(actor.node_id));
+            if !access.read_history {
+                // A grant to read the caller's results cannot disclose replies
+                // from other callers or from the executor's own conversation.
+                thread.reply_preview = None;
+                if sharing::read_current_result(policy, actor, &session, access) {
+                    thread.reply_preview = s
+                        .store
+                        .latest_session_turn(id, Some(actor.node_id), true)
+                        .ok()
+                        .flatten()
+                        .and_then(|(_, receipt)| receipt.final_text)
+                        .map(|text| progress_summary(&text))
+                        .filter(|preview| !preview.is_empty());
+                }
             }
             let usage = sharing::read_usage(s, policy, actor, &session, access)
                 .then(|| thread.detail.usage.take())
@@ -781,10 +873,54 @@ async fn peer_threads(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/local/progress", get(board).post(owner_report))
+        .route(
+            "/local/progress/sessions/{id}/receipt",
+            get(execution_receipt),
+        )
+        .route(
+            "/local/progress/sessions/{id}/cancel",
+            post(cancel_execution),
+        )
         .route("/hmesh/v1/progress", get(peer_threads))
         .route(SCOPED_PEER_ROUTE, get(peer_threads))
 }
 
+async fn execution_receipt(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(session): Path<Uuid>,
+    Query(request): Query<ProgressRequest>,
+) -> ApiResult<hmesh_core::sessions::SessionTurnReceipt> {
+    s.owner(&headers, &c)?;
+    Ok(Json(read_execution_receipt(&s, session, request)?))
+}
+
+fn read_execution_receipt(
+    s: &AppState,
+    session: Uuid,
+    request: ProgressRequest,
+) -> Result<hmesh_core::sessions::SessionTurnReceipt> {
+    let (_, receipt) = s
+        .store
+        .session_turn_receipt(request.source_node_id, request.request_id)?
+        .filter(|(_, receipt)| receipt.session_id == session)
+        .ok_or_else(|| MeshError::new(ErrorCode::TaskUnknown, "no such execution receipt"))?;
+    Ok(receipt)
+}
+
+async fn cancel_execution(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(session): Path<Uuid>,
+    Json(request): Json<ProgressRequest>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    let receipt = read_execution_receipt(&s, session, request)?;
+    crate::sessions::cancel_turn(&s, session, Some(receipt.turn_id), None)?;
+    Ok(Json(serde_json::json!({"turn_id":receipt.turn_id})))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,6 +937,9 @@ mod tests {
             title: id.into(),
             state,
             summary: "字".repeat(words),
+            reply_preview: None,
+            request: None,
+            session_phase: None,
             detail: ProgressDetail::default(),
             links: vec![],
             reported: None,

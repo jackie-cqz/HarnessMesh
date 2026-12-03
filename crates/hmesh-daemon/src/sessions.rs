@@ -2316,7 +2316,7 @@ fn cancel(s: &AppState, id: Uuid) -> Result<SessionRecord> {
     cancel_turn(s, id, None, None)
 }
 
-fn cancel_turn(
+pub(crate) fn cancel_turn(
     s: &AppState,
     id: Uuid,
     expected: Option<Uuid>,

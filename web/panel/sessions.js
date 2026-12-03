@@ -397,11 +397,11 @@ function openPermissions(){
 // The agent's own options, in the order a person reads them: say no, then yes.
 const permissionKinds=[['reject_once','拒绝','button secondary'],['reject_always','始终拒绝','button secondary'],['allow_always','始终允许','button secondary'],['allow_once','允许一次','button']];
 const permissionNames=Object.fromEntries(permissionKinds.map(([kind,name])=>[kind,name]));
-function permissionButtons(p,remote){
+function permissionButtons(p,remote,answer=answerPermission){
   const offered=(Array.isArray(p.options)?p.options:[]).filter(o=>permissionNames[o.kind]);
   // Another computer only ever answers once; lasting choices are made on the agent's computer.
   const usable=offered.filter(o=>!remote||o.kind.endsWith('_once'));
-  if(!usable.length)return [button('拒绝','button secondary',()=>answerPermission(p.key,{allow:false})),button('允许一次','button',()=>answerPermission(p.key,{allow:true}))];
+  if(!usable.length)return [button('拒绝','button secondary',()=>answer(p.key,{allow:false})),button('允许一次','button',()=>answer(p.key,{allow:true}))];
   const buttons=[];
   for(const [kind,,cls] of permissionKinds){
     const same=usable.filter(o=>o.kind===kind);
@@ -409,7 +409,7 @@ function permissionButtons(p,remote){
       const name=same.length>1&&option.name?option.name:permissionNames[kind];
       const allow=kind.startsWith('allow');
       const body=!remote&&option.option_id?{allow,option_id:option.option_id}:{allow};
-      const b=button(name,cls,()=>answerPermission(p.key,body));
+      const b=button(name,cls,()=>answer(p.key,body));
       if(option.name)b.title=option.name;
       buttons.push(b);
     }

@@ -42,3 +42,15 @@
 .progress-row-actions{flex-shrink:0}
 .progress-foot{margin-top:4px}
 @media(max-width:700px){.progress-row{flex-direction:column;padding:12px 14px;gap:10px}.progress-filters button{padding:7px 9px}.progress-row .button{max-width:100%}}
+
+body:not([data-panel-view="sessions"]) #sidebar-directory { visibility: hidden; }
+.legacy-sessions-link { color: var(--muted); }
+.progress-reply { margin: .4rem 0 .55rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+.progress-row[data-stale="true"] .progress-meta { opacity: .8; }
+.progress-usage { display: flex; flex-wrap: wrap; gap: .25rem .7rem; margin: .35rem 0 0; }
+
+@media (max-width: 700px) {
+  body:not([data-panel-view="sessions"]) #sidebar-toggle { display: none; }
+  .sidebar-bottom:has(.legacy-sessions-link) { display: flex; padding: 0; border: 0; margin: 4px 0 0; }
+  .sidebar-bottom .local-scope { display: none; }
+}

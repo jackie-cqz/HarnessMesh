@@ -114,7 +114,13 @@ try {
   origin.mesh.call(['pair', 'approve', pairing.request_id, '--expect-fingerprint', worker.card.fingerprint]);
   worker.mesh.call(['peers', 'agent-access', origin.card.node_id, '--agent', agent.agent_id, '--project', 'ux-project', 'use']);
   const policy = join(root, 'worker-policy.toml');
-  writeFileSync(policy, ['[default]', 'action="deny"', '[peers]', 'default="confirm"', '[[grant]]', `peer="${origin.card.node_id}"`, `agent="${agent.agent_id}"`, 'project="ux-project"', 'actions=["agent.read","task.submit"]', 'require_approval=true', ''].join('\n'));
+  writeFileSync(policy, [
+    '[default]', 'action="deny"', '[peers]', 'default="confirm"',
+    '[[grant]]', `peer="${origin.card.node_id}"`, `agent="${agent.agent_id}"`,
+    'project="ux-project"', 'actions=["agent.read","task.submit"]', 'require_approval=true',
+    '[[artifact_exports]]', `peer="${origin.card.node_id}"`, `agent="${agent.agent_id}"`,
+    'project="ux-project"', 'paths=["out/health.json"]', '',
+  ].join('\n'));
   worker.mesh.call(['policy', '--file', policy]);
   // --allow-model reaches only this explicitly registered test double, never a real Harness.
   const probe = worker.mesh.call(['agent', 'verify', agent.agent_id, '--allow-model', '--prompt', 'fixture:create']);
@@ -217,7 +223,7 @@ try {
   pass(stage);
 
   stage = 'receiver-inbox-and-approval-preflight';
-  // The start page (sessions) counts pending approvals in the navigation; the banner is on the other pages.
+  // The start page counts pending approvals in the navigation.
   await owner.locator('#nav-inbox-count').filter({ hasText: '1' }).waitFor();
   await owner.locator('[data-view="inbox"]').click();
   await owner.locator('[data-work-area="tasks"]').click();
@@ -272,12 +278,12 @@ try {
   // toolbar button that would itself move focus away from the active textarea.
   await page.evaluate(() => readDetail(state.detailVersion));
   await page.locator('#task-read-error').waitFor();
-  assert(interrupted && await expectedInput.inputValue() === unsentValue, 'A failed detail read discarded the unsent verification draft');
-  assert(await originalInput.evaluate(node => node.isConnected && node === document.activeElement), 'A failed detail read replaced the active input or stole focus');
+  assert(interrupted && await expectedInput.count() === 0, 'A failed detail read left a protected artifact form visible');
+  assert(!await originalInput.evaluate(node => node.isConnected), 'A failed detail read kept the protected form attached');
   await page.unroute(taskDetailsUrl, interruptOneRead);
   await page.evaluate(() => readDetail(state.detailVersion));
   await page.locator('#task-read-error').waitFor({ state: 'hidden' });
-  assert(await expectedInput.inputValue() === unsentValue && await originalInput.evaluate(node => node.isConnected && node === document.activeElement), 'Successful read recovery discarded the active draft or focus');
+  assert(await expectedInput.inputValue() === unsentValue && await expectedInput.evaluate(node => node === document.activeElement), 'Successful read recovery discarded the active draft or focus');
   await originalInput.dispose();
   pass(stage);
 

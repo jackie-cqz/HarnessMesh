@@ -112,6 +112,7 @@ try{
    problems.push(`${name}: ${new URL(m.location().url||page.url()).pathname}: ${m.text()}`);
   });
   await page.goto(url);await page.locator('#local-name').filter({hasText:name}).waitFor({state:'attached'});
+  await page.locator('#new-session').click();
   return page;
  }
  const page=await open(urlA,'mac-a');
