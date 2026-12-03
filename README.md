@@ -163,7 +163,7 @@ No Tailscale needed:
 ```
 
 1. Open the link the panel prints. In **Agent 接入**, choose **接入 Agent**, then select your product.
-2. Open **发起委派**, confirm the MCP setup and reload the native client. For another configuration of the same product, switch to that client configuration before opening the picker.
+2. Open **发起委派**, confirm the MCP setup and reload the native client. To add another configuration of the same product, start the daemon and the native client with the same selected configuration directory, then open the picker. For Pi, use `PI_CODING_AGENT_DIR`.
 3. On the receiving Agent, open **接收委派**, select a project, check ACP, then explicitly verify execution and open the allowed source. From your native client, call `mesh_list_agents` and `mesh_send`. Open **运行与进展** to see the result.
 
 MCP and ACP handshakes make no model request. Execution verification and delegated work can use a model. Use `--data-dir /absolute/path` for a separate node.
