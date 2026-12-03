@@ -361,16 +361,28 @@ fn turn_usage(latest: Option<&Value>, fresh: bool, reported: Option<&Value>) -> 
         );
         let read = field("cachedReadTokens");
         let write = field("cachedWriteTokens");
-        (total.is_some() || input.is_some() || output.is_some() || read.is_some() || write.is_some()).then(|| {
-            json!({
+        (total.is_some()
+            || input.is_some()
+            || output.is_some()
+            || read.is_some()
+            || write.is_some())
+        .then(|| {
+            let mut turn = json!({
                 "total_tokens":total,
                 "input_tokens":input,
                 "output_tokens":output,
                 "thought_tokens":field("thoughtTokens"),
                 "cached_read_tokens":read,
                 "cached_write_tokens":write,
-                "input_includes_cached_read":u["inputIncludesCachedRead"] == true && matches!((read,input),(Some(read),Some(input)) if read <= input),
-            })
+            });
+            // An omitted ACP flag does not establish how the provider counts input.
+            if let Some(includes_cache) = u["inputIncludesCachedRead"].as_bool()
+                && (!includes_cache
+                    || matches!((read, input), (Some(read), Some(input)) if read <= input))
+            {
+                turn["input_includes_cached_read"] = json!(includes_cache);
+            }
+            turn
         })
     });
     if !fresh && tokens.is_none() {
@@ -4250,7 +4262,7 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use super::{chosen_outcome, is_retry_notice, is_startup_banner};
+    use super::{chosen_outcome, is_retry_notice, is_startup_banner, turn_usage};
     use hmesh_core::ErrorCode;
     use serde_json::{Value, json};
 
@@ -4328,5 +4340,33 @@ mod tests {
         ));
         assert!(!is_retry_notice("Retry finished, resuming. 好的"));
         assert!(!is_retry_notice("答案是 4"));
+    }
+
+    #[test]
+    fn turn_usage_keeps_only_reported_and_consistent_cache_scope() {
+        let cases = [
+            (json!({"inputTokens":10,"cachedReadTokens":5}), None),
+            (
+                json!({"inputTokens":10,"cachedReadTokens":5,"inputIncludesCachedRead":true}),
+                Some(true),
+            ),
+            (
+                json!({"inputTokens":10,"cachedReadTokens":15,"inputIncludesCachedRead":false}),
+                Some(false),
+            ),
+            (
+                json!({"inputTokens":10,"cachedReadTokens":15,"inputIncludesCachedRead":true}),
+                None,
+            ),
+        ];
+        for (report, expected) in cases {
+            let usage = turn_usage(None, false, Some(&report)).unwrap();
+            assert_eq!(
+                usage
+                    .pointer("/turn/input_includes_cached_read")
+                    .and_then(Value::as_bool),
+                expected
+            );
+        }
     }
 }
