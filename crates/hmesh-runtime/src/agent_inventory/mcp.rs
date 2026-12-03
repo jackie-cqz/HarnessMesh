@@ -138,16 +138,18 @@ pub(super) fn bounded_config(file: &Path) -> Result<Option<String>, ()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         _ => return Err(()),
     }
+    read_config(&fs::File::open(file).map_err(|_| ())?).map(Some)
+}
+
+pub(super) fn read_config(file: &fs::File) -> Result<String, ()> {
     let mut contents = String::new();
-    fs::File::open(file)
-        .map_err(|_| ())?
-        .take(LIMIT + 1)
+    file.take(LIMIT + 1)
         .read_to_string(&mut contents)
         .map_err(|_| ())?;
     if contents.len() as u64 > LIMIT {
         return Err(());
     }
-    Ok(Some(contents))
+    Ok(contents)
 }
 
 impl Format {

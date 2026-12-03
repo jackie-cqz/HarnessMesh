@@ -515,6 +515,24 @@ try {
     assert(response.structuredContent.request_id === request_id, 'Test recipe lost its request ID');
     return response.structuredContent;
   }
+  async function approveRecipe(id) {
+    try {
+      worker.mesh.call(['task', 'approve', id]);
+    } catch (error) {
+      if (!String(error).includes('task approve: PEER_UNREACHABLE')) throw error;
+      // A delayed approval response is ambiguous. Check the original receipt
+      // before continuing, without issuing the approval again.
+      await until(() => {
+        try {
+          const task = worker.mesh.call(['task', 'show', id]);
+          return ['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED'].includes(task.status);
+        } catch (observationError) {
+          if (!String(observationError).includes('task show: PEER_UNREACHABLE')) throw observationError;
+          return false;
+        }
+      }, 20, 'Timed-out recipe approval was not confirmed in its original receipt');
+    }
+  }
   const listBefore = (await mcp.tool('mesh_list_test_recipes', {node_id: target.node_id})).structuredContent.test_recipes;
   assert(listBefore.length === 0, 'Pairing exposed recipes with no grant');
   const withoutRecipeGrant = await submitRecipe(fixed);
@@ -540,7 +558,7 @@ try {
   const disconnectedOrigin = once(origin.child, 'exit');
   origin.mesh.call(['daemon', 'stop']);
   await disconnectedOrigin;
-  worker.mesh.call(['task', 'approve', red.request_id]);
+  await approveRecipe(red.request_id);
   const sealedWhileOffline = await finished(worker, red.request_id);
   assert(sealedWhileOffline.status === 'FAILED', 'Checker did not complete while the origin was offline');
   const executorRestart = once(worker.child, 'exit');
@@ -579,11 +597,11 @@ try {
   writeFileSync(policy,recipePolicy);
   worker.mesh.call(['policy','--file',policy]);
   const noTests = await submitRecipe(zero);
-  worker.mesh.call(['task', 'approve', noTests.request_id]);
+  await approveRecipe(noTests.request_id);
   const empty = await testReceipt(noTests.request_id, 'no_tests');
   assert(empty.exit_code === 0 && empty.tests.total === 0, 'A zero-case exit was misreported');
   const stalled = await submitRecipe(timeout, {limits:{timeout_seconds:1,max_output_bytes:4096}});
-  worker.mesh.call(['task', 'approve', stalled.request_id]);
+  await approveRecipe(stalled.request_id);
   assert((await testReceipt(stalled.request_id, 'timed_out')).exit_code === null, 'Timeout had an invented natural exit code');
   pass(stage);
 

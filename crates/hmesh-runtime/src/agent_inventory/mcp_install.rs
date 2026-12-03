@@ -258,9 +258,7 @@ pub(super) fn write_config(
             .map_err(failed)?;
     }
     temp.as_file().sync_all().map_err(failed)?;
-    if resolved_file(path)? != target
-        || mcp::bounded_config(path).ok() != Some(before.map(str::to_owned))
-    {
+    if resolved_file(path)? != target || !config_unchanged(path, existing.as_ref(), before) {
         return Err(changed());
     }
     if before.is_some() {
@@ -276,6 +274,44 @@ pub(super) fn write_config(
         })?;
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn config_unchanged(path: &Path, _locked: Option<&fs::File>, before: Option<&str>) -> bool {
+    mcp::bounded_config(path).is_ok_and(|contents| contents.as_deref() == before)
+}
+
+#[cfg(windows)]
+fn config_unchanged(path: &Path, locked: Option<&fs::File>, before: Option<&str>) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    fn file_id(file: &fs::File) -> Option<(u64, [u8; 16])> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: the handle is borrowed from a live File and the output is a
+        // writable FILE_ID_INFO of the exact size expected by FileIdInfo.
+        let found = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        (found != 0).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+    }
+
+    let Some((locked, before)) = locked.zip(before) else {
+        return mcp::bounded_config(path).is_ok_and(|contents| contents.is_none());
+    };
+    // An exclusive Windows lock blocks reads from another handle, even in
+    // this process. Compare identities to detect replacement at the path.
+    let current = fs::File::open(path).ok().and_then(|file| file_id(&file));
+    current.is_some()
+        && current == file_id(locked)
+        && mcp::read_config(locked).as_deref() == Ok(before)
 }
 
 impl Layout {
