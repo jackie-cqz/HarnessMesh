@@ -178,6 +178,7 @@ async fn native_mcp_only_source_previews_an_explicit_local_project() {
     let instance = Instance::load(&dir).unwrap();
     let store = Store::open(&dir.join("state.sqlite3")).unwrap();
     let profile = NativeProfile {
+        receiver_agent_id: None,
         profile_id: Uuid::new_v4(),
         harness: HarnessKind::Pi,
         label: "Pi".into(),

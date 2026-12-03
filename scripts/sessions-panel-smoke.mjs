@@ -1,3 +1,4 @@
+import {openPanelAdvanced,openPanelLegacyDraft} from './acceptance/common.mjs';
 // Real browser + two real TLS nodes driving agent sessions. The only agent is
 // the ACP test fixture; no model is called.
 import {spawn,spawnSync} from 'node:child_process';
@@ -36,7 +37,7 @@ async function panel(node){
 // too, as 停止本轮 (stop), and a click then stops the turn instead.
 async function readyToSend(page){await page.waitForFunction(()=>{const send=document.querySelector('#composer-send');return !send.disabled&&!send.classList.contains('stop');},null,{timeout:30000});}
 async function chooseAgent(page,name,group){
- await page.locator('nav [data-view="agents"]').click();
+ await openPanelAdvanced(page,'legacy-agents');
  await page.locator('[data-agent-filter="all"]').click();
  let card=page.locator('#agent-list .entity-card').filter({has:page.getByRole('heading',{name,exact:true})});
  if(group)card=card.filter({has:page.locator('.entity-harness',{hasText:group})});
@@ -81,7 +82,7 @@ try{
  const problems=[];page.on('pageerror',e=>problems.push(e.message));page.on('console',m=>{if(m.type()==='error')problems.push(m.text());});
  await page.goto(ready.url);await page.locator('#local-name').filter({hasText:'mac-a'}).waitFor({state:'attached'});
  stage='Agents directory lists this computer and its peers';
- await page.locator('nav [data-view="agents"]').click();
+ await openPanelAdvanced(page,'legacy-agents');
  const cards=page.locator('#agent-list .entity-card');
  await cards.filter({hasText:'mac-a（本机）'}).getByRole('heading',{name:'helper',exact:true}).waitFor();
  await cards.filter({hasText:'mac-b'}).getByRole('heading',{name:'worker',exact:true}).waitFor();
@@ -104,7 +105,7 @@ try{
  await page.unroute('**/api/sessions',partialReply);
  await until(async()=>{await page.evaluate(()=>loadSessions());return await workerCard.getByRole('button',{name:'开会话'}).isEnabled();},15,'session directory failed to recover');
  await settle(page);await page.screenshot({path:join(shots,'overview-light.png')});
- await page.locator('#new-session').click();await page.locator('#conversation-empty').waitFor();
+ await openPanelLegacyDraft(page);await page.locator('#conversation-empty').waitFor();
  await page.locator('#hero-target button').click();
  await cards.filter({has:page.getByRole('heading',{name:'pico',exact:true})}).getByRole('button',{name:'开会话',exact:true}).click();
  await page.locator('#hero-target .product-icon[data-product=pi]').waitFor();
@@ -174,7 +175,7 @@ try{
  assert(await row('compact').count()===0,'old commands survived an empty ACP announcement');
  b.mesh.call(['peers','access',a.card.node_id,'auto']);
  stage='OpenCode slash catalog and model alias';
- await page.locator('#new-session').click();await chooseAgent(page,'coder');
+ await openPanelLegacyDraft(page);await chooseAgent(page,'coder');
  await page.locator('#hero-input').fill('/');await row('models').waitFor();
  assert(await row('model').count()===0,'OpenCode offered the Pi model spelling');
  await input.fill('/models fixture-large');await page.locator('#composer-send').click();
@@ -183,7 +184,7 @@ try{
  await input.fill('/');await row('compact').waitFor();await input.press('Escape');
  assert(await page.locator('#command-menu').isHidden(),'Escape did not dismiss the list');
  stage='DSH model shortcut without native commands';
- await page.locator('#new-session').click();await chooseAgent(page,'deepseek');
+ await openPanelLegacyDraft(page);await chooseAgent(page,'deepseek');
  await page.locator('#hero-input').fill('/');
  await row('model').getByText(/面板快捷方式/).waitFor();
  assert(await options.getByRole('option').count()===1,'DSH offered an unannounced command');
@@ -196,7 +197,7 @@ try{
  assert(sent.length===beforeUnknown,'unavailable DSH command was sent to the agent');
  for(const name of ['kimi-local','minimax-peer']){
    stage=name+' commands and model selector';
-   await page.locator('#new-session').click();await chooseAgent(page,name);
+   await openPanelLegacyDraft(page);await chooseAgent(page,name);
    await page.locator('#hero-input').fill('/');
    await row('compact').waitFor();
    await row('model').getByText(/面板快捷方式/).click();
@@ -256,14 +257,14 @@ try{
  await stream(page).getByText('model=fixture-large mode=ask effort=low').waitFor({timeout:30000});
  await settle(page);await page.screenshot({path:join(shots,'settings-composer.png')});
  stage='reload keeps the conversation available from the compatibility view';
- await page.reload();await page.locator('#local-name').filter({hasText:'mac-a'}).waitFor({state:'attached'});
- await page.locator('#new-session').click();
+ await page.reload();await openPanelAdvanced(page,'sessions');await page.locator('#local-name').filter({hasText:'mac-a'}).waitFor({state:'attached'});
+ await openPanelLegacyDraft(page);
  await page.locator('.session-row').filter({hasText:'fixture:permission'}).first().click();
  await stream(page).getByText('Echo #2: from the panel').waitFor({timeout:30000});
  await stream(page).getByText('Permission granted: notes.txt edited.').waitFor();
  stage='new session with chosen settings';
  // Settings the agent offered last time can be chosen before the first message.
- await page.locator('#new-session').click();await page.locator('#conversation-empty').waitFor();
+ await openPanelLegacyDraft(page);await page.locator('#conversation-empty').waitFor();
  await chooseAgent(page,'worker');
  const heroModel=page.locator('#hero-settings select[aria-label="模型"]');await heroModel.waitFor({timeout:30000});
  await heroModel.selectOption('fixture-large');await page.locator('#hero-settings select[aria-label="模式"]').selectOption('code');
@@ -296,7 +297,7 @@ try{
  assert(await page.locator('#composer-send').isDisabled(),'closed session still accepts messages');
  stage='model service on the agents page';
  const secret='fixture-secret-0123456789';
- await page.locator('[data-view="agents"]').click();
+ await openPanelAdvanced(page,'legacy-agents');
  const helperCard=page.locator('#agent-list .entity-card').filter({hasText:'helper'});
  await helperCard.getByRole('button',{name:'模型服务'}).click();
  await page.locator('#service-dialog[open]').waitFor();
@@ -320,7 +321,7 @@ try{
  assert(!(await page.content()).includes(secret),'secret visible in the conversation');
  stage='model list and connection test';
  const coderCard=page.locator('#agent-list .entity-card').filter({hasText:'coder'});
- await page.locator('[data-view="agents"]').click();
+ await openPanelAdvanced(page,'legacy-agents');
  await coderCard.getByRole('button',{name:'模型服务'}).click();
  await page.locator('#service-dialog[open]').waitFor();
  await page.locator('#service-modes').getByRole('radio',{name:/自定义地址/}).click();
@@ -454,7 +455,7 @@ try{
  assert(usageText.includes('1.2k / 128.0k')&&usageText.includes('总 40 · 输入 30 / 输出 10')&&usageText.includes('累计费用合计 $0.0125'),'session usage row incomplete: '+usageText);
  await settle(page);await usageBox.screenshot({path:join(shots,'session-usage.png')});
  stage='compact navigation on mobile';
- await page.locator('#new-session').click();
+ await openPanelLegacyDraft(page);
  await page.setViewportSize({width:390,height:720});
  const directory=page.locator('#sidebar-directory'),directoryToggle=page.locator('#sidebar-toggle');
  assert(await directory.isHidden(),'mobile directory takes up space before being opened');
@@ -470,9 +471,9 @@ try{
  const shade=await page.evaluate(()=>{const lum=c=>{const m=c.match(/[\d.]+/g).map(Number);return (0.2126*m[0]+0.7152*m[1]+0.0722*m[2])/255;};return {page:lum(getComputedStyle(document.body).backgroundColor),sidebar:lum(getComputedStyle(document.querySelector('.sidebar')).backgroundColor),text:lum(getComputedStyle(document.querySelector('.msg.agent .msg-text')).color)};});
  assert(shade.page<0.1&&shade.sidebar<0.15&&shade.sidebar>=shade.page&&shade.text>0.8,`dark theme not applied: ${JSON.stringify(shade)}`);
  await settle(page);await page.screenshot({path:join(shots,'sessions-dark.png')});
- await page.locator('#new-session').click();await settle(page);await page.screenshot({path:join(shots,'hero-dark.png')});
+ await openPanelLegacyDraft(page);await settle(page);await page.screenshot({path:join(shots,'hero-dark.png')});
  await page.locator('[data-view="inbox"]').click();await settle(page);await page.screenshot({path:join(shots,'inbox-dark.png')});
- await page.locator('[data-view="agents"]').click();await settle(page);await page.screenshot({path:join(shots,'agents-dark.png')});
+ await openPanelAdvanced(page,'legacy-agents');await settle(page);await page.screenshot({path:join(shots,'agents-dark.png')});
  await page.locator('#agent-list .entity-card').filter({hasText:'helper'}).getByRole('button',{name:'模型服务'}).click();
  await page.locator('#service-dialog[open]').waitFor();await settle(page);await page.screenshot({path:join(shots,'service-dialog-dark.png')});
  await page.locator('#service-cancel').click();
@@ -484,10 +485,10 @@ try{
  await page.locator('#service-cancel').click();
  await page.locator('.theme-options label[title="浅色"]').click();
  stage='narrow window';
- await page.locator('#new-session').click();
+ await openPanelLegacyDraft(page);
  await page.locator('.session-row').filter({hasText:'fixture:permission'}).first().click();
  await page.setViewportSize({width:720,height:900});await settle(page);await page.screenshot({path:join(shots,'sessions-narrow.png'),fullPage:true});
- await page.locator('[data-view="agents"]').click();
+ await openPanelAdvanced(page,'legacy-agents');
  await page.locator('#agent-list .entity-card').filter({hasText:'coder'}).getByRole('button',{name:'模型服务'}).click();
  await page.locator('#service-dialog[open]').waitFor();await page.locator('#service-test').click();
  await page.locator('#service-test-result.ok').waitFor({timeout:30000});await settle(page);await page.screenshot({path:join(shots,'service-test-narrow.png')});

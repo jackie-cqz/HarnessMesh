@@ -1,6 +1,8 @@
 DROP TRIGGER IF EXISTS native_stop_descendants;
 DROP INDEX IF EXISTS artifact_sets_expiry;
 ALTER TABLE artifact_sets DROP COLUMN expires_at;
+DROP TABLE IF EXISTS native_usage_samples;
+DROP TABLE IF EXISTS native_usage_scope;
 DROP TABLE IF EXISTS native_discovery;
 DROP TABLE IF EXISTS native_session_owners;
 DROP TABLE IF EXISTS native_delegations;

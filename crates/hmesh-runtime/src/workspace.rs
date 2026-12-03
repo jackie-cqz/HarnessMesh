@@ -54,6 +54,10 @@ pub fn prepare(
 ) -> Result<AgentConfig> {
     let requested = task.request.git_version.as_ref();
     if config.project.workspace_mode == "shared" && requested.is_none() {
+        store.workspace_put(
+            task.task_id,
+            &json!({"task_id":task.task_id,"attempt_id":task.last_attempt_id,"state":"shared"}),
+        )?;
         return Ok(config.clone());
     }
     let executable = executable(config)?;

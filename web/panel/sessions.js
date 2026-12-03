@@ -22,6 +22,7 @@ const sessionNotes=[
   [/^continued a session the agent already had; this agent does not show/,'已接上 Agent 里已有的会话；这个 Agent 不回放之前的记录。'],
   [/^continued a session the agent already had/,'已接上 Agent 里已有的会话，上面是之前的记录。如果终端里还开着这个会话，先关掉它，避免两边同时写。'],
   [/^this agent cannot continue its earlier sessions/,'这个 Agent 不能接着它之前的会话'],
+  [/^this agent cannot restore the original conversation.*/,'这个 Agent 无法恢复原会话。可以手动新建会话。'],
   [/^this project is no longer shared/,'这个项目已经不再共享给配对的电脑'],
   [/^the turn was interrupted because HarnessMesh restarted/,'HarnessMesh 重启，这一轮被中断'],
   [/^Retrying \(attempt \d+\/\d+/,'模型服务在重试，稍等'],
@@ -105,14 +106,8 @@ async function loadSessions(){
     // Projects come with the list so sessions are grouped under them at once.
     const [reply]=await Promise.all([api('/sessions'),typeof readProjects==='function'?readProjects():null]);
     if(reply.nodes?.data){
-      const previous=new Map(conv.nodes.map(node=>[node.node_id,node]));
-      conv.nodes=reply.nodes.data.map(node=>{
-        const last=previous.get(node.node_id);
-        // Keep the names of an offline peer's Agents and shared projects for
-        // the draft while blocking session creation until a fresh reply.
-        return !node.reachable&&last?{...node,agents:last.agents,projects:last.projects,agent_kinds:last.agent_kinds}:node;
-      });
-    }else if(state.view==='agents'){
+      updateAgentDirectory(reply.nodes.data);
+    }else if(['agents','legacy-agents'].includes(state.view)){
       conv.nodes=await readRegistryDirectory();
     }else{
       conv.nodes=conv.nodes.map(node=>({...node,reachable:false}));
@@ -130,10 +125,28 @@ async function loadSessions(){
   finally{
     conv.listLoading=false;
     if(state.view==='sessions'&&!conv.selected)renderHero();
-    if(state.view==='agents')renderAgents();
+    if(['agents','legacy-agents'].includes(state.view))renderAgents();
   }
 }
-function renderSessions(){if(!conv.list)loadSessions();else renderSessionList();}
+function updateAgentDirectory(nodes){
+  const previous=new Map(conv.nodes.map(node=>[node.node_id,node]));
+  conv.nodes=nodes.map(node=>{
+    const last=previous.get(node.node_id);
+    return !node.reachable&&last?{...node,agents:last.agents,projects:last.projects,agent_kinds:last.agent_kinds}:node;
+  });
+}
+let agentDirectoryLoading=false;
+async function loadAgentDirectory(){
+  if(agentDirectoryLoading||!access)return;
+  agentDirectoryLoading=true;
+  try{updateAgentDirectory(unwrap(await api('/agent-directory')));}
+  catch{updateAgentDirectory(await readRegistryDirectory());}
+  finally{
+    agentDirectoryLoading=false;
+    if(['agents','legacy-agents'].includes(state.view))renderAgents();
+  }
+}
+function renderSessions(){if(state.view==='sessions'){if(!conv.list)loadSessions();else renderSessionList();}}
 // Called when the sessions view becomes visible.
 function sessionsShown(){loadSessions();renderConversation();if(conv.selected){conv.generation++;follow(conv.generation);}}
 function syncListRow(record,render=true){
@@ -229,6 +242,7 @@ function heroDefaults(agent){
 }
 let lastHeroTarget=null;
 function renderHero(){
+  syncLegacyDraftButtons();
   if(!conv.target){
     const ready=readyAgents(),first=ready.find(row=>row.node.local)||ready[0];
     if(first)conv.target={node:first.node.node_id,agent:first.agent.agent_id};
@@ -240,7 +254,7 @@ function renderHero(){
   // deliberate choice in Agents may redirect a draft to another executor.
   if(target)lastHeroTarget=target;
   const display=target||(lastHeroTarget?.node.node_id===conv.target?.node&&lastHeroTarget?.agent.agent_id===conv.target?.agent?lastHeroTarget:null);
-  const choose=button('','setting-pill toggle',()=>openAgentDirectory());
+  const choose=button('','setting-pill toggle',()=>openAgentDirectory('',true));
   choose.type='button';
   const label=display?`${display.agent.name} · ${display.node.local?'本机':display.node.name}`:'选择 Agent';
   const product=display&&agentProduct(display.node,display.agent.agent_id,display.agent.harness);
@@ -351,6 +365,7 @@ function switchConversationDraft(next){
   }
   input.value=conversationDrafts.get(next)||'';
   conversationDrafts.delete(next);
+  syncLegacyDraftButtons();
 }
 function selectSession(s){
   switchConversationDraft(s.session_id);
@@ -485,6 +500,7 @@ function renderHeader(s){
   if(actions.childElementCount)header.append(actions);
 }
 function renderConversation(){
+  syncLegacyDraftButtons();
   const s=conv.record;
   $('#conversation').hidden=!s;$('#conversation-empty').hidden=!!s;
   // "New session" is the current page only while no conversation is open.
@@ -862,6 +878,18 @@ $('#new-session').addEventListener('click',()=>{
   if(!conv.selected&&$('#hero-input').value.trim()){$('#hero-input').focus();return;}
   startNew(undefined,undefined,null);
 });
+function syncLegacyDraftButtons(){
+  $('#copy-hero-draft').hidden=!$('#hero-input').value;
+  $('#copy-session-draft').hidden=!$('#composer-input').value;
+}
+for(const [field,id] of [['#hero-input','#copy-hero-draft'],['#composer-input','#copy-session-draft']]){
+  $(field).addEventListener('input',syncLegacyDraftButtons);
+  $(id).addEventListener('click',async()=>{
+    const input=$(field);
+    try{await navigator.clipboard.writeText(input.value);toast('已复制草稿。');}
+    catch{input.focus();input.select();toast('已选中草稿，可用系统快捷键复制。');}
+  });
+}
 $('#hero-composer').addEventListener('submit',submitNew);
 $('#hero-input').addEventListener('input',e=>{
   if(e.isComposing)return;

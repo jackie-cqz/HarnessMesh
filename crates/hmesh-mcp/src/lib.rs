@@ -926,9 +926,15 @@ impl OwnerBackend {
                     .collect();
                 Ok(
                     json!({"agents":agents,"native_presence": selected.iter().flat_map(|node|
-                    node.native_cards.iter().map(|card| json!({"node_id":node.node_id,"agent_id":card.profile_id,
+                    node.native_cards.iter().map(|card| {
+                      let agent_id = card.receiver_agent_id.unwrap_or(card.profile_id);
+                      let accepts = node.agents.iter().any(|agent| agent.agent_id == agent_id && !agent.project_ids.is_empty()
+                          && agent.probe.managed_run == "passed" && matches!(agent.availability.as_str(), "idle" | "busy"));
+                      json!({"node_id":node.node_id,"agent_id":agent_id,"profile_id":card.profile_id,
                         "harness":card.harness,"name":card.label,"last_connected_at":card.last_connected_at,
-                        "accepts_delegation":card.accepts_delegation})))
+                        "last_observed_at":card.last_observed_at,"accepts_delegation":accepts,
+                        "status":if accepts {"available"} else if card.stale || (!node.reachable && card.accepts_delegation) {"unreachable"} else {"not_available_to_caller"}})
+                    }))
                     .collect::<Vec<_>>(),"nodes":summary,"hint":"Pass an agent's ref to mesh_send."}),
                 )
             }
@@ -1711,6 +1717,23 @@ pub async fn serve_stdio(data_dir: &Path, session: Option<Uuid>) -> anyhow::Resu
     serve_stdio_profile(data_dir, session, None).await
 }
 
+pub async fn observe_native(
+    data_dir: &Path,
+    profile: Uuid,
+    observation: &hmesh_core::progress::native_usage::Observation,
+) -> anyhow::Result<Value> {
+    let backend = OwnerBackend::load_entrypoint(data_dir, None, Some(profile))?;
+    anyhow::ensure!(
+        backend.profile == Some(profile),
+        "native observation is unavailable inside a managed Agent"
+    );
+    Ok(backend
+        .connect()
+        .await?
+        .post("/local/progress/native", observation)
+        .await?)
+}
+
 pub async fn serve_stdio_profile(
     data_dir: &Path,
     session: Option<Uuid>,
@@ -1722,6 +1745,9 @@ pub async fn serve_stdio_profile(
     let mut output = tokio::io::stdout();
     let mut chunk = [0u8; 8192];
     let mut pending = vec![];
+    let connection_id = Uuid::new_v4();
+    let mut heartbeat = tokio::task::JoinSet::new();
+    let (stop_heartbeat, heartbeat_stopped) = tokio::sync::watch::channel(false);
     loop {
         let count = input.read(&mut chunk).await?;
         if count == 0 {
@@ -1751,16 +1777,31 @@ pub async fn serve_stdio_profile(
                             let result = async {
                                 let client = protocol.backend.connect().await?;
                                 client
-                                    .post::<_, Value>("/local/native/connect", &json!({}))
+                                    .post::<_, Value>(
+                                        "/local/native/connect",
+                                        &json!({"connection_id":connection_id}),
+                                    )
                                     .await
                             }
                             .await;
-                            if let Err(error) = result {
-                                Some(
+                            match result {
+                                Err(error) => Some(
                                     json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":error.message}}),
-                                )
-                            } else {
-                                protocol.handle(request).await
+                                ),
+                                Ok(reply) => {
+                                    if reply["connection_leases"] == true
+                                        && let Some(credential) =
+                                            protocol.backend.credential.clone()
+                                    {
+                                        heartbeat.spawn(maintain_native_connection(
+                                            protocol.backend.data_dir.clone(),
+                                            credential,
+                                            connection_id,
+                                            heartbeat_stopped.clone(),
+                                        ));
+                                    }
+                                    protocol.handle(request).await
+                                }
                             }
                         } else {
                             protocol.handle(request).await
@@ -1787,5 +1828,47 @@ pub async fn serve_stdio_profile(
             }
         }
     }
+    if !heartbeat.is_empty() {
+        let _ = stop_heartbeat.send(true);
+        let _ = heartbeat.join_next().await;
+        if let Ok(client) = protocol.backend.client() {
+            let _ = client
+                .post_with_timeout::<_, Value>(
+                    "/local/native/connect",
+                    &json!({"connection_id":connection_id,"disconnected":true}),
+                    2,
+                )
+                .await;
+        }
+    }
     Ok(())
+}
+
+async fn maintain_native_connection(
+    data_dir: PathBuf,
+    credential: String,
+    connection_id: Uuid,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let period = Duration::from_secs(12);
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = timer.tick() => {}
+        }
+        // A stopped Daemon stays stopped; only initialize can start it on demand.
+        if let Ok(client) = Instance::load(&data_dir)
+            .and_then(|instance| hmesh_daemon::managed_mcp_client(&instance, &credential))
+        {
+            let _ = client
+                .post_with_timeout::<_, Value>(
+                    "/local/native/connect",
+                    &json!({"connection_id":connection_id}),
+                    4,
+                )
+                .await;
+        }
+    }
 }

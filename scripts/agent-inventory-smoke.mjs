@@ -30,6 +30,8 @@ function executable(name, directory = bin) {
 
 const piAdapter = executable('pi-acp');
 executable('pi');
+executable('codex');
+executable('claude');
 executable('dsh');
 const openCode = executable('opencode');
 const profiles = {
@@ -136,7 +138,10 @@ try {
     ['pi', join(profiles.pi,'mcp.json'), '\uFEFF{\n  "mcpServers": {"existing": {"url": "https://existing.invalid", "env": {"KEY": "fixture-secret"}}}\n}\n'],
     ['dsh', join(profiles.dsh,'profiles','web','cordis.patch.yml'), "---\n# existing DSH client\n- id: other-server\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: fixture\n    transport: stdio\n    command: fixture-elsewhere\n    env:\n      KEY: !!js process.env.UNRELATED_TEST_KEY\n...\n"],
     ['opencode', join(profiles.opencode,'opencode.jsonc'), '{\r\n  // custom OpenCode configuration\r\n  "mcp": {"existing": {"type": "remote", "url": "https://existing.invalid"},},\r\n}\r\n'],
+    ['codex', join(profiles.codex,'config.toml'), '# existing Codex service\n[mcp_servers.existing]\nurl="https://existing.invalid"\n'],
+    ['claude-code',join(home,'.claude.json'),'{"mcpServers":{"existing":{"type":"http","url":"https://existing.invalid"}}}\n'],
   ];
+  const expectedIds={pi:pi.agent_id,dsh:dsh.agent_id,opencode:agents[0].agent_id};
   for(const [name,path,initial] of fixtures){
     writeFileSync(path,initial);
     const preview=localMesh.call(['agent','connect-mcp',name]);
@@ -153,6 +158,7 @@ try {
     const profileIndex=applied.args.indexOf('--profile');
     assert(profileIndex>=0,'The MCP install did not bind a native identity');
     const profileId=applied.args[profileIndex+1];
+    assert(!expectedIds[name]||profileId===expectedIds[name],'Native installation did not keep the existing Agent identity');
     const before=localMesh.call(['native','profiles']).find(profile=>profile.profile_id===profileId);
     assert(before?.scope==='denied'&&before.registered_at===null,'Install must have no delegation and no invented connection');
     const connected=spawnSync(binary,applied.args,{encoding:'utf8',input:JSON.stringify({jsonrpc:'2.0',id:1,
@@ -160,7 +166,7 @@ try {
     assert(connected.status===0&&JSON.parse(connected.stdout).result?.serverInfo?.name==='harnessmesh',
       'Configured native stdio entry failed to authenticate for '+name);
     const registered=localMesh.call(['native','profiles']).find(profile=>profile.profile_id===profileId);
-    assert(registered?.registered_at&&registered.scope==='denied','Actual MCP connection did not register the native profile');
+    assert(registered?.registered_at&&registered.scope==='denied'&&registered.connection_state==='disconnected','Actual MCP connection did not register the native profile');
     const saved=readFileSync(path,'utf8');
     assert(saved.includes('harnessmesh')&&saved.includes(name==='dsh'?'!!js process.env.UNRELATED_TEST_KEY':'https://existing.invalid'),'An existing config entry was lost');
     if(name==='opencode')assert(saved.includes('// custom OpenCode configuration\r\n'),'JSONC comments or line endings changed');
@@ -168,8 +174,25 @@ try {
     const replay=localMesh.call(['agent','connect-mcp',name,'--confirm',current.confirm]);
     assert(!replay.installed&&replay.state==='configured'&&readFileSync(path,'utf8')===saved,'Retry changed the applied configuration');
   }
+  const identities=localMesh.call(['agent','scan']);
+  for(const [name,id] of Object.entries(expectedIds)){
+    const row=kind(identities,name);
+    assert(row.agent_id===id&&row.native_profile_id===id,'MCP and ACP did not resolve to the same existing identity');
+  }
   const [,,unmodifiedPi] = fixtures[0];
   const piFile=join(profiles.pi,'mcp.json');
+  writeFileSync(piFile,unmodifiedPi);
+  const initiatorPreview=peer.call(['agent','connect-mcp','pi']);
+  const initiator=peer.call(['agent','connect-mcp','pi','--confirm',initiatorPreview.confirm]);
+  const initiatorId=initiator.args[initiator.args.indexOf('--profile')+1];
+  const initialized=spawnSync(binary,initiator.args,{encoding:'utf8',input:JSON.stringify({jsonrpc:'2.0',id:1,
+    method:'initialize',params:{protocolVersion:'2025-06-18',clientInfo:{name:'initiator-fixture'}}})+'\n',timeout:5000});
+  assert(initialized.status===0&&JSON.parse(initialized.stdout).result?.serverInfo,'An initiator could not register over MCP');
+  peer.call(['native','scope',initiatorId,'local']);
+  const upgraded=kind(peer.call(['agent','scan','--project',project]),'pi');
+  assert(upgraded.agent_id===initiatorId&&upgraded.registration==='local'&&
+    peer.call(['native','profiles']).find(profile=>profile.profile_id===initiatorId)?.scope==='local',
+    'Adding an ACP receiver changed the initiating profile identity or authorization');
   writeFileSync(piFile,unmodifiedPi);
   const proposals=[localMesh,peer].map(node=>[node,node.call(['agent','connect-mcp','pi']).confirm]);
   const outcomes=await Promise.all(proposals.map(async ([node,confirmation])=>{
@@ -180,7 +203,7 @@ try {
   assert(outcomes.filter(status=>status===0).length===1,'Concurrent confirmations from two running nodes did not select exactly one target');
   const connectedPi=JSON.parse(readFileSync(piFile,'utf8').slice(1)).mcpServers;
   assert(connectedPi.harnessmesh.args[2]===proposals[outcomes.indexOf(0)][0].nodeDir&&connectedPi.existing.env.KEY==='fixture-secret','Concurrent installation overwrote the winning target or an existing server');
-  console.log(JSON.stringify({passed:true,checks:['no-startup-scan','native-connection-registration','native-configured-target','invalid-config','configuration-secrets-omitted','private-registration','stable-rescan','owner-grants','explicit-binding','lifecycle-preserved-after-restart','outbound-only-preserved','native-install-pi-dsh-opencode','stale-native-preview','preserved-configuration','no-override-other-node','idempotent-native-retry','concurrent-native-confirmations'],real_model_calls:0}));
+  console.log(JSON.stringify({passed:true,checks:['no-startup-scan','native-connection-registration','native-configured-target','invalid-config','configuration-secrets-omitted','private-registration','stable-rescan','owner-grants','explicit-binding','lifecycle-preserved-after-restart','outbound-only-preserved','native-install-pi-dsh-opencode-codex-claude','shared-native-acp-identity','initiator-upgrade-preserves-id-and-permissions','stale-native-preview','preserved-configuration','no-override-other-node','idempotent-native-retry','concurrent-native-confirmations'],real_model_calls:0}));
 } finally {
   for (const child of nodes.reverse()) {
     if (child.exitCode===null&&child.signalCode===null) {

@@ -600,6 +600,29 @@ impl Store {
         })
     }
 
+    pub fn bind_native_receiver_identity(&self, id: Uuid, agent: Uuid) -> Result<()> {
+        self.transaction(|tx| {
+            let mut profile = profile_in(tx, id)?;
+            if profile
+                .receiver_agent_id
+                .is_some_and(|existing| existing != agent)
+            {
+                return Err(MeshError::input(
+                    "native profile already has a different receiver",
+                ));
+            }
+            if id != agent && profile.receiver_agent_id.is_none() {
+                profile.receiver_agent_id = Some(agent);
+                tx.execute(
+                    "UPDATE native_profiles SET profile_json=?2 WHERE profile_id=?1",
+                    params![id.to_string(), encode(&profile)?],
+                )
+                .map_err(internal)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_native_scope(
         &self,
         node: Uuid,
@@ -1097,10 +1120,26 @@ impl Store {
     }
 
     pub fn native_cards(&self, peer: Uuid) -> Result<Vec<PresenceCard>> {
+        self.read_native_cards(peer, 0)
+    }
+
+    pub fn native_card_observations(&self, peer: Uuid) -> Result<Vec<PresenceCard>> {
+        self.read_native_cards(peer, 5 * 60)
+    }
+
+    fn read_native_cards(&self, peer: Uuid, grace: i64) -> Result<Vec<PresenceCard>> {
         self.read(|c| {
-            let row: Option<String> = c.query_row("SELECT cards_json FROM native_discovery WHERE peer_id=?1 AND enabled AND expires_at>?2",
-                params![peer.to_string(),now()], |r| r.get::<_,Option<String>>(0)).optional().map_err(internal)?.flatten();
-            row.map(|body| decode(&body)).transpose().map(Option::unwrap_or_default)
+            let observed = now();
+            let row: Option<(String,i64)> = c.query_row("SELECT cards_json,expires_at FROM native_discovery WHERE peer_id=?1 AND enabled AND expires_at>?2 AND cards_json IS NOT NULL",
+                params![peer.to_string(),observed-grace], |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(internal)?;
+            let Some((body,expiry)) = row else {return Ok(Vec::new());};
+            let mut cards: Vec<PresenceCard> = decode(&body)?;
+            for card in &mut cards {
+                card.stale = expiry <= observed;
+                card.last_observed_at = Some(expiry-15);
+                if card.stale {card.accepts_delegation = false;}
+            }
+            Ok(cards)
         })
     }
 }

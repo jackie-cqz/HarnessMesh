@@ -186,9 +186,13 @@ function inboxCard(item){
  }
  card.append(text,actions);return card;
 }
+function actionableInboxItem(item){
+ return item.needsOwner||item.kind==='task'&&item.record._direction==='local'&&
+  ['pending','unknown','failed'].includes(item.acceptance);
+}
 function renderInbox(){
  const box=document.querySelector('#inbox-view');if(!box)return;
- const items=inboxModel(),actionCount=items.filter(item=>item.needsOwner).length,badgeNode=document.querySelector('#nav-inbox-count');
+ const items=inboxModel().filter(actionableInboxItem),actionCount=items.length,badgeNode=document.querySelector('#nav-inbox-count');
  if(badgeNode){badgeNode.textContent=actionCount;badgeNode.hidden=!actionCount;}
  if(state.view!=='inbox')return;
  // One row: the kinds that have something (plus 需要处理, 全部 and the one
@@ -196,20 +200,19 @@ function renderInbox(){
  const toolbar=el('div','inbox-toolbar');
  const refresh=button(inboxState.loading?'正在读取…':'刷新','button secondary',()=>refreshInbox(true));refresh.id='inbox-refresh';refresh.disabled=inboxState.loading;
  const filters=el('div','segmented inbox-filters'),scrolled=box.querySelector('.inbox-filters')?.scrollLeft||0;filters.setAttribute('aria-label','待办类型');
- for(const key of ['attention','approval','permission','execution','acceptance','recent','all']){
+ for(const key of ['attention','approval','permission','acceptance']){
   const count=items.filter(item=>inboxMatches(item,key)).length;
-  if(!count&&key!==inboxState.filter&&!['attention','all'].includes(key))continue;
+  if(!count&&key!==inboxState.filter&&key!=='attention')continue;
   const select=button(`${inboxCategoryNames[key]} · ${count}`,key===inboxState.filter?'selected':'',()=>{inboxState.filter=key;renderInbox();});select.dataset.inboxFilter=key;filters.append(select);
  }
  toolbar.append(filters,refresh);
  const problems=el('section','inbox-connectivity');problems.id='inbox-connectivity';problems.setAttribute('aria-label','连接与读取状态');
  const notes=[];if(inboxState.overviewError)notes.push(`状态读取失败：${inboxState.overviewError}`);if(inboxState.taskListError)notes.push(`任务列表读取失败：${inboxState.taskListError}`);if(inboxState.sessionError)notes.push(`会话列表读取失败：${inboxState.sessionError}`);
- for(const [key,code]of inboxState.failures)notes.push(`${key.startsWith('task:')?'任务':'会话'} ${short(key.split(':')[1])}：${inboxProblem(code)}`);
- if(state.snapshot?.peers?.error)notes.push(`节点探测不可用：${state.snapshot.peers.error.code}`);
- for(const peer of data('peers'))if(peer.node_connectivity==='unreachable')notes.push(`${peer.card.display_name} 当前不可达；历史任务结果保持不变。`);
+ const localKeys=new Set(items.map(item=>item.key));
+ for(const [key,code]of inboxState.failures)if(localKeys.has(key))notes.push(`${key.startsWith('task:')?'任务':'会话'} ${short(key.split(':')[1])}：${inboxProblem(code)}`);
  if(notes.length){problems.append(el('h3','','当前连接与读取问题'),...notes.slice(0,12).map(note=>el('p','',note)),el('p','form-note','这里的读取问题不代表任务执行失败。可打开原记录核对；不会自动重提。'));}else problems.hidden=true;
  const shown=items.filter(item=>inboxMatches(item,inboxState.filter));
- const list=el('div','inbox-list');list.id='inbox-items';list.append(...(shown.length?shown.slice(0,100).map(inboxCard):[empty('这一类现在没有','换个分类看看，或点「全部」。')]));
+ const list=el('div','inbox-list');list.id='inbox-items';list.append(...(shown.length?shown.slice(0,100).map(inboxCard):[empty('目前没有待处理事项','执行状态和原请求回执可在「运行与进展」查看。')]));
  const foot=shown.length>100?[el('p','list-note inbox-foot',`只显示最近 100 条，共 ${shown.length} 条。`)]:[];
  box.replaceChildren(toolbar,problems,list,...foot);filters.scrollLeft=scrolled;
 }
@@ -236,7 +239,6 @@ async function refreshInbox(force=false){
    try{const reply=await api('/sessions/summary');if(epoch!==inboxObservationToken())return;inboxState.sessions=unwrap(reply.sessions);inboxState.sessionsObserved=reply.observed_at;inboxState.sessionError=null;}
    catch(error){if(epoch!==inboxObservationToken())return;inboxState.sessionError=error.code||'SESSIONS_UNAVAILABLE';}
   }else{inboxState.sessions=null;inboxState.sessionError=null;}
-  if(typeof refreshProgress==='function')refreshProgress();
   const candidates=inboxCandidates(inboxModel()),length=candidates.length;
   if(length){const selected=Array.from({length:Math.min(8,length)},(_,i)=>candidates[(inboxState.cursor+i)%length]);inboxState.cursor=(inboxState.cursor+selected.length)%length;
    let next=0;await Promise.all([0,1].map(async()=>{while(next<selected.length&&epoch===inboxObservationToken()){const item=selected[next++];await observeInboxItem(item,epoch);}}));

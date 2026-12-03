@@ -303,11 +303,13 @@ pub async fn run(dir: &Path, options: Options, json_output: bool) -> Result<Valu
         command.push(std::fs::canonicalize(dir)?.display().to_string());
     }
     let connected = connect_clients(
+        &client,
         &command,
         options.connect.as_deref(),
         interactive,
         &mut report,
-    )?;
+    )
+    .await?;
 
     if matches!(place, Place::Direct(_) | Place::Networks(_)) {
         direct_notes(mode, &mut report);
@@ -935,7 +937,24 @@ fn agent_name(node: &str, kind: HarnessKind) -> String {
 /// Add HarnessMesh's MCP server to Claude Code and Codex when they are found
 /// here: asked one by one, or as `--connect` lists. Existing entries are left
 /// alone.
-fn connect_clients(
+async fn scoped_mcp_command(
+    client: &hmesh_transport::Client,
+    command: &[String],
+    harness: &str,
+) -> Result<Vec<String>> {
+    let profile: hmesh_core::native_delegation::NativeProfile = client
+        .post(
+            &format!("/local/agent-inventory/setup/{harness}"),
+            &json!({}),
+        )
+        .await?;
+    let mut command = command.to_vec();
+    command.extend(["--profile".to_owned(), profile.profile_id.to_string()]);
+    Ok(command)
+}
+
+async fn connect_clients(
+    client: &hmesh_transport::Client,
     command: &[String],
     wanted: Option<&[String]>,
     interactive: bool,
@@ -960,16 +979,17 @@ fn connect_clients(
                 .status()
                 .is_ok_and(|s| s.success());
             if present {
-                report.step(true, "Claude Code already has the HarnessMesh MCP server");
+                report.step(true, "Claude Code already has a HarnessMesh MCP server; preserving its existing access mode");
                 results.push(json!({"client": "claude", "state": "already"}));
             } else if chosen(
                 "claude",
                 "Found Claude Code. Connect HarnessMesh's MCP server to it?",
             )? {
                 // Its own output stays out of ours (and out of --json).
+                let scoped = scoped_mcp_command(client, command, "claude-code").await?;
                 let added = Command::new(&claude)
                     .args(["mcp", "add", "-s", "user", "harnessmesh", "--"])
-                    .args(command)
+                    .args(&scoped)
                     .stdin(Stdio::null())
                     .output()?;
                 if !added.status.success() {
@@ -1015,7 +1035,7 @@ fn connect_clients(
                 .and_then(|s| s.get("harnessmesh"))
                 .is_some();
             if present {
-                report.step(true, "Codex already has the HarnessMesh MCP server");
+                report.step(true, "Codex already has a HarnessMesh MCP server; preserving its existing access mode");
                 results.push(json!({"client": "codex", "state": "already"}));
             } else if chosen(
                 "codex",
@@ -1024,6 +1044,7 @@ fn connect_clients(
                     path.display()
                 ),
             )? {
+                let command = scoped_mcp_command(client, command, "codex").await?;
                 let mut entry = toml::Table::new();
                 entry.insert("command".into(), command[0].clone().into());
                 entry.insert(

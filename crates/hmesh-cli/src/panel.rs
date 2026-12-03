@@ -48,10 +48,12 @@ const KNOWN_FEATURES: &[&str] = &[
     "agent-project-access-v1",
     "progress-v1",
     "native-panel-controls-v1",
+    "native-history-handback-v1",
     recent_requests::FEATURE,
     crate::artifact_download::FEATURE,
     hmesh_core::agent_inventory::FEATURE,
     hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,
+    hmesh_core::agent_inventory::GUIDED_FEATURE,
     native_delegation::FEATURE,
     hmesh_core::task_approval::REPLACEMENT_FEATURE,
     "peer-addresses-v1",
@@ -403,17 +405,27 @@ pub async fn run(
             }),
         )
         .route("/api/agents/detect", get(detect_agents))
+        .route("/api/agent-directory", get(agent_directory))
         .route(
             "/api/agent-inventory",
             get(read_inventory).post(scan_inventory),
         )
         .route("/api/agent-inventory/{profile}/bind", post(bind_inventory))
         .route(
+            "/api/agent-inventory/onboard/{harness}",
+            get(inspect_onboarding).post(prepare_onboarding),
+        )
+        .route("/api/agents/{id}/verify", post(verify_onboarding))
+        .route(
             "/api/agent-inventory/mcp/{harness}",
             get(preview_inventory_mcp).post(apply_inventory_mcp),
         )
         .route("/api/native/profiles", get(read_native_profiles))
         .route("/api/native/profiles/{id}", post(save_native_profile))
+        .route(
+            "/api/native/profiles/{id}/usage-scope",
+            post(save_native_usage_scope),
+        )
         .route(
             "/api/native/receivers/{id}",
             get(read_native_receiver).post(save_native_receiver),
@@ -444,6 +456,10 @@ pub async fn run(
         .route("/api/projects/{id}", post(update_project))
         .route("/api/projects/{id}/remove", post(remove_project))
         .route("/api/projects/{id}/history", get(project_history))
+        .route(
+            "/api/projects/{id}/adopt-native",
+            post(adopt_native_session),
+        )
         .route("/api/history", get(history_folders))
         .route("/api/folders/pick", post(pick_folder))
         .route("/api/folders/history", get(folder_history))
@@ -655,6 +671,8 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
     let snapshot_delivery = recent_requests && path.ends_with("/artifacts");
     let inventory = path == "/api/agent-inventory" || path.starts_with("/api/agent-inventory/");
     let inventory_mcp = path.starts_with("/api/agent-inventory/mcp/");
+    let guided_onboarding = path.starts_with("/api/agent-inventory/onboard/")
+        || (path.starts_with("/api/agents/") && path.ends_with("/verify"));
     let native_profiles =
         path == "/api/native/profiles" || path.starts_with("/api/native/profiles/");
     let preflight = path == "/api/tasks/preflight"
@@ -667,6 +685,7 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
             || agent_access
             || recent_requests
             || inventory
+            || guided_onboarding
             || native_profiles)
     {
         // Read capabilities for each protected request, not just panel startup:
@@ -738,6 +757,17 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
                 })
         {
             return unavailable("native_mcp_install");
+        }
+        if guided_onboarding
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|feature| feature == hmesh_core::agent_inventory::GUIDED_FEATURE)
+                })
+        {
+            return unavailable("guided_agent_onboarding");
         }
         if native_profiles
             && !view["daemon"]["api_features"]
@@ -1292,6 +1322,10 @@ async fn detect_agents(State(s): State<Panel>) -> Json<Value> {
     Json(json!({"data":hmesh_runtime::agent_install::detect(&s.data_dir)}))
 }
 
+async fn agent_directory(State(s): State<Panel>) -> Response {
+    mutation(s.client.get("/local/mesh/agents").await)
+}
+
 async fn read_inventory(State(s): State<Panel>) -> Response {
     mutation(s.client.get("/local/agent-inventory").await)
 }
@@ -1301,6 +1335,42 @@ async fn scan_inventory(
     Json(body): Json<hmesh_core::agent_inventory::AgentScan>,
 ) -> Response {
     mutation(s.client.post("/local/agent-inventory", &body).await)
+}
+
+async fn inspect_onboarding(State(s): State<Panel>, Path(harness): Path<HarnessKind>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/agent-inventory/onboard/{harness}"))
+            .await,
+    )
+}
+
+async fn prepare_onboarding(
+    State(s): State<Panel>,
+    Path(harness): Path<HarnessKind>,
+    Json(body): Json<hmesh_core::agent_inventory::ReceiverPreparation>,
+) -> Response {
+    mutation(
+        s.client
+            .post_with_timeout(
+                &format!("/local/agent-inventory/onboard/{harness}"),
+                &body,
+                35,
+            )
+            .await,
+    )
+}
+
+async fn verify_onboarding(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<hmesh_daemon::VerifyRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/agents/{id}/verify"), &body)
+            .await,
+    )
 }
 
 async fn bind_inventory(
@@ -1367,6 +1437,18 @@ async fn save_native_profile(
     )
 }
 
+async fn save_native_usage_scope(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(scope): Json<hmesh_core::progress::native_usage::Scope>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/native/profiles/{id}/usage-scope"), &scope)
+            .await,
+    )
+}
+
 async fn read_native_receiver(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
     mutation(s.client.get(&format!("/local/native/receivers/{id}")).await)
 }
@@ -1378,7 +1460,7 @@ async fn save_native_receiver(
 ) -> Response {
     mutation(
         s.client
-            .post(&format!("/local/native/receivers/{id}"), &body)
+            .post_with_timeout(&format!("/local/native/receivers/{id}"), &body, 35)
             .await,
     )
 }
@@ -1733,6 +1815,20 @@ async fn project_history(
         None => invalid_project(),
     }
 }
+async fn adopt_native_session(
+    State(s): State<Panel>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    match project_path(&id, "/adopt-native") {
+        Some(path) => session_reply(
+            s.client
+                .post_with_timeout::<_, Value>(&path, &body, 35)
+                .await,
+        ),
+        None => invalid_project(),
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PickFolderForm {
@@ -2006,7 +2102,9 @@ async fn session_action(
     Path((id, name)): Path<(Uuid, String)>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !["cancel", "close", "approve", "reject"].contains(&name.as_str()) || body != json!({}) {
+    if name != "native-handback"
+        && (!["cancel", "close", "approve", "reject"].contains(&name.as_str()) || body != json!({}))
+    {
         return error(StatusCode::BAD_REQUEST, "UNSUPPORTED_ACTION");
     }
     session_reply(

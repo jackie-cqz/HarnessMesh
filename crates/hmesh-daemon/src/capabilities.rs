@@ -17,6 +17,7 @@ pub(crate) const EXECUTION_LEDGER: &str = "execution-ledger-v1";
 pub(crate) const RECEIPT_LEDGER: &str = "receipt-ledger-observation-v1";
 pub(crate) const TEST_RECIPES: &str = "test-recipes-v1";
 pub(crate) const AGENT_PROJECT_ACCESS: &str = "agent-project-access-v1";
+pub(crate) const NATIVE_AGENT_DIRECTORY: &str = "native-agent-directory-v1";
 pub(crate) use hmesh_core::task_approval::REPLACEMENT_FEATURE as TASK_REPLACEMENT;
 
 const FEATURES: &[&str] = &[
@@ -37,6 +38,7 @@ const FEATURES: &[&str] = &[
     hmesh_core::test_recipe::DELIVERY_OBSERVATION,
     TASK_REPLACEMENT,
     AGENT_PROJECT_ACCESS,
+    NATIVE_AGENT_DIRECTORY,
 ];
 
 #[derive(Deserialize, Serialize)]

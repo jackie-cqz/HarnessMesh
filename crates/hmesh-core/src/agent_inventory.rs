@@ -6,8 +6,16 @@ use uuid::Uuid;
 
 pub const FEATURE: &str = "agent-inventory-v1";
 pub const MCP_INSTALL_FEATURE: &str = "native-mcp-install-v1";
+pub const GUIDED_FEATURE: &str = "guided-agent-onboarding-v1";
 
-pub const MCP_INSTALL_KINDS: &[&str] = &["pi", "dsh", "opencode"];
+pub const MCP_INSTALL_KINDS: &[&str] = &["pi", "dsh", "opencode", "codex", "claude-code"];
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverPreparation {
+    pub profile_id: Option<Uuid>,
+    pub project_id: Option<String>,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +80,8 @@ pub enum Registration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentInventoryEntry {
     pub profile_id: String,
+    #[serde(default)]
+    pub native_profile_id: Option<Uuid>,
     pub harness: HarnessKind,
     pub product_path: Option<PathBuf>,
     pub adapter_path: Option<PathBuf>,

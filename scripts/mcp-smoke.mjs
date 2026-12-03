@@ -465,6 +465,10 @@ try {
   assert(patchEvidence.passed && patchEvidence.attempt_id === patchFinished.last_attempt_id, 'Fixture did not report an actual passing test on the patched worktree');
   const patchManifest = (await mcp.tool('mesh_get_artifacts', { request_id: patchId })).structuredContent;
   assert(patchManifest.actual_git?.commit === pinned && patchManifest.input_patch_sha256 === frozen.input_patch.sha256, 'Artifact provenance differs from the approved Git version and input');
+  const version = (await mcp.tool('mesh_get_request', {request_id:patchId,kind:'task'})).structuredContent.execution_version;
+  assert(version?.workspace_mode==='git-worktree'&&version.requested.commit===pinned&&version.actual_commit===pinned&&
+    version.requested_input_sha256===frozen.input_patch.sha256&&version.applied_input_sha256===frozen.input_patch.sha256,
+    'The original receipt lost its requested or executed Git evidence');
   assert(git(project, 'rev-parse', 'HEAD') === oldCommit && git(project, 'status', '--porcelain') === '', 'Execution changed the receiver repository');
   assert(git(source, 'rev-parse', 'HEAD') === pinned && git(source, 'status', '--porcelain') === initialSourceStatus && git(source, 'show', ':spec-input.txt') === initialSourceIndex, 'The source index or worktree changed');
   pass(stage);
@@ -991,6 +995,27 @@ try {
   restored.child.stdin.end();
   const [restoredCode] = await once(restored.child, 'exit');
   assert(restoredCode === 0, 'Restarted MCP server did not exit cleanly');
+  stage = 'unsupported-resume-never-starts-a-new-native-session';
+  const strict = await node('resume-guard');
+  const strictConfig = join(root,'resume-guard.toml');
+  writeFileSync(strictConfig, ['[agent]','name="resume-guard"','harness="acp"','project_id="resume-guard"','[project]',
+    'root='+JSON.stringify(project),'allowed_tools=["read"]','[adapter]','executable='+JSON.stringify(fixture),'args=["--no-restore"]'].join('\n'));
+  const strictAgent = strict.mesh.call(['agent','register','--config',strictConfig]);
+  const strictFirst = strict.mesh.call(['session','open','--agent',strictAgent.agent_id,'--message','fixture:echo original']);
+  const strictSession = await until(()=>{
+    const result=strict.mesh.call(['session','show',strictFirst.session_id]);
+    return result.agent_session_id&&result.status==='idle'&&result;
+  },15);
+  const strictExited = once(strict.child,'exit');
+  strict.mesh.call(['daemon','stop']);await strictExited;await startDaemon(strict.dir,strict.mesh);
+  strict.mesh.call(['session','send',strictSession.session_id,'--message','fixture:echo should not run']);
+  const strictResult = await until(()=>{
+    const result=strict.mesh.call(['session','show',strictSession.session_id]);
+    return result.status==='idle'&&result.last_error&&result;
+  },15);
+  assert(strictResult.agent_session_id===strictSession.agent_session_id&&strictResult.last_error.includes('cannot restore the original conversation')&&
+    !strictResult.last_final_text?.includes('should not run'),'Unsupported resume changed the native conversation or executed a prompt');
+  pass(stage);
   console.log(JSON.stringify({ status: 'passed', checks, real_model_calls: 0, evidence: 'two-local-nodes-explicit-fixture' }));
 } catch (e) {
   console.error(JSON.stringify({ status: 'failed', stage, error: e.message, checks }));

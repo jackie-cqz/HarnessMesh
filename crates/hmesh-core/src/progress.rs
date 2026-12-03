@@ -9,6 +9,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod native_usage;
+
 /// Set on every agent process HarnessMesh runs, naming the session it runs:
 /// `hmesh report` there speaks for that session.
 pub const SESSION_ENV: &str = "HMESH_SESSION_ID";

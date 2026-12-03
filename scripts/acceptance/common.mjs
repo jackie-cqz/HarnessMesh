@@ -154,3 +154,20 @@ export function flags(argv, names) {
   }
   return out;
 }
+
+
+export async function openPanelAdvanced(page, view){
+  await page.locator('[data-view="settings"]').click();
+  await page.locator(`#advanced-tools-view [data-view="${view}"]`).click();
+}
+
+export async function openPanelTaskHistory(page){
+  await page.locator('nav [data-view="progress"]').click();
+  await page.locator('#task-history').click();
+}
+
+export async function openPanelLegacyDraft(page){
+  const start=page.locator('#new-session');
+  if(await start.isHidden())await openPanelAdvanced(page,'sessions');
+  await start.click();
+}

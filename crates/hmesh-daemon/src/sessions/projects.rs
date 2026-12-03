@@ -581,6 +581,75 @@ async fn project_history(
         observed_at: now(),
     }))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptNative {
+    agent_id: Uuid,
+    agent_session_id: String,
+    released_by_owner: bool,
+}
+
+async fn adopt_native(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<AdoptNative>,
+) -> ApiResult<SessionRecord> {
+    s.owner(&headers, &c)?;
+    if !body.released_by_owner {
+        return Err(MeshError::input(
+            "confirm the original native process released this conversation",
+        )
+        .into());
+    }
+    validate_project_id(&id)?;
+    validate_agent_session_id(&body.agent_session_id)?;
+    let project = s.store.project(&id)?;
+    if project.hidden || !project.shared {
+        return Err(err(
+            ErrorCode::PermissionDenied,
+            "share the project's directory before adopting a conversation via this entry",
+        ));
+    }
+    let (card, config) = s.store.agent(body.agent_id)?;
+    let history = agent_history(&s, &card, &config, Some(&project.path), false).await;
+    let found = history
+        .sessions
+        .into_iter()
+        .find(|entry| entry.agent_session_id == body.agent_session_id && entry.cwd == project.path)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::TaskUnknown,
+                "this native conversation is not in the selected project's history",
+            )
+        })?;
+    let current = s.store.project(&id)?;
+    if current.hidden || !current.shared || current.path != project.path {
+        return Err(err(
+            ErrorCode::TaskConflict,
+            "the project's sharing or directory changed while reading native history",
+        ));
+    }
+    Ok(Json(
+        super::open(
+            &s,
+            OpenSession {
+                agent_id: body.agent_id,
+                peer_id: None,
+                message: None,
+                parent_session_id: None,
+                config: Default::default(),
+                project_id: Some(id),
+                resume: Some(found.agent_session_id),
+                title: found.title.map(|title| clip(&title, MAX_NAME_CHARS).0),
+            },
+            None,
+        )
+        .await?,
+    ))
+}
 /// What a folder holds before it is added: picked in this computer's own
 /// folder dialog, typed, or chosen from the agents' folders.
 async fn folder_history(
@@ -733,6 +802,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/local/projects/{id}", post(update_project))
         .route("/local/projects/{id}/remove", post(remove_project))
         .route("/local/projects/{id}/history", get(project_history))
+        .route("/local/projects/{id}/adopt-native", post(adopt_native))
         .route("/local/history", get(history_folders))
         .route("/local/history/folder", get(folder_history))
         .route("/local/sessions/{id}/mark", post(mark_session))

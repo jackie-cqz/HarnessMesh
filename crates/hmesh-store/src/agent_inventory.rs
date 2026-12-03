@@ -81,7 +81,16 @@ impl Store {
         kind: HarnessKind,
         executable: Option<&Path>,
     ) -> Result<InventoryRegistration> {
-        self.read(|conn| registration(conn, profile, kind, executable))
+        self.read(|conn| registration(conn, profile, kind, executable, None))
+    }
+
+    pub fn scoped_inventory_registration(
+        &self,
+        profile: &str,
+        kind: HarnessKind,
+        agent: Uuid,
+    ) -> Result<InventoryRegistration> {
+        self.read(|conn| registration(conn, profile, kind, None, Some(agent)))
     }
 
     pub fn register_inventory_agent(
@@ -89,6 +98,7 @@ impl Store {
         profile: &str,
         card: &AgentCard,
         config: &AgentConfig,
+        scoped: bool,
     ) -> Result<InventoryRegistration> {
         config.validate()?;
         self.transaction(|tx| {
@@ -97,6 +107,7 @@ impl Store {
                 profile,
                 config.agent.harness,
                 Some(&config.adapter.executable),
+                scoped.then_some(card.agent_id),
             )? {
                 InventoryRegistration::Available => {
                     register_agent_in(tx, card, config)?;
@@ -143,6 +154,7 @@ fn registration(
     profile: &str,
     kind: HarnessKind,
     executable: Option<&Path>,
+    scoped: Option<Uuid>,
 ) -> Result<InventoryRegistration> {
     if let Some(row) = conn.query_row(
         "SELECT a.card_json,a.config_json FROM agent_inventory_profiles p JOIN agents a USING(agent_id) WHERE p.profile_id=?1",
@@ -150,6 +162,26 @@ fn registration(
     ).optional().map_err(internal)? {
         let (card,config) = decode_agent(row)?;
         return Ok(InventoryRegistration::Bound(Box::new(InventoryBinding { card,config })));
+    }
+    if let Some(id) = scoped {
+        let row = conn
+            .query_row(
+                "SELECT card_json,config_json FROM agents WHERE agent_id=?1",
+                [id.to_string()],
+                agent_row,
+            )
+            .optional()
+            .map_err(internal)?;
+        return match row.map(decode_agent).transpose()? {
+            Some((card, config)) if config.agent.harness == kind && !config.is_legacy_dsh() => {
+                Ok(InventoryRegistration::Bound(Box::new(InventoryBinding {
+                    card,
+                    config,
+                })))
+            }
+            Some(_) => Ok(InventoryRegistration::NeedsBinding),
+            None => Ok(InventoryRegistration::Available),
+        };
     }
     let mut query = conn.prepare("SELECT a.card_json,a.config_json,p.profile_id FROM agents a LEFT JOIN agent_inventory_profiles p USING(agent_id)
         WHERE json_extract(a.config_json,'$.agent.harness')=?1").map_err(internal)?;

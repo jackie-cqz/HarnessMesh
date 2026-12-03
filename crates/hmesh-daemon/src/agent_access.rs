@@ -80,6 +80,9 @@ pub(super) fn visible(s: &AppState, actor: Actor) -> Result<Vec<AgentCard>> {
         if actor.owner || card.project_ids.iter().any(|id| id == project) {
             card.capabilities.push(format!("{marker}{project}"));
         }
+        if actor.owner && s.store.native_receiver_enabled(card.agent_id)? {
+            card.capabilities.push("native-receiver-enabled".into());
+        }
     }
     Ok(cards)
 }

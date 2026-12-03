@@ -1,3 +1,4 @@
+import {openPanelAdvanced,openPanelTaskHistory} from './acceptance/common.mjs';
 // Real browser + two real TLS Nodes; the only executable Agent is the test fixture.
 import {spawn,spawnSync} from 'node:child_process';
 import {copyFileSync,existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';
@@ -38,7 +39,7 @@ async function checkProductArtwork(page, theme){
  // A <dialog> that is not open renders nothing, and the catalog can still be
  // one animation frame away on a slow runner: make sure the dialog is open
  // and its icons are on screen before counting.
- if(await page.locator('#onboard-dialog[open]').count()===0)await page.locator('#new-agent').click();
+ if(await page.locator('#onboard-dialog[open]').count()===0)await page.locator('#legacy-agent-registration').click();
  await page.locator('#onboard-dialog[open]').waitFor({timeout:20000});
  await choices.locator('.product-icon').first().waitFor({state:'visible',timeout:20000});
  for(const kind of ['pi','opencode','dsh','codex','claude-code']){
@@ -72,8 +73,7 @@ async function checkTabIcon(page){
  assert(icons.some(i=>i.path==='/favicon.ico'&&i.type==='image/x-icon'&&i.width>=16),'Tab icon fallback did not load');
 }
 async function create(page,agent,goal,peer,lost=false,gitMode,artifact){
- await page.locator('[data-view="inbox"]').click();
- await page.locator('[data-work-area="tasks"]').click();await page.locator('#new-task').click();
+ await openPanelAdvanced(page,'legacy-tasks');await page.locator('#new-task').click();
  if(peer)await page.locator('#compose-peer').selectOption(peer);
  await page.waitForFunction(id=>document.querySelector('#compose-agent').value===id&&!document.querySelector('#compose-submit').disabled,agent);
  await page.locator('#compose-goal').fill(goal);
@@ -117,7 +117,7 @@ try{
  await page.goto(ready.url);await page.waitForLoadState('networkidle');await page.locator('#local-name').filter({hasText:'panel-worker'}).waitFor({state:'attached'});
  assert(!await page.evaluate(()=>!!window.panelInjected),'Task text executed');
  stage='local-agent-inventory';
- await page.locator('nav [data-view="agents"]').click();
+ await page.locator('[data-view="settings"]').click();
  await page.getByRole('button',{name:'本机接入扫描',exact:true}).click();
  const inventory=page.locator('#agent-inventory-dialog');
  await inventory.locator('#agent-inventory-status').filter({hasText:'等待首次扫描'}).waitFor();
@@ -153,8 +153,7 @@ try{
  await inventory.getByRole('button',{name:'关闭本机接入扫描',exact:true}).click();
  await inventory.waitFor({state:'hidden'});
  stage='reject-and-archive';
- await page.locator('[data-view="inbox"]').click();
- await page.locator('[data-work-area="tasks"]').click();await page.locator('[data-filter="pending"]').click();await page.locator('#task-list .task-title').first().click();await page.locator('#task-detail .detail-id').waitFor();
+ await openPanelTaskHistory(page);await page.locator('[data-filter="pending"]').click();await page.locator('#task-list .task-title').first().click();await page.locator('#task-detail .detail-id').waitFor();
  assert(await page.locator('#task-detail > pre.goal').innerText()===goal,'Full request missing');
  await page.getByRole('button',{name:'拒绝任务',exact:true}).click();await confirm(page);
  await until(()=>b.mesh.call(['task','show',pending.task_id]).status==='REJECTED');
@@ -281,7 +280,7 @@ try{
  await origin.locator('[data-close="task-dialog"]').click();
  await replacementReceipt.locator('[data-close="recent-requests-dialog"]').click();
  stage='agent-lifecycle';
- await page.locator('[data-view="agents"]').click();await page.getByRole('button',{name:'退役 Agent',exact:true}).click();await confirm(page);
+ await openPanelAdvanced(page,'legacy-agents');await page.getByRole('button',{name:'退役 Agent',exact:true}).click();await confirm(page);
  await until(()=>b.mesh.call(['agent','retired']).length===1);await page.locator('[data-agent-filter="retired"]').click();
  await page.getByRole('button',{name:'恢复 Agent',exact:true}).click();await confirm(page);
  await until(()=>b.mesh.call(['agents','list']).some(a=>a.agent_id===agent.agent_id&&a.probe.managed_run==='not_checked'));
@@ -290,12 +289,12 @@ try{
  await page.locator('.theme-options label[title="深色"]').click();
  await page.reload();
  await checkTabIcon(page);
- await page.locator('[data-view="agents"]').click();await page.locator('#new-agent').click();
+ await page.locator('[data-view="settings"]').click();await page.locator('#legacy-agent-registration').click();
  assert(await page.locator('html').getAttribute('data-theme')==='dark','Appearance lost on reload');
  await checkProductArtwork(page,'dark');
  await page.locator('#close-onboard').click();
  await page.locator('.theme-options label[title="浅色"]').click();
- await page.locator('#new-agent').click();
+ await page.locator('#legacy-agent-registration').click();
  await checkProductArtwork(page,'light');
  assert(await page.locator('#onboard-submit').isDisabled(),'Wizard allowed an unselected Agent');
  assert(await page.locator('#onboard-harness label').count()===await page.locator('#onboard-harness .product-icon').count(),'Missing product icon in the Agent catalog');
@@ -311,7 +310,7 @@ try{
  assert(await page.locator('#onboard-legacy-root').isHidden(),'Asked twice for the project folder');
  const setProjectHidden=hidden=>page.evaluate(hidden=>api('/projects/panel-test',{method:'POST',body:JSON.stringify({hidden})}).then(unwrap),hidden);
  await setProjectHidden(true);await page.locator('#close-onboard').click();
- await page.route('**/api/projects',route=>route.abort('failed'));await page.locator('#new-agent').click();
+ await page.route('**/api/projects',route=>route.abort('failed'));await page.locator('#legacy-agent-registration').click();
  await page.locator('#onboard-retry-projects').waitFor();
  assert(await page.locator('#onboard-submit').isDisabled()&&await page.locator('#onboard-add-project').isHidden(),'Failed read treated as an empty project list');
  await page.unroute('**/api/projects');await page.locator('#onboard-retry-projects').click();
@@ -349,7 +348,7 @@ try{
  // An adapter installed with a Node.js other than PATH's first one: the preview carries that Node.js, a hand-edited path does not.
  if(await page.locator('#onboard-dialog[open]').count())await page.locator('#close-onboard').click();
  await page.route('**/api/agents/detect',route=>route.fulfill({json:{data:[{harness:'dsh',command:'dsh',executable:fixture,node:process.execPath}]}}));
- await page.locator('[data-view="agents"]').click();await page.locator('#new-agent').click();
+ await page.locator('[data-view="settings"]').click();await page.locator('#legacy-agent-registration').click();
  await page.locator('#onboard-status-dsh').filter({hasText:'本机已找到'}).waitFor();
  await page.locator('.onboard-choice').filter({hasText:'DeepSeek Harness'}).click();
  assert(await page.locator('#onboard-executable').inputValue()===fixture,'Detected DSH path missing');
@@ -373,24 +372,23 @@ try{
  const gitAgent=b.mesh.call(['agent','register','--config',gitConfig]);
  b.mesh.call(['peers','agent-access',a.card.node_id,'--agent',gitAgent.agent_id,'--project',gitAgent.project_ids[0],'use']);
  const gitTask=b.mesh.call(['agent','verify',gitAgent.agent_id,'--allow-model','--prompt','fixture:create']);await succeeded(b.mesh,gitTask.task_id);
- await page.locator('[data-view="inbox"]').click();
- await page.locator('[data-work-area="tasks"]').click();await page.locator('[data-filter="all"]').click();await page.locator('#task-list tr').filter({hasText:gitTask.task_id.slice(0,8)}).locator('.task-title').click();await page.getByRole('button',{name:'查看修改 diff',exact:true}).click();await page.locator('.workspace-diff').filter({hasText:'out/health.json'}).waitFor();await page.getByRole('button',{name:'diff 已读完',exact:true}).waitFor();
+ await openPanelTaskHistory(page);await page.locator('[data-filter="all"]').click();await page.locator('#task-list tr').filter({hasText:gitTask.task_id.slice(0,8)}).locator('.task-title').click();await page.getByRole('button',{name:'查看修改 diff',exact:true}).click();await page.locator('.workspace-diff').filter({hasText:'out/health.json'}).waitFor();await page.getByRole('button',{name:'diff 已读完',exact:true}).waitFor();
  assert(JSON.parse(readFileSync(join(project,'out/health.json'),'utf8')).status==='base','Worktree changed original project');await page.locator('[data-close="task-dialog"]').click();
  for(const [name,section] of [['sessions','sessions'],['inbox','inbox'],['agents','agents'],['nodes','nodes'],['settings','operations'],['settings','services']]){
-  await page.locator('[data-view="'+name+'"]').click();
+  if(name==='sessions')await openPanelAdvanced(page,'sessions');
+  else await page.locator('[data-view="'+name+'"]').click();
   assert(await page.locator('#'+section+'-view').isVisible(),'Navigation failed: '+name+' / '+section);
  }
- await page.locator('[data-view="inbox"]').click();
- await page.locator('[data-work-area="tasks"]').click();
- assert(await page.locator('#tasks-view').isVisible()&&await page.locator('#development-view').isVisible(),'Task history or development workflows missing from the work inbox');
- assert(await page.locator('[data-view="inbox"]').getAttribute('aria-current')==='page','Task history lost its work inbox navigation');
+ await openPanelTaskHistory(page);
+ assert(await page.locator('#tasks-view').isVisible()&&await page.locator('#development-view').isHidden(),'Legacy development tools appeared in task history');
+ assert(await page.locator('[data-view="progress"]').getAttribute('aria-current')==='page','Task history lost its progress navigation');
  assert(await page.locator('[data-view="overview"],[data-view="tasks"],[data-view="development"],[data-view="operations"],[data-view="services"]').count()===0,'Old navigation entries are still shown');
  // The version box lives on the settings page; elsewhere it shows only when something needs attention.
- await page.locator('[data-view="inbox"]').click();
- await page.locator('[data-work-area="tasks"]').click();assert(await page.locator('#runtime-summary').isHidden(),'Version box shown outside settings');
+ await openPanelTaskHistory(page);assert(await page.locator('#runtime-summary').isHidden(),'Version box shown outside settings');
  await page.locator('[data-view="settings"]').click();assert(await page.locator('#runtime-summary').isVisible(),'Version box missing from settings');
- await page.setViewportSize({width:390,height:844});await page.locator('[data-view="inbox"]').click();await page.locator('[data-work-area="tasks"]').click();assert(!await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),'Mobile overflow');
+ await page.setViewportSize({width:390,height:844});await openPanelTaskHistory(page);assert(!await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),'Mobile overflow');
  await page.setViewportSize({width:360,height:540});
+  await openPanelAdvanced(page,'legacy-tasks');
   await page.locator('#new-task').click();
   assert(await page.evaluate(()=>{
    const scroll=document.querySelector('.delegation-scroll'),footer=document.querySelector('.delegation-footer');
@@ -398,7 +396,7 @@ try{
     footer.getBoundingClientRect().bottom<=innerHeight;
   }),'Mobile delegation overflows or hides its actions');
   await page.locator('#close-compose').click();
- await page.locator('[data-view="agents"]').click();await page.locator('#new-agent').click();
+ await page.locator('[data-view="settings"]').click();await page.locator('#legacy-agent-registration').click();
  await page.locator('.onboard-choice').filter({hasText:'其他 ACP Agent'}).click();
  await page.locator('#onboard-executable').fill(fixture);await page.locator('#onboard-submit').click();
  await page.locator('#onboard-advanced summary').click();

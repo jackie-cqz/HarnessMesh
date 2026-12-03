@@ -14,6 +14,7 @@ use uuid::Uuid;
 mod artifact_download;
 mod folder_picker;
 mod maintenance;
+mod native_observer;
 mod panel;
 mod relay;
 mod report;
@@ -809,6 +810,24 @@ enum PairCommand {
 #[derive(Subcommand)]
 enum NativeCommand {
     Profiles,
+    /// Read one structured measurement from stdin using the native profile's credential.
+    Observe {
+        profile_id: Uuid,
+    },
+    /// Export the local Pi extension or DSH plugin for this profile.
+    Observer {
+        profile_id: Uuid,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        with_content: bool,
+    },
+    /// Set the collection scope separately from sharing and delegation.
+    UsageScope {
+        profile_id: Uuid,
+        #[arg(value_parser=["off", "metrics", "content"])]
+        scope: String,
+    },
     Create {
         harness: String,
         label: String,
@@ -1612,11 +1631,36 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             }));
         }
         Commands::Native { command } => {
+            if let NativeCommand::Observe { profile_id } = command {
+                return Ok(Some(native_observer::observe(&dir, *profile_id).await?));
+            }
             let instance = Instance::load(&dir)?;
             let client = hmesh_daemon::local_client(&instance)?;
             let value: Value =
                 match command {
                     NativeCommand::Profiles => client.get("/local/native/profiles").await?,
+                    NativeCommand::Observe { .. } => unreachable!(),
+                    NativeCommand::Observer {
+                        profile_id,
+                        output,
+                        with_content,
+                    } => {
+                        let profiles: Vec<hmesh_core::native_delegation::NativeProfile> =
+                            client.get("/local/native/profiles").await?;
+                        let profile = profiles
+                            .iter()
+                            .find(|profile| profile.profile_id == *profile_id)
+                            .context("native profile not found on this node")?;
+                        native_observer::export(&dir, profile, output, *with_content)?
+                    }
+                    NativeCommand::UsageScope { profile_id, scope } => {
+                        client
+                            .post(
+                                &format!("/local/native/profiles/{profile_id}/usage-scope"),
+                                &scope,
+                            )
+                            .await?
+                    }
                     NativeCommand::Create {
                         harness,
                         label,
@@ -1656,10 +1700,11 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                         operation,
                     } => {
                         client
-                            .post(
+                            .post_with_timeout(
                                 &format!("/local/native/receivers/{agent_id}"),
                                 &json!({"enabled":action=="enable","source_node":source_node,
                         "source_profile":source_profile,"project":project,"operation":operation}),
+                                35,
                             )
                             .await?
                     }
@@ -2388,6 +2433,7 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                     &VerifyRequest {
                         allow_model,
                         prompt,
+                        request_id: None,
                         limits: RunLimits {
                             max_output_bytes,
                             timeout_seconds: timeout,

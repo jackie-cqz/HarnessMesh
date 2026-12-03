@@ -463,7 +463,10 @@ mod tests {
                 Extension(connection.clone()),
                 HeaderMap::new(),
                 Path(id),
-                Query(WorkspaceQuery { diff, offset: 0 }),
+                Query(WorkspaceQuery {
+                    diff,
+                    ..Default::default()
+                }),
             )
         };
         let summary = read(false).await.unwrap().0;

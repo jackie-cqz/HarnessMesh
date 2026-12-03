@@ -1066,6 +1066,7 @@ fn native_revocation_survives_disconnect_and_fences_approval_queue_and_running()
     source
         .add_native_profile(
             &NativeProfile {
+                receiver_agent_id: None,
                 profile_id: profile,
                 harness: HarnessKind::Pi,
                 label: "Pi fixture".into(),

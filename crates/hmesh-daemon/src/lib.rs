@@ -69,6 +69,7 @@ pub struct AppState {
     pub instance: Arc<Instance>,
     pub store: Store,
     inventory_scanning: Arc<std::sync::atomic::AtomicBool>,
+    native_connections: Arc<Mutex<native_delegation::NativeConnections>>,
     execution_ledger: Uuid,
     restore_review: Option<hmesh_store::RestoreReview>,
     maintenance: Arc<tokio::sync::RwLock<Option<NodeMaintenance>>>,
@@ -272,6 +273,7 @@ impl AppState {
             maintenance: maintenance::new(&instance.config),
             store,
             inventory_scanning: Arc::default(),
+            native_connections: Arc::default(),
             policy: Arc::new(RwLock::new(policy)),
             handshake_requests: Arc::default(),
             pairing: Arc::new(Mutex::new(passcode::PairingWindow::started())),
@@ -1180,7 +1182,7 @@ async fn status(
         "tailscale":match (s.instance.config.node.network.as_str(), s.instance.config.outbound_only()) {("tailscale", true) => "not_checked", ("tailscale", false) => "verified_at_startup", _ => "not_required"},
         "allowed_sources":(s.instance.config.node.network == "direct" && !s.instance.config.outbound_only()).then(|| s.instance.config.allowed_sources()),
         "pairing_window":s.pairing_window(),
-        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::native_delegation::FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1","native-panel-controls-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
+        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::agent_inventory::GUIDED_FEATURE,hmesh_core::native_delegation::FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1","native-panel-controls-v1","native-history-handback-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
     ))
 }
 async fn stop(
@@ -1800,7 +1802,7 @@ async fn mesh_agents(
         access: None,
         error: None,
         native_cards: if native.is_some() {
-            native_delegation::cards(&s)?
+            native_delegation::cards(&s, me)?
         } else {
             vec![]
         },
@@ -1831,7 +1833,7 @@ async fn mesh_agents(
         .enumerate()
     {
         let native_cards = if native.is_some() {
-            s.store.native_cards(peer.card.node_id)?
+            s.store.native_card_observations(peer.card.node_id)?
         } else {
             vec![]
         };
@@ -1843,11 +1845,22 @@ async fn mesh_agents(
         let client = s.peer_client(&peer);
         lookups.spawn(async move {
             let client_for_projects = client.as_ref().ok().cloned();
+            let agents_path = native.map_or_else(
+                || "/hmesh/v1/agents".to_owned(),
+                |profile| format!("/hmesh/v1/native/agents/{profile}"),
+            );
             let fetched = match client {
-                Ok(client) => match tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    client.get::<Vec<AgentCard>>("/hmesh/v1/agents"),
-                )
+                Ok(client) => match tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    if native.is_some() {
+                        capabilities::require(
+                            &client,
+                            peer.card.node_id,
+                            &[capabilities::NATIVE_AGENT_DIRECTORY],
+                        )
+                        .await?;
+                    }
+                    client.get::<Vec<AgentCard>>(&agents_path).await
+                })
                 .await
                 {
                     Ok(Ok(agents)) => Ok(agents),
@@ -1862,13 +1875,20 @@ async fn mesh_agents(
             };
             // Older computers share neither projects nor agent kinds (404):
             // none to offer, and their agents are what their cards say.
-            let (projects, agent_kinds) = match (reachable, &client_for_projects) {
+            let (mut projects, agent_kinds) = match (reachable, &client_for_projects) {
                 (true, Some(client)) => tokio::join!(
                     optional::<hmesh_core::projects::SharedProject>(client, "/hmesh/v1/projects"),
                     optional::<AgentKindNote>(client, "/hmesh/v1/agents/kinds"),
                 ),
                 _ => (vec![], vec![]),
             };
+            if native.is_some() {
+                projects.retain(|project| {
+                    agents
+                        .iter()
+                        .any(|agent| agent.project_ids.contains(&project.project_id))
+                });
+            }
             let scoped_projects = if let (true, Some(client)) = (
                 query.scoped_projects && !projects.is_empty(),
                 &client_for_projects,
@@ -2447,6 +2467,30 @@ async fn read_task_request(
     } else {
         None
     };
+    let workspace = if matches!(state, TaskObservationState::Confirmed)
+        && let Some(attempt) = record.as_ref().and_then(|task| task.last_attempt_id)
+    {
+        let observation = if let Some(client) = client.as_ref() {
+            client
+                .get::<Value>(&format!(
+                    "/hmesh/v1/tasks/{task_id}/workspace?execution_metadata=true"
+                ))
+                .await
+                .ok()
+        } else {
+            s.store.workspace(task_id)?
+        };
+        observation.filter(|value| value["attempt_id"] == json!(attempt))
+    } else {
+        None
+    };
+    let execution_version = json!({
+        "requested": envelope.payload.git_version,
+        "requested_input_sha256": envelope.payload.input_patch.as_ref().map(|patch| &patch.sha256),
+        "actual_commit": workspace.as_ref().and_then(|value| value.pointer("/actual_git/commit")),
+        "applied_input_sha256": workspace.as_ref().and_then(|value| value.get("input_patch_sha256")),
+        "workspace_mode": workspace.as_ref().map(|value| if value["state"] == "shared" {"shared"} else {"git-worktree"}),
+    });
     let waiting_origin = if envelope.origin_authorization.is_some()
         && matches!(state, TaskObservationState::Confirmed)
         && record
@@ -2472,7 +2516,7 @@ async fn read_task_request(
         "status":record.as_ref().map(|task| task.status),"attempt_id":record.as_ref().and_then(|task| task.last_attempt_id),
         "error_code":record.and_then(|task| task.error.map(|error| error.code)),
         "executor_observation":executor_observation,"approval_stop":approval_stop,"test_delivery":test_delivery,"acceptance":acceptance,
-        "replaces_request_id":envelope.payload.replaces_request_id,"workspace_wait":workspace_wait,
+        "replaces_request_id":envelope.payload.replaces_request_id,"workspace_wait":workspace_wait,"execution_version":execution_version,
         "input_transfer":input_transfer,
         "execution_wait":waiting_origin.then_some("waiting_origin_confirmation"),
         "revocation_delivery":s.store.native_delivery_state(s.card().node_id,hmesh_core::native_delegation::DelegationKind::Task,id)?,
@@ -2993,6 +3037,8 @@ pub struct VerifyRequest {
     pub prompt: String,
     #[serde(default)]
     pub limits: RunLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
 }
 async fn verify_agent(
     State(s): State<AppState>,
@@ -3024,8 +3070,17 @@ async fn verify_agent(
     let mut task = TaskSubmit::new(id, &agent.project_ids[0], &body.prompt);
     task.requires_approval = false;
     task.limits = body.limits;
+    if let Some(request_id) = body.request_id {
+        if request_id.is_nil() {
+            return Err(MeshError::input("verification request ID cannot be nil").into());
+        }
+        task.task_id = request_id;
+    }
     task.validate()?;
-    let envelope = Envelope::new(s.instance.card.node_id, "task.submit", task);
+    let mut envelope = Envelope::new(s.instance.card.node_id, "task.submit", task);
+    if let Some(request_id) = body.request_id {
+        envelope.request_id = request_id;
+    }
     Ok(Json(s.store.admit_with_limits(
         s.instance.card.node_id,
         &envelope,
@@ -3189,6 +3244,8 @@ struct WorkspaceQuery {
     diff: bool,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    execution_metadata: bool,
 }
 async fn task_workspace(
     State(s): State<AppState>,
@@ -3220,6 +3277,16 @@ async fn peer_task_workspace(
 ) -> ApiResult<Value> {
     let actor = s.actor(&headers, &c)?;
     let task = s.task_access(actor, id)?;
+    if query.execution_metadata {
+        let evidence = s
+            .store
+            .workspace(id)?
+            .filter(|value| value["attempt_id"] == json!(task.last_attempt_id));
+        return Ok(Json(evidence.map_or(Value::Null, |value| json!({
+            "attempt_id":value["attempt_id"],"state":value["state"],"actual_git":{"commit":value["actual_git"]["commit"]},
+            "input_patch_sha256":value["input_patch_sha256"],
+        }))));
+    }
     // Share only requested collaboration results, with the original sender.
     if task.request.source_session_id.is_none() && task.request.git_version.is_none() {
         return Err(MeshError::new(
@@ -3265,6 +3332,7 @@ async fn peer_task_workspace(
                 && matches!(
                     name.as_str(),
                     "state"
+                        | "attempt_id"
                         | "base_commit"
                         | "actual_git"
                         | "requested_git_version"

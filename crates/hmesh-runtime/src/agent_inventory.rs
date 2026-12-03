@@ -141,10 +141,22 @@ fn quiet_agent_env(command: &mut tokio::process::Command, home: &Path) {
 }
 
 pub fn discover(data_dir: &Path) -> Vec<Candidate> {
+    discover_matching(data_dir, None)
+}
+
+pub fn selected(data_dir: &Path, harness: HarnessKind) -> Option<Candidate> {
+    discover_matching(data_dir, Some(harness)).pop()
+}
+
+fn discover_matching(data_dir: &Path, selected: Option<HarnessKind>) -> Vec<Candidate> {
     let search = std::env::var_os("PATH");
-    let installed = crate::agent_install::detect_in(data_dir, CATALOG, search.clone());
+    let selected_catalog = selected.map(|harness| [harness.spec()]);
+    let catalog = selected_catalog
+        .as_ref()
+        .map_or(CATALOG, |specs| &specs[..]);
+    let installed = crate::agent_install::detect_in(data_dir, catalog, search.clone());
     let home = user_home();
-    CATALOG
+    catalog
         .iter()
         .filter(|spec| spec.command.is_some())
         .map(|spec| {
@@ -167,8 +179,8 @@ pub fn discover(data_dir: &Path) -> Vec<Candidate> {
                 None => adapter.as_ref().map(|value| value.executable.clone()),
             };
             let profile = mcp::profile(harness, home.as_deref());
-            let (mcp, mcp_config) = profile.as_ref().map_or(
-                (hmesh_core::agent_inventory::McpState::Manual, None),
+            let (mcp, mcp_config, native_profile_id) = profile.as_ref().map_or(
+                (hmesh_core::agent_inventory::McpState::Manual, None, None),
                 |profile| profile.evidence(data_dir, home.as_deref(), search.as_deref()),
             );
             let identity = profile
@@ -182,6 +194,7 @@ pub fn discover(data_dir: &Path) -> Vec<Candidate> {
             Candidate {
                 entry: AgentInventoryEntry {
                     profile_id,
+                    native_profile_id,
                     harness,
                     product_path,
                     adapter_path: adapter.as_ref().map(|value| value.executable.clone()),

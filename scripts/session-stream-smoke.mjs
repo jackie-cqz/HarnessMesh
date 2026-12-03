@@ -1,3 +1,4 @@
+import {openPanelAdvanced} from './acceptance/common.mjs';
 // Real browser + two real TLS nodes: how one conversation stream looks,
 // whichever agent family produced it. The only agent is the ACP test
 // fixture, which plays each family's stream shape; no model is called.
@@ -33,7 +34,7 @@ async function panel(node){
  lines.close();return JSON.parse(line);
 }
 async function chooseAgent(page,name,group){
- await page.locator('nav [data-view="agents"]').click();
+ await openPanelAdvanced(page,'legacy-agents');
  await page.locator('[data-agent-filter="all"]').click();
  let card=page.locator('#agent-list .entity-card').filter({has:page.getByRole('heading',{name,exact:true})});
  if(group)card=card.filter({hasText:group});
@@ -81,10 +82,10 @@ try{
  // runner; reload so the panel takes a fresh snapshot instead of failing.
  const workerCard=page.locator('#agent-list .entity-card').filter({hasText:'mac-b'}).filter({has:page.getByRole('heading',{name:'worker',exact:true})});
  for(let attempt=0;attempt<3;attempt++){
-   try{await page.locator('nav [data-view="agents"]').click();await page.locator('[data-agent-filter="all"]').click();await workerCard.waitFor({timeout:20000});break;}
+   try{await openPanelAdvanced(page,'legacy-agents');await page.locator('[data-agent-filter="all"]').click();await workerCard.waitFor({timeout:20000});break;}
    catch(error){
      if(attempt===2)throw error;
-     await page.reload();
+     await page.reload();await openPanelAdvanced(page,'sessions');
      await page.locator('#local-name').filter({hasText:'mac-a'}).waitFor({state:'attached'});
    }
  }

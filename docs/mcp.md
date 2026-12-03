@@ -10,7 +10,7 @@
 
 - 最省事的是每台电脑跑一次 `hmesh setup`：只想让本机 agent 调用别的电脑，用 `--mcp-only`；还要把本机 agent 共享出去，用 `--full`（见下面「用 hmesh setup 安装」）。手动装就是 `hmesh init` + `hmesh daemon start`。
 - 完成一次配对：面板「配对节点」→「配对新电脑」粘贴对方的配对码，对方批准一次即可（CLI 是 `hmesh pair request --code` 和对方的 `hmesh pair approve`）。配对确认电脑身份。接单端 owner 接着为对端开放具体 Agent 和项目。只装 MCP 的电脑不接受连入，配对必须从它发起。
-- 完整安装的电脑用 `hmesh agent detect` 看本机装了哪些 ACP agent（`opencode`、`claude-agent-acp`、`codex-acp`、`pi-acp`、`dsh`），再 `hmesh agent register` 登记（`hmesh setup --full` 会替你登记）。登记只做一次 ACP `initialize` 握手，不调用模型。Codex 与 Claude Code 缺少 ACP 适配器时，可在面板的「接入 Agent」中安装推荐版本。
+- 完整安装的电脑用 `hmesh agent detect` 看本机装了哪些 ACP agent（`opencode`、`claude-agent-acp`、`codex-acp`、`pi-acp`、`dsh`），再 `hmesh agent register` 登记（`hmesh setup --full` 会替你登记）。登记只做一次 ACP `initialize` 握手，不调用模型。Codex 与 Claude Code 缺少 ACP 适配器时，可在面板的「接收委派」中安装推荐版本。
 
 ## 用 hmesh setup 安装
 
@@ -39,21 +39,25 @@ Daemon 启动时载入之前的清单和配置档。用 `hmesh agent inventory` 
 
 在允许接单的节点，MCP 指向本机、ACP 握手成功且有执行目录时，新 Agent 可登记为仅本机使用。默认查找节点目录内已有的 `project`，也可用 `hmesh agent scan --project <绝对路径>` 指定自动登记的新 Agent 所用目录。旧记录无法唯一匹配时，用 `hmesh agent bind-profile <配置档 ID> <Agent ID>` 确认绑定。重扫保留已有执行配置与授权，也会保留停用和退役状态。 [控制台入口](local-panel.md#本机接入扫描)
 
+实际连接的原生配置档可以沿用同一身份登记 ACP。升级前已有的 MCP 和 ACP 记录可以保留各自 ID，并从原生配置档关联到原接单 Agent。开启接单会复检选定的 ACP 入口和项目目录，已有受管运行验证依然有效，除非执行配置已变化。
+
 ## 手动接入
 
 默认节点目录是 `~/.harnessmesh`；用别的目录时加 `--data-dir 绝对路径`。服务器可以先于 daemon 启动，daemon 没起来时工具返回「先运行 `hmesh daemon start`」，不会让 agent 启动失败（用 `hmesh setup` 装的节点会自己启动 daemon，见上一节）。
 
 ### Pi、DSH 和 OpenCode
 
-先启动本机 Daemon。从「Agents → 本机接入扫描」选择「预览 MCP 接入」，核对配置文件、启动命令和节点目录后保存。CLI 可执行 `hmesh --json agent connect-mcp pi` 取得预览，再执行 `hmesh --json agent connect-mcp pi --confirm <预览中的-confirm>`。换成 `dsh` 或 `opencode` 可接入对应客户端。文件已变化时重新预览。同名项已指向其他节点、停用或无法解析时，保留该条目，用户可在原生客户端核对。
+先启动本机 Daemon。在「Agent 接入」选择产品，打开该 Agent 卡片的「发起委派」，预览配置文件和启动命令后确认。CLI 可执行 `hmesh --json agent connect-mcp pi` 取得预览，再执行 `hmesh --json agent connect-mcp pi --confirm <预览中的-confirm>`。换成 `dsh` 或 `opencode` 可接入对应客户端。文件已变化时重新预览。同名项已指向其他节点、停用或无法解析时，保留该条目，用户可在原生客户端核对。
 
 Pi 使用当前用户配置档，DSH 使用 `web` 配置档的 Cordis patch，OpenCode 按已安装客户端主版本写入用户配置。新保存的 `harnessmesh` 入口使用独立的配置档 ID，保留同一文件里的现有服务与注释。已存在的 owner 入口继续按其原配置运行。保存后重新打开原生客户端，用 `hmesh native profiles` 核对实际认证连接，再由本机 owner 开启需要的委派范围。 [Pi MCP 文档](https://docs.pi.dev/latest/mcp) · [DSH MCP 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) · [OpenCode MCP 文档](https://opencode.ai/docs/mcp-servers/)
 
 ### 配置档授权
 
-用 `hmesh native profiles` 查看配置档的稳定 ID、首次和最近连接时间。新配置档默认禁止委派。owner 在面板中设置范围，也可以用 `hmesh native scope PROFILE local` 开放本机委派，或用 `hmesh native scope PROFILE cross-computer --discoverable` 开放跨电脑委派和名片分享。名片还需要两个配对节点分别执行 `hmesh native discovery PEER_NODE enable`。
+用 `hmesh native profiles` 查看配置档的稳定 ID、实际连接状态、首次和最近连接时间。新配置档默认禁止委派。owner 在面板中设置范围，也可以用 `hmesh native scope PROFILE local` 开放本机委派，或用 `hmesh native scope PROFILE cross-computer --discoverable` 开放跨电脑委派和名片分享。名片还需要两个配对节点分别执行 `hmesh native discovery PEER_NODE enable`。
 
 执行端 owner 用 `hmesh native receive AGENT enable` 开启配置档限定的接单，再用 `hmesh native receive AGENT enable --source-node NODE --source-profile PROFILE --project PROJECT` 授予具体来源。可加 `--operation task` 或 `--operation session` 限定操作。远端仍须在配对策略中具备对应 Agent 和项目的使用权。启用配置档限定接单后，新来的旧版远程写请求需要改用经过认证的配置档。原有配对、项目授权和回执保留。
+
+面板可在 Agent 卡片按显示名称选择已发现的来源 Agent，并一并配置目标项目使用权。`mesh_list_agents` 通过配置档接入时，`agents` 的远端项目范围按实际授权筛选，`native_presence` 中仍可查看已共享名片。对端需要具备配置档级目录接口，旧节点的授权状态无法用这一入口确认。
 
 撤回发起授权后，原回执继续可查。跨机回执的 `revocation_delivery` 区分 `pending_delivery` 和 `delivered`。待启动任务需要重新确认原授权。执行端仍等待确认时，回执显示 `execution_wait: waiting_origin_confirmation`。已经开工的执行在收到撤回后按原请求停止。
 
@@ -62,6 +66,8 @@ Pi 使用当前用户配置档，DSH 使用 `web` 配置档的 Cordis patch，Op
 离线备份保留配置档 ID。恢复审查后用 `hmesh native rotate PROFILE` 重发该 ID 的本机凭据，然后重新打开对应原生客户端并核对授予的范围。轮换命令只显示配置档元数据。
 
 ### Claude Code 和 Codex
+
+在面板「发起委派」或用 `hmesh agent connect-mcp claude-code`、`hmesh agent connect-mcp codex` 预览并确认接入。也可用 `hmesh setup --connect claude,codex`。新写入的入口绑定独立配置档，已存在的入口继续使用原来的权限。
 
 用 `hmesh native create claude-code "Claude Code"` 或 `hmesh native create codex "Codex"` 创建本机配置档。需要沿用已有 Agent ID 时，添加 `--agent-id EXISTING_AGENT`。将返回的 `profile_id` 填入对应入口。
 
@@ -83,11 +89,11 @@ tool_timeout_sec = 660
 
 | 产品 | 原生 MCP 配置入口 | ACP 执行入口 | 本轮原生客户端连接证据 |
 | --- | --- | --- | --- |
-| Pi | 接入扫描、`agent connect-mcp pi` | `pi-acp` | macOS Pi 1.4.0 的 `pi mcp list` 确认连接 |
-| DeepSeek Harness | 接入扫描、`agent connect-mcp dsh`，适用于 Web 配置档 | `dsh --profile acp` | macOS DSH 0.2.2-rc.5 完成 Web 配置合成，实际 Web 客户端经临时 stdio 观察器读取工具列表 |
-| OpenCode | 接入扫描、`agent connect-mcp opencode` | `opencode acp` | macOS OpenCode 1.19.6 的 `opencode mcp list` 确认连接。V2 配置格式有解析回归 |
-| Claude Code | `setup --connect claude` | `claude-agent-acp` | 现有 setup 回归覆盖用户配置 |
-| Codex | `setup --connect codex` | `codex-acp` | 现有 setup 回归覆盖用户配置 |
+| Pi | Agent 接入、`agent connect-mcp pi` | `pi-acp` | macOS Pi 1.4.0 的 `pi mcp list` 确认连接 |
+| DeepSeek Harness | Agent 接入、`agent connect-mcp dsh`，适用于 Web 配置档 | `dsh --profile acp` | macOS DSH 0.2.2-rc.5 完成 Web 配置合成，实际 Web 客户端经临时 stdio 观察器读取工具列表 |
+| OpenCode | Agent 接入、`agent connect-mcp opencode` | `opencode acp` | macOS OpenCode 1.19.6 的 `opencode mcp list` 确认连接。V2 配置格式有解析回归 |
+| Claude Code | Agent 接入、`agent connect-mcp claude-code` | `claude-agent-acp` | 现有 setup 回归覆盖用户配置 |
+| Codex | Agent 接入、`agent connect-mcp codex` | `codex-acp` | 现有 setup 回归覆盖用户配置 |
 
 原生连接检查使用隔离配置和本机 Daemon。跨电脑执行、续接和用量的真机验收另行记录。 [真机验收规格](proposals/mcp-first-agent-mesh-spec.md#真实-pidsh-与服务重启)
 

@@ -28,6 +28,7 @@ const projectProblems=[
   [/not shared with other computers/,'对方没有共享这个项目'],
   [/no longer shared/,'这个项目已经不再共享'],
   [/cannot continue its earlier sessions/,'这个 Agent 不能接着它之前的会话'],
+  [/cannot restore the original conversation.*/,'这个 Agent 无法恢复原会话。可以手动新建会话。'],
   [/unknown session/,'找不到这个会话'],
   [/did not list its sessions within (\d+) s/,m=>`${m[1]} 秒内没有列出会话，稍后再试`],
   [/deadline exceeded|timed out/i,'等了太久没有回应，稍后再试'],

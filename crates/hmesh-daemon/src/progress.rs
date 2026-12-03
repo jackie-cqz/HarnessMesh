@@ -17,7 +17,7 @@ use hmesh_core::sessions::{SessionRecord, SessionStatus};
 use hmesh_core::*;
 use hmesh_runtime::redact_text as redact;
 use hmesh_transport::ConnectionIdentity;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -31,6 +31,75 @@ const PEER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 const SCOPED_PEER_ROUTE: &str = "/hmesh/v1/progress/scoped";
 /// Events of a finished turn read for its digest.
 const DIGEST_EVENTS: usize = 5000;
+
+async fn native_observation(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Json(body): Json<hmesh_core::progress::native_usage::Observation>,
+) -> ApiResult<Value> {
+    let id = crate::native_delegation::caller(&s, &headers, &c)?.ok_or_else(|| {
+        MeshError::new(
+            ErrorCode::Unauthenticated,
+            "native observation needs a profile credential",
+        )
+    })?;
+    let profile = s.store.native_profile(id)?;
+    let at = now();
+    body.validate(at)?;
+    if profile.registered_at.is_none() {
+        return Err(MeshError::new(
+            ErrorCode::Unauthenticated,
+            "connect the native MCP profile before observing usage",
+        )
+        .into());
+    }
+    let thread_id = format!(
+        "report:observation:{id}:{}",
+        hmesh_security::sha256_hex(body.session.as_bytes())
+    );
+    let existing = s.store.progress_thread(&thread_id)?;
+    let project = body
+        .folder
+        .and_then(|folder| std::fs::canonicalize(folder).ok())
+        .and_then(|root| s.store.project_at(&root).ok().flatten())
+        .filter(|project| !project.hidden)
+        .map(|project| project.project_id);
+    let summary = body
+        .note
+        .as_deref()
+        .map(|note| clean(&known_secrets(&s), note, MAX_PROGRESS_SUMMARY_CHARS))
+        .or_else(|| {
+            matches!(body.state, ProgressState::Done | ProgressState::Closed)
+                .then(|| existing.as_ref().map(|thread| thread.summary.clone()))
+                .flatten()
+        })
+        .unwrap_or_default();
+    let mut thread = ProgressThread {
+        thread_id,
+        node_id: s.card().node_id,
+        source: ProgressSource::Report,
+        agent: profile.label,
+        client: Some(profile.harness.as_str().into()),
+        session_id: None,
+        project,
+        title: "原生会话".into(),
+        state: body.state,
+        summary,
+        reply_preview: None,
+        request: None,
+        session_phase: None,
+        detail: ProgressDetail::default(),
+        links: vec![],
+        reported: None,
+        created_at: existing.as_ref().map_or(at, |thread| thread.created_at),
+        updated_at: at,
+        history: vec![],
+    };
+    s.store
+        .put_native_observation(id, &mut thread, body.sample.as_ref())?;
+    Ok(Json(json!({"recorded":true,"thread_id":thread.thread_id})))
+}
 
 pub fn session_thread_id(id: Uuid) -> String {
     format!("session:{id}")
@@ -873,6 +942,7 @@ async fn peer_threads(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/local/progress", get(board).post(owner_report))
+        .route("/local/progress/native", post(native_observation))
         .route(
             "/local/progress/sessions/{id}/receipt",
             get(execution_receipt),

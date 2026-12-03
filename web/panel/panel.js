@@ -101,7 +101,7 @@ function renderRuntime(){
     box.replaceChildren(el('strong','',r.mode==='full'?'运行版本与能力':r.mode==='compatible'?'兼容模式 · 基础任务管理':(r.daemon?.running?'只读模式 · 现有 Daemon 保持运行':'只读模式 · Daemon 不可达')),meta([['CLI',`${r.cli_version} / schema ${r.cli_schema_version}`],['Daemon',r.daemon?.running?`${r.daemon.version||"版本未报告"} / PID ${r.daemon.pid} / schema ${r.daemon.schema_version}`:'当前不可达'],['当前能力',canWrite()?'任务预检、审批与核验可用':'只读观察；提交、审批与其他写操作已停用']]));
     if(r.upgrade?.required){const details=el('details'),summary=el('summary','','查看显式升级步骤'),list=el('ol');for(const step of r.upgrade.steps||[])list.append(el('li','',step));details.append(summary,list,el('p','form-note','不会自动停止、迁移或重启现有 Daemon。'));box.append(details);}
   }
-  for(const id of ['new-task','new-agent'])$('#'+id).disabled=!canWrite();
+  for(const id of ['new-task','new-agent','legacy-agent-registration'])$('#'+id).disabled=!canWrite();
   applySections();
   if($('#save-task-template'))$('#save-task-template').hidden=!hasDevelopment();
 }
@@ -114,11 +114,8 @@ function allTasks() {
 }
 let toastTimer;
 function toast(message) { clearTimeout(toastTimer); $('#toast').textContent=message; $('#toast').hidden=false; toastTimer=setTimeout(()=>$('#toast').hidden=true,6500); }
-// Each page shows one or more sections. Templates and workflows belong with
-// tasks; services, diagnostics and usage form the settings page. Sections that
-// need development workflows stay hidden when the daemon lacks them.
-const pages={sessions:['sessions'],inbox:['inbox'],progress:['progress'],tasks:['tasks','development'],agents:['agents'],nodes:['nodes'],settings:['startup','operations','services']};
-const pageNames={sessions:['会话','和本机、配对电脑上的 Agent 对话；它们也能互相调用。'],inbox:['工作待办','集中查看审批、执行和验收进度。'],progress:['运行与进展','查看本机和配对电脑上的执行状态、回复和原请求回执。'],tasks:['工作待办','搜索委派记录，查看执行结果与工件验收。'],agents:['Agent 接入','检查本机接入、配置接单，并查看配对电脑开放的 Agent。'],nodes:['电脑与授权','管理配对、Agent 使用范围和接单审批。'],settings:['设置与诊断','运行版本、Agent 检查、用量与磁盘，以及本机发布的服务和连接。']};
+const pages={sessions:['sessions'],inbox:['inbox'],progress:['progress'],tasks:['tasks'],agents:['agents'],nodes:['nodes'],settings:['advanced-tools','startup','operations','services'],'legacy-agents':['agents'],'legacy-tasks':['legacy-task-tools','development']};
+const pageNames={sessions:['旧版会话与草稿','查看原有会话并复制未发送的草稿。'],inbox:['工作待办','查看这台电脑可以处理的审批、工具授权和工件验收。'],progress:['运行与进展','查看本机和配对电脑上的执行状态、回复和原请求回执。'],tasks:['任务记录','搜索已有委派，查看原任务回执和工件。'],agents:['Agent 接入','连接本机 Agent、配置接单，并查看配对电脑开放的 Agent。'],nodes:['电脑与授权','管理配对、Agent 使用范围和接单审批。'],settings:['高级设置','管理本机服务、诊断和旧版面板功能。'],'legacy-agents':['模型服务与 Agent 管理','管理已登记 Agent 的模型服务和历史配置。'],'legacy-tasks':['旧版委派与工作流','管理原有的任务模板、工作流和面板委派。']};
 function shownSections(name=state.view){return (pages[name]||[]).filter(part=>!['development','operations'].includes(part)||hasDevelopment());}
 // The development part of the current page: 'development' (templates and
 // workflows) on tasks, 'operations' (diagnostics and usage) on settings.
@@ -127,19 +124,20 @@ function applySections(){const shown=shownSections();for(const view of document.
 function showView(name) {
   if(!pageNames[name])return;
   state.view=name;$('#app').dataset.page=name;document.body.dataset.panelView=name;
-  const nav=name==='tasks'?'inbox':name;
+  const nav=name==='tasks'?'progress':['sessions','legacy-agents','legacy-tasks'].includes(name)?'settings':name;
   for(const b of document.querySelectorAll('[data-view]')){b.classList.toggle('selected',b.dataset.view===nav);b.setAttribute('aria-current',b.dataset.view===nav?'page':'false');}
-  $('#work-nav').hidden=nav!=='inbox';
-  for(const b of document.querySelectorAll('[data-work-area]')){
-    const current=b.dataset.workArea===name;
-    b.classList.toggle('selected',current);b.setAttribute('aria-pressed',String(current));
-  }
+  $('#sidebar-directory').hidden=name!=='sessions';
+  $('#new-session').hidden=name!=='sessions';
+  $('#pending-submission').hidden=name!=='legacy-tasks';
+  $('#development-pending').hidden=!['legacy-tasks','settings'].includes(name);
   applySections();
   $('#page-title').textContent=pageNames[name][0];$('#breadcrumb').textContent=pageNames[name][0];$('#page-description').textContent=pageNames[name][1];
   render();
   if(name!=='sessions')$('#new-session')?.classList.remove('selected');
   if(name==='sessions'&&typeof sessionsShown==='function')sessionsShown();
-  if(name==='agents'&&typeof loadSessions==='function')loadSessions();
+  if(['agents','legacy-agents'].includes(name)&&typeof loadAgentDirectory==='function')loadAgentDirectory();
+  if(name==='agents')refreshAgentOnboarding();
+  if(name==='settings')$('#open-agent-inventory').hidden=!state.runtime?.daemon?.api_features?.includes('agent-inventory-v1');
   if(name==='inbox'&&typeof refreshInbox==='function')refreshInbox();
   if(name==='progress'&&typeof refreshProgress==='function')refreshProgress(true);
   if(name==='settings')loadStartupSettings();
@@ -149,7 +147,7 @@ function renderPending() {
   const pending=localTasks.filter(t=>t.status==='PENDING_APPROVAL').length;
   document.title=`${pending?`(${pending} 待审批) `:''}HarnessMesh · 本机控制台`;
   const inbox=$('#approval-inbox');inbox.replaceChildren();
-  if(pending){const text=el('div');text.append(el('strong','',`${pending} 个本机待审批任务`),el('p','form-note',canWrite()?'先检查来源、目标与工件声明。批准后才会调用模型。':'当前面板只读，请在执行端本机 CLI 审阅；原任务保持待批。'));inbox.append(text,button(`审阅本机待审批（${pending}）`,'button secondary',()=>{state.filter='pending';showView('tasks');}));}
+  if(pending){const text=el('div');text.append(el('strong','',`${pending} 个本机待审批任务`),el('p','form-note',canWrite()?'先检查来源、目标与工件声明。批准后才会调用模型。':'当前面板只读，请在执行端本机 CLI 审阅；原任务保持待批。'));inbox.append(text,button(`审阅本机待审批（${pending}）`,'button secondary',()=>showView('inbox')));}
   inbox.hidden=!pending;
   const ids=new Set(localTasks.filter(t=>t.status==='PENDING_APPROVAL').map(t=>t.task_id));
   if(pendingNotificationIds&&document.hidden&&typeof Notification!=='undefined'&&Notification.permission==='granted'&&[...ids].some(id=>!pendingNotificationIds.has(id)))try{new Notification('HarnessMesh 本机待审批',{body:`${pending} 个任务等待本机 owner 审阅。`,tag:'hmesh-pending'});}catch{}
@@ -183,7 +181,7 @@ function agentProduct(node,agentId,family){
   const note=node?.agent_kinds?.find(item=>item.agent_id===agentId);
   return note||{kind:family,label:productName(family)};
 }
-function agentCard(agent,node,retired=false) {
+function agentCard(agent,node,retired=false,legacy=false) {
   const remote=!node.local,ready=!retired&&sessionReady(node,agent);
   const discoveryOnly=agent.availability==='discover_only';
   const card=el('article','entity-card'),top=el('div','entity-top'),title=el('div');
@@ -198,20 +196,21 @@ function agentCard(agent,node,retired=false) {
     ['项目',agent.project_ids?.join(' / ')],['会话','需要执行端开放使用权'],
   ]:[
     ['项目',agent.project_ids?.join(' / ')],
-    ['会话',ready?'可开会话':remote&&!node.reachable?'等待电脑上线':'暂不可用'],
+    ['可用状态',ready?'可接收请求':remote&&!node.reachable?'等待电脑上线':'请检查使用授权'],
     ['ACP 检查',agent.probe?.protocol_probe==='acp_initialize_passed'?'已通过':'未通过'],
     ['任务委派',agent.probe?.managed_run==='passed'?'已通过运行验证':'未报告验证通过'],
-    ['版本',agent.probe?.version||'—'],['模型服务',remote?'由对方电脑管理':service],['默认模型',agent.default_model||'—']
-  ]),el('div','entity-id',agent.agent_id));
+    ...(legacy?[['版本',agent.probe?.version||'—'],['模型服务',remote?'由对方电脑管理':service],['默认模型',agent.default_model||'—']]:[])
+  ]));
+  if(legacy)card.append(el('div','entity-id',agent.agent_id));
   const actions=el('div','entity-actions');
-  if(!retired){
+  if(legacy&&!retired){
     const start=button('开会话','button secondary',()=>startNew(node.node_id,agent.agent_id));
     start.disabled=!ready||!canWrite();
     start.title=ready?`使用 ${node.name} 上的 ${agent.name} 开会话`:'当前无法在这台电脑上开会话';
     actions.append(start);
   }
-  if(node.local&&!retired&&nativePanelControls())actions.append(button('接单与默认项目','button secondary',()=>openNativeAgentSettings(agent)));
-  if(node.local&&canWrite()){
+  if(legacy&&node.local&&!retired&&nativePanelControls())actions.append(button('接单与默认项目','button secondary',()=>openNativeAgentSettings(agent)));
+  if(legacy&&node.local&&canWrite()){
     if(!retired&&state.runtime?.capabilities?.agent_settings===true)actions.append(button('模型服务','button secondary',()=>openService(agent,product.kind)));
     actions.append(button(retired?'恢复 Agent':'退役 Agent','button secondary',()=>act('agents',agent.agent_id,retired?'restore':'retire',retired?'恢复 Agent？':'退役 Agent？',`${agent.name}
 ${retired?'恢复后需通过 CLI 显式重新验证模型；不会自动调用模型。':'有未结束任务时服务端会拒绝退役。历史任务会保留。'}`)));
@@ -220,8 +219,8 @@ ${retired?'恢复后需通过 CLI 显式重新验证模型；不会自动调用�
   return card;
 }
 function outboundOnly(){return data('node',{}).outbound_only===true;}
-function openAgentDirectory(peerId=''){
-  state.agentPeer=peerId;state.agentFilter=peerId?'paired':'all';showView('agents');
+function openAgentDirectory(peerId='',legacy=false){
+  state.agentPeer=peerId;state.agentFilter=peerId?'paired':'all';showView(legacy?'legacy-agents':'agents');
 }
 async function readRegistryDirectory(){
   // Daemons without the merged session directory still expose each peer's
@@ -238,7 +237,9 @@ async function readRegistryDirectory(){
   }));
 }
 function renderAgents() {
-  $('#open-agent-inventory').hidden=!state.runtime?.daemon?.api_features?.includes('agent-inventory-v1');
+  const legacy=state.view==='legacy-agents';
+  $('#new-agent').hidden=legacy||!guidedOnboardingAvailable();
+  if(legacy){$('#agent-picker').hidden=true;$('#agent-connection-note').hidden=true;$('#new-agent').setAttribute('aria-expanded','false');}
   const note=$('#outbound-note');note.hidden=!outboundOnly();note.textContent=outboundOnly()?'这台电脑只用 MCP 调用别的电脑上的 Agent，不对外开放，配对的电脑用不了这里的 Agent。要分享本机 Agent，在终端运行 hmesh setup --full。':'';
   const filter=state.agentFilter,retired=filter==='retired';
   // The overview includes retired Agents and can still be read when the
@@ -256,16 +257,27 @@ function renderAgents() {
   }
   const cards=[];
   if(filter!=='paired'){
-    for(const agent of data(retired?'retired':'agents'))cards.push(agentCard(agent,local,retired));
+    if(legacy||retired||!guidedOnboardingAvailable()){
+      for(const agent of data(retired?'retired':'agents'))cards.push(agentCard(agent,local,retired,legacy));
+    }else cards.push(...guidedAgentCards(data('agents')));
   }
   if(filter==='all'||filter==='paired'){
     for(const node of peers){
       if(state.agentPeer&&node.node_id!==state.agentPeer)continue;
-      for(const agent of node.agents)cards.push(agentCard(agent,node));
+      for(const agent of node.agents)cards.push(agentCard(agent,node,false,legacy));
       if(!node.reachable&&!node.agents.length)cards.push(empty(node.name+' 暂不可达','恢复连接后可以查看这台电脑的 Agent。'));
     }
   }
-  $('#agent-list').replaceChildren(...(cards.length?cards:[empty(retired?'没有已退役 Agent':filter==='paired'?'该范围内没有可见的 Agent':'还没有可显示的 Agent')]));
+  const list=$('#agent-list');
+  const visible=cards.length?cards:[empty(retired?'没有已退役 Agent':filter==='paired'?'该范围内没有可见的 Agent':'还没有已接入的 Agent',retired||filter==='paired'?'':'点「添加本机 Agent」选择客户端。')];
+  // Keep active controls attached while refreshing unrelated cards.
+  let position=list.firstElementChild;
+  for(const card of visible){
+    if(position===card)position=position.nextElementSibling;
+    else list.insertBefore(card,position);
+  }
+  const keep=new Set(visible);
+  for(const card of [...list.children])if(!keep.has(card))card.remove();
   for(const b of document.querySelectorAll('[data-agent-filter]')){
     const selected=b.dataset.agentFilter===filter;
     b.classList.toggle('selected',selected);b.setAttribute('aria-pressed',String(selected));
@@ -452,7 +464,7 @@ function renderNodes() {
 function render() {
   if(!state.snapshot)return;
   renderRuntime();renderPending();
-  if(state.view==='tasks')renderTasks();if(state.view==='agents')renderAgents();if(state.view==='settings')renderServices();if(state.view==='nodes')renderNodes();if(typeof renderSessions==='function')renderSessions();
+  if(state.view==='tasks')renderTasks();if(['agents','legacy-agents'].includes(state.view))renderAgents();if(state.view==='settings')renderServices();if(state.view==='nodes')renderNodes();if(typeof renderSessions==='function')renderSessions();
   if(typeof renderWorkflow==='function')renderWorkflow();
   if(typeof renderInbox==='function')renderInbox();
   if(typeof renderProgress==='function')renderProgress();
@@ -471,6 +483,8 @@ async function refresh() {
       ?'本机 Daemon 没有响应：部分状态来自上次读取，提交、审批和其他写操作已停用；恢复连接后会自动刷新。'
       :`部分状态暂不可读取。${failures.map(([key,name])=>`${name}: ${state.snapshot[key].error.code}`).join('；')}`)]:[]));
     $('#sync-state').textContent=failures.length?'部分数据不可用':'已同步 · 10 秒刷新';$('#last-observed').textContent=`最后观察 ${fullTime(state.snapshot.observed_at)}`;render();
+    if(state.view==='agents')void refreshAgentOnboarding();
+    if(['agents','legacy-agents'].includes(state.view))void loadAgentDirectory();
     if($('#task-dialog').open&&state.selected)await Promise.all([readDetail(state.detailVersion),loadEvents(state.detailVersion)]);
   }catch(e){if(typeof noteInboxOverviewError==='function')noteInboxOverviewError(e);$('#sync-state').textContent='连接中断';$('#alerts').replaceChildren(el('div','alert',`读取失败：${e.message}。页面可能保留上次观察结果，未自动重试任何操作。`));}
   finally{state.refreshing=false;$('#refresh').disabled=false;if(typeof renderInbox==='function')renderInbox();if(state.view==='inbox'&&typeof refreshInbox==='function')refreshInbox();}
@@ -623,7 +637,6 @@ async function loadEvents(version=state.detailVersion) {
   finally{if(state.eventsLoading===version)state.eventsLoading=false;if(version===state.detailVersion)$('#load-events').disabled=state.events>=2000;}
 }
 for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>showView(b.dataset.view));
-for(const b of document.querySelectorAll('[data-work-area]'))b.addEventListener('click',()=>showView(b.dataset.workArea));
 for(const b of document.querySelectorAll('[data-filter]'))b.addEventListener('click',()=>{state.filter=b.dataset.filter;renderTasks();});
 for(const b of document.querySelectorAll('[data-agent-filter]'))b.addEventListener('click',()=>{state.agentFilter=b.dataset.agentFilter;state.agentPeer='';renderAgents();});
 $('#agent-peer select').addEventListener('change',event=>{state.agentPeer=event.target.value;renderAgents();});

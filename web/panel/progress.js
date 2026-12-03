@@ -75,16 +75,23 @@ function progressUsage(usage){
  const tokens=usage?.turn||{};
  const count=value=>Number.isSafeInteger(value)&&value>=0;
  for(const [key,label] of usageTokens){
-  metrics.append(el('span','',`${label} ${count(tokens[key])?tokens[key].toLocaleString()+' token':'未上报'}`));
+  const reported=usage?.coverage?.[key],expected=usage?.counted_records;
+  const partial=count(reported)&&count(expected)&&reported>0&&reported<expected?`（${reported}/${expected} 条）`:'';
+  metrics.append(el('span','',`${label} ${count(tokens[key])?tokens[key].toLocaleString()+' token'+partial:'未上报'}`));
  }
- if(tokens.input_includes_cached_read===true&&count(tokens.input_tokens)&&tokens.input_tokens>0&&
-    count(tokens.cached_read_tokens)&&tokens.cached_read_tokens<=tokens.input_tokens){
-  metrics.append(el('span','',`输入缓存命中率 ${(tokens.cached_read_tokens/tokens.input_tokens).toLocaleString(undefined,{style:'percent',maximumFractionDigits:1})}`));
+ const cache=usage?.cache_rate||(tokens.input_includes_cached_read===true?{read_tokens:tokens.cached_read_tokens,input_tokens:tokens.input_tokens}:null);
+ if(count(cache?.input_tokens)&&cache.input_tokens>0&&count(cache.read_tokens)&&cache.read_tokens<=cache.input_tokens){
+  metrics.append(el('span','',`输入缓存命中率 ${(cache.read_tokens/cache.input_tokens).toLocaleString(undefined,{style:'percent',maximumFractionDigits:1})}`));
  }
- const cost=usage?.cost;
- const validCost=Number.isFinite(cost?.amount)&&cost.amount>=0&&typeof cost.currency==='string'&&cost.currency;
- const costText=validCost?`${cost.amount.toLocaleString(undefined,{maximumSignificantDigits:8})} ${cost.currency}（${cost.source==='estimated'?'估算':'执行端上报'}）`:'未上报';
+ const costs=(usage?.costs||[usage?.cost]).filter(cost=>Number.isFinite(cost?.amount)&&cost.amount>=0&&typeof cost.currency==='string'&&cost.currency);
+ const costText=costs.map(cost=>`${cost.amount.toLocaleString(undefined,{maximumSignificantDigits:8})} ${cost.currency}（${cost.source==='estimated'?'估算':'执行端上报'}）`).join(' · ')||'未上报';
  metrics.append(el('span','',`费用 ${costText}`));
+ if(usage?.source==='native_report'){
+  metrics.append(el('span','',`原生会话 · ${usage.model||'模型未上报'}`));
+  metrics.append(el('span','',`模型调用 ${count(usage.model_calls)?usage.model_calls:'未上报'}`));
+  if(count(usage.counted_records)&&count(usage.total_records)&&usage.counted_records!==usage.total_records)metrics.append(el('span','',`计入 ${usage.counted_records} / ${usage.total_records} 条样本`));
+  if(usage.truncated)metrics.append(el('span','','仅统计最近样本'));
+ }
  const context=usage?.context;
  if(count(context?.used)&&count(context?.size)&&context.size>0){
   metrics.append(el('span','',`上下文 ${context.used.toLocaleString()} / ${context.size.toLocaleString()}`));
@@ -128,6 +135,7 @@ function progressRow(t,localNode,now){
  const facts=el('p','progress-meta'),when=el('span','',progressAgo(t.updated_at,now));when.title=fullTime(t.updated_at);facts.append(when);
  if(progressStale(t,now)){const stale=el('span','warn','可能停了');stale.title='超过 30 分钟没有新消息';facts.append(stale);}
  const d=t.detail||{};
+ if(d.usage)main.append(progressUsage(d.usage));
  if(d.plan_total)facts.append(el('span','',`计划 ${d.plan_done||0}/${d.plan_total}`));
  if(d.files_changed){const files=el('span','',`改了 ${d.files_changed} 个文件`);if(d.files?.length)files.title=d.files.join('\n');facts.append(files);}
  if(d.failed_steps)facts.append(el('span','bad',`失败 ${d.failed_steps} 步`));
@@ -153,10 +161,13 @@ function renderProgress(){
  const refresh=button(progressState.loading?'正在读取…':'刷新','button secondary',()=>refreshProgress(true));refresh.id='progress-refresh';refresh.disabled=progressState.loading;
  const actions=el('div','detail-toolbar');
  if(recentRequestsAvailable())actions.append(button('最近委派','button secondary',openRecentRequests));
- actions.append(refresh);
+ const history=button('任务记录','button secondary',()=>{state.filter='all';showView('tasks');});
+ history.id='task-history';actions.append(history);
  if(!progressAvailable()){
-  box.replaceChildren(empty(state.runtime?'这台电脑的 HarnessMesh 还没有进展功能':'正在读取运行状态','更新并重启 daemon 后，这里会列出每个 Agent 在做什么。'));return;
+  toolbar.append(el('span'),actions);
+  box.replaceChildren(toolbar,empty(state.runtime?'这台电脑的 HarnessMesh 还没有进展功能':'正在读取运行状态','更新并重启 daemon 后，这里会列出每个 Agent 在做什么。'));return;
  }
+ actions.append(refresh);
  const board=progressState.board;
  if(!board){
   box.replaceChildren(toolbar,progressState.error?el('div','alert',`读不到进展（${progressState.error}）。稍后会再试，也可以点「刷新」。`):empty('正在读取进展',''));toolbar.append(el('span'),actions);return;
@@ -251,7 +262,8 @@ function openRecentRequests(original){
  const more=button('加载更多','button secondary',()=>readPage(false));
  more.hidden=true;footer.append(refresh,more);
  list.append(filters,note,rows,footer);content.replaceChildren(list,details);dialog.showModal();
- let cursor=null,since=null,revision=0;
+ let cursor=null,since=null,revision=0,receiptTimer;
+ dialog.addEventListener('close',()=>clearTimeout(receiptTimer),{once:true});
 
  async function readPage(reset){
   const version=++revision;
@@ -280,35 +292,53 @@ function openRecentRequests(original){
   }finally{if(version===revision)more.disabled=false;}
  }
 
- async function readReceipt(request){
+ function readReceipt(request){
+  clearTimeout(receiptTimer);
   list.hidden=true;details.hidden=false;
-  const back=button('返回列表','button secondary',()=>{details.hidden=true;list.hidden=false;if(!rows.childElementCount)readPage(true);});
+  const back=button('返回列表','button secondary',()=>{clearTimeout(receiptTimer);details.hidden=true;list.hidden=false;if(!rows.childElementCount)readPage(true);});
   const message=el('p','form-note','正在只读核对原回执…');message.setAttribute('role','status');
-  details.replaceChildren(back,el('h3','',recentRequestKind[request.kind]),el('p','mono',request.request_id),message);
+  const summary=el('div'),artifactHost=el('div');
+  details.replaceChildren(back,el('h3','',recentRequestKind[request.kind]),el('p','mono',request.request_id),message,summary,artifactHost);
   const query=new URLSearchParams({kind:request.kind,include_result:'true'});
+  let delivery=null,shown,reading=false;
+  const current=()=>message.isConnected&&dialog.open&&!details.hidden;
+  async function observe(){
+  if(!current()||reading)return;
+  clearTimeout(receiptTimer);
+  reading=true;
   try{
    const localQuery=new URLSearchParams({request_id:request.request_id,source_node_id:request.source_node_id});
    const path=request.local?`/progress/sessions/${request.session_id}/receipt?${localQuery}`:`/recent-requests/${request.request_id}?${query}`;
    const reply=unwrap(await api(path));
-   if(!message.isConnected||!dialog.open||details.hidden)return;
+   if(!current())return;
    const receipt=reply.receipt||reply.last_confirmed||reply;
    if(request.session_id&&((receipt.session_id&&receipt.session_id!==request.session_id)||
       (receipt.node_id&&receipt.node_id!==request.node_id))){
     throw Error('回执与选中的会话不匹配');
    }
    message.textContent=requestObservation[reply.observation]||'原回执已读取';
+   const confirmable=request.local||reply.observation==='confirmed'||reply.observation==='current_local';
+   if(!confirmable)delivery?.clear('暂时无法核对工件授权。');
+   const observation=JSON.stringify(reply);
+   if(observation===shown){if(confirmable)await delivery?.refresh();return;}
+   shown=observation;
+   summary.replaceChildren();
    const wait=reply.workspace_wait;
    const status=reply.execution_wait==='waiting_origin_confirmation'?'等待发起端确认':wait?(wait.needs_review?'等待 owner 核对原进程':'等待共享工作目录'):(recentRequestStatus[receipt.status]||labels[receipt.status]||'待确认');
-   details.append(meta([['执行电脑',nodeName(request.node_id)],['状态',status],['最后确认',fullTime(reply.last_observed_at||request.last_observed_at)],['执行标识',receipt.attempt_id||receipt.turn_id]]));
-   if(reply.revocation_delivery)details.append(meta([['撤权',reply.revocation_delivery==='delivered'?'已送达':'待送达']]));
+   summary.append(meta([['执行电脑',nodeName(request.node_id)],['状态',status],['最后确认',fullTime(reply.last_observed_at||request.last_observed_at)],['执行标识',receipt.attempt_id||receipt.turn_id]]));
+   if(reply.revocation_delivery)summary.append(meta([['撤权',reply.revocation_delivery==='delivered'?'已送达':'待送达']]));
+   if(reply.execution_version){
+    const version=reply.execution_version;
+    summary.append(meta([['请求提交',version.requested?.commit||version.requested?.expected_commit||'未指定'],['实际基础提交',version.actual_commit||'未确认'],['请求输入 SHA-256',version.requested_input_sha256],['已应用输入 SHA-256',version.applied_input_sha256],['工作区',version.workspace_mode==='git-worktree'?'独立 Git worktree':version.workspace_mode==='shared'?'共享目录':'未确认']]));
+   }
    if(reply.input_transfer){
     const {received_bytes,size_bytes}=reply.input_transfer;
     message.textContent='执行端尚未受理任务';
-    details.append(meta([['Git 输入',`${received_bytes.toLocaleString()} / ${size_bytes.toLocaleString()} 字节已核对`]]));
+    summary.append(meta([['Git 输入',`${received_bytes.toLocaleString()} / ${size_bytes.toLocaleString()} 字节已核对`]]));
    }
-   if(wait)details.append(meta([['开始等待',fullTime(wait.since)],['目录占用开始',fullTime(wait.occupied_since)]]));
-   const text=['executor_unreachable','result_unconfirmed','last_confirmed'].includes(reply.observation)?null:(reply.result?.final_text??receipt.final_text);
-   if(text)details.append(el('h3','','已授权的最后回复'),el('pre','goal',text));
+   if(wait)summary.append(meta([['开始等待',fullTime(wait.since)],['目录占用开始',fullTime(wait.occupied_since)]]));
+   const text=confirmable?(reply.result?.final_text??receipt.final_text):null;
+   if(text)summary.append(el('h3','','已授权的最后回复'),el('pre','goal',text));
    const activeTurn=request.kind==='session'&&receipt.turn_id&&
     ['pending_approval','running','waiting_permission'].includes(receipt.status)&&
     (request.local||reply.observation==='confirmed');
@@ -318,35 +348,48 @@ function openRecentRequests(original){
      stop.disabled=true;
      const path=request.local?`/progress/sessions/${request.session_id}/cancel`:`/recent-requests/${request.request_id}/cancel-session`;
      const body=request.local?{request_id:request.request_id,source_node_id:request.source_node_id}:{};
-     try{unwrap(await api(path,{method:'POST',body:JSON.stringify(body)}));await readReceipt(request);refreshProgress(true);}
+     try{unwrap(await api(path,{method:'POST',body:JSON.stringify(body)}));await observe();refreshProgress(true);}
      catch(error){message.textContent='停止请求暂未确认：'+problem(error);stop.disabled=false;}
     });
-    details.append(stop);
+    summary.append(stop);
    }
-   if(reply.result_error_code)details.append(el('p','form-note','结果暂不可读取：'+reply.result_error_code));
-   if(reply.replaces_request_id)details.append(meta([['关联原请求',reply.replaces_request_id]]));
-   if(reply.test_delivery)details.append(testDeliveryView(reply.test_delivery));
+   if(reply.result_error_code)summary.append(el('p','form-note','结果暂不可读取：'+reply.result_error_code));
+   if(reply.replaces_request_id)summary.append(meta([['关联原请求',reply.replaces_request_id]]));
+   if(reply.test_delivery)summary.append(testDeliveryView(reply.test_delivery));
    if(reply.acceptance?.state){
     const states={passed:'已通过',failed:'未通过',pending:'待核验',not_ready:'尚未可核验',not_required:'无需核验'};
     const verdict=states[reply.acceptance.state];
-    if(verdict)details.append(meta([['工件验收',verdict]]));
+    if(verdict)summary.append(meta([['工件验收',verdict]]));
    }
    if(request.kind==='task'&&terminal.has(receipt.status)&&state.runtime?.daemon?.api_features?.includes('task-snapshot-delivery-v1')){
-    details.append(requestArtifactDelivery(request.request_id));
+    if(!delivery){delivery=requestArtifactDelivery(request.request_id);artifactHost.append(delivery.section);}
+    if(confirmable)await delivery.refresh();
+   }else if(delivery){
+    delivery.clear('工件暂不可读取。');artifactHost.replaceChildren();delivery=null;
    }
    if(reply.approval_stop){
     const reasons={expired:'待审批请求已到期',legacy_approval:'升级前的审批缺少执行配置记录',execution_configuration_changed:'获批后执行配置发生变化',execution_authorization_changed:'获批后执行授权发生变化',git_version_changed:'获批后 Git 执行条件发生变化'};
-    details.append(el('p','form-note',`执行端确认未启动。${reasons[reply.approval_stop.reason]||'审批已失效'}。`));
+    summary.append(el('p','form-note',`执行端确认未启动。${reasons[reply.approval_stop.reason]||'审批已失效'}。`));
     if(canWrite()&&state.runtime?.daemon?.api_features?.includes('task-approval-replacement-v1')){
      const replace=button('重新预检','button secondary',async()=>{
       replace.disabled=true;
       try{await openApprovalReplacement(reply);}catch(error){toast(problem(error));}
       finally{replace.disabled=false;}
      });
-     details.append(replace);
+     summary.append(replace);
     }
    }
-  }catch(error){if(message.isConnected)message.textContent='回执暂不可读取：'+error.message;}
+  }catch(error){
+   if(current()){
+    shown=null;summary.replaceChildren();delivery?.clear('暂时无法核对工件授权。');
+    message.textContent='回执暂不可读取：'+problem(error);
+   }
+  }finally{
+   reading=false;
+   if(current())receiptTimer=setTimeout(observe,4000);
+  }
+  }
+  observe();
  }
 
  for(const filter of [kind,target,period])filter.addEventListener('change',()=>readPage(true));
@@ -358,11 +401,20 @@ function requestArtifactDelivery(requestId){
  const route=`/recent-requests/${requestId}/artifacts`;
  note.setAttribute('role','status');
  const errors={PERMISSION_DENIED:'执行端未开放该工件，或已撤回授权。',PEER_UNREACHABLE:'暂时联系不上执行端，可恢复连接后继续。',ARTIFACT_OUTPUT_EXISTS:'该文件已存在，请选择其他保存位置。',ARTIFACT_OUTPUT_REQUIRES_ABSOLUTE_PATH:'请输入本机文件的绝对路径。',ARTIFACT_SAVE_FAILED:'本机无法保存到该位置，请检查目录和写入权限。',TASK_CONFLICT:'快照无法继续交付，请刷新清单核对状态。'};
- const read=button('查看工件','button secondary',async()=>{
-  read.disabled=true;note.textContent='正在检查当前工件授权…';result.replaceChildren();
+ let watching=false,reading=false,shown=null,revision=0;
+ const clear=message=>{revision++;shown=null;result.replaceChildren();if(watching)note.textContent=message;};
+ const read=button('查看工件','button secondary',()=>{watching=true;refresh();});
+ async function refresh(){
+  if(!watching||reading||!section.isConnected)return;
+  reading=true;read.disabled=true;
+  const version=revision;
   try{
    const manifest=unwrap(await api(route));
+   if(version!==revision||!section.isConnected)return;
    const files=manifest.artifacts||[];
+   const snapshot=JSON.stringify(files);
+   if(snapshot===shown)return;
+   shown=snapshot;result.replaceChildren();
    const states={available:'可下载',purged_by_owner:'正文已清理',expired:'正文已到期',snapshot_corrupt:'快照损坏',not_captured:'未封存',unavailable_at_completion:'完成时不可用'};
    if(!files.length){note.textContent='这一执行没有可交付工件。';return;}
    note.textContent='已核对执行端工件清单。';
@@ -384,12 +436,16 @@ function requestArtifactDelivery(requestId){
     try{
      const saved=unwrap(await api(route,{method:'POST',body:JSON.stringify({artifact_id:file.value,output:output.value.trim()}),signal:AbortSignal.timeout(180000)}));
      note.textContent=`工件已校验并保存到 ${saved.output}${saved.staging_cleared===false?'。本机暂存清理失败。':''}`;
-    }catch(error){note.textContent=errors[error.code]||'工件暂未保存，请核对执行端状态。';}
+    }catch(error){
+     const message=errors[error.code]||'工件暂未保存，请核对执行端状态。';
+     if(['PERMISSION_DENIED','PEER_UNREACHABLE','TASK_UNKNOWN','UNAUTHENTICATED'].includes(error.code))clear(message);
+     else note.textContent=message;
+    }
     finally{save.disabled=false;read.disabled=false;}
    });
-  }catch(error){note.textContent=errors[error.code]||'工件清单暂不可读取。';}
-  finally{read.disabled=false;}
- });
+  }catch(error){if(version===revision)clear(errors[error.code]||'工件清单暂不可读取。');}
+  finally{reading=false;read.disabled=false;}
+ }
  section.append(el('h3','','完成工件'),read,note,result);
- return section;
+ return {section,refresh,clear};
 }

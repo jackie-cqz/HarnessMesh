@@ -249,6 +249,12 @@ fn list(
         let card = s.store.agent(record.agent_id).ok().map(|(card, _)| card);
         let ready = card.is_some_and(|card| {
             card.probe.version_supported
+                && (record.agent_session_id.is_none()
+                    || card.probe.session_resume != "not_supported"
+                    || (profile.is_none()
+                        && s.sessions
+                            .live(record.session_id)
+                            .is_some_and(|live| live.conn.alive())))
                 && if profile.is_some() {
                     card.probe.managed_run == "passed"
                         && matches!(card.availability.as_str(), "idle" | "busy")

@@ -359,14 +359,17 @@ fn turn_usage(latest: Option<&Value>, fresh: bool, reported: Option<&Value>) -> 
             field("inputTokens"),
             field("outputTokens"),
         );
-        (total.is_some() || input.is_some() || output.is_some()).then(|| {
+        let read = field("cachedReadTokens");
+        let write = field("cachedWriteTokens");
+        (total.is_some() || input.is_some() || output.is_some() || read.is_some() || write.is_some()).then(|| {
             json!({
                 "total_tokens":total,
                 "input_tokens":input,
                 "output_tokens":output,
                 "thought_tokens":field("thoughtTokens"),
-                "cached_read_tokens":field("cachedReadTokens"),
-                "cached_write_tokens":field("cachedWriteTokens"),
+                "cached_read_tokens":read,
+                "cached_write_tokens":write,
+                "input_includes_cached_read":u["inputIncludesCachedRead"] == true && matches!((read,input),(Some(read),Some(input)) if read <= input),
             })
         })
     });
@@ -1023,7 +1026,6 @@ async fn ensure_live(
     let service = service::load(&s.instance.dir, record.agent_id)
         .map_err(|e| MeshError::new(ErrorCode::Internal, e.to_string()))?;
     let digest = service.as_ref().map(|v| v.digest()).unwrap_or_default();
-    let mut scope_changed = false;
     let turn = if let Some(id) = record.active_turn_id {
         s.store
             .native_execution_origin(hmesh_core::native_delegation::DelegationKind::Session, id)?
@@ -1038,7 +1040,7 @@ async fn ensure_live(
         if same_directory {
             workspace.observe(Some(live.conn.pid()))?;
         }
-        scope_changed = live.mcp.origin != mcp_access::origin(record) || live.mcp.turn != turn;
+        let scope_changed = live.mcp.origin != mcp_access::origin(record) || live.mcp.turn != turn;
         if same_directory
             && !scope_changed
             && live.service_digest == digest
@@ -1148,21 +1150,17 @@ async fn ensure_live(
         wait_for_startup_stop(s, record),
     )
     .await?;
-    if (record.history_pending || scope_changed && record.agent_session_id.is_some())
-        && acp::SessionRestore::advertised(&conn.initialize).is_none()
-    {
+    let restore_method = acp::SessionRestore::advertised(&conn.initialize);
+    if (record.history_pending || record.agent_session_id.is_some()) && restore_method.is_none() {
         if conn.shutdown_confirmed().await {
             workspace.quiescent();
         }
         return Err(MeshError::new(
             ErrorCode::AdapterNotSupported,
-            "this agent cannot continue its earlier sessions",
+            "this agent cannot restore the original conversation; explicitly open a new session to continue without that context",
         ));
     }
-    let restore = record
-        .agent_session_id
-        .as_ref()
-        .zip(acp::SessionRestore::advertised(&conn.initialize));
+    let restore = record.agent_session_id.as_ref().zip(restore_method);
     // An earlier start may already have recorded the replayed history (the
     // daemon stopped, or the reload failed, before it was noted as kept).
     // Then this replay, answers included, is not recorded a second time.
@@ -1229,8 +1227,6 @@ async fn ensure_live(
     const CONTINUED: &str = "continued a session the agent already had";
     const CONTINUED_QUIETLY: &str =
         "continued a session the agent already had; this agent does not show its earlier messages";
-    const NO_RELOAD: &str =
-        "this agent cannot reload conversations; it continues without the earlier context";
     let started = match restore {
         Some((previous, method)) => {
             let restored = conn.restore_session(method, previous, &cwd, &mcp).await;
@@ -1266,7 +1262,6 @@ async fn ensure_live(
             restored.map(|result| (previous.clone(), result, false, Some(note)))
         }
         None => {
-            let note = record.agent_session_id.as_ref().map(|_| NO_RELOAD);
             conn.new_session(&cwd, &mcp).await.map(|(id, result)| {
                 // Some adapters report their startup banner here and send
                 // it as an update right after; keep it out of the turn.
@@ -1277,7 +1272,7 @@ async fn ensure_live(
                 {
                     *slot = Some(banner.to_owned());
                 }
-                (id, result, true, note)
+                (id, result, true, None)
             })
         }
     };
@@ -2931,12 +2926,19 @@ fn open_here(
             ));
         }
         // The same earlier session is continued once at a time.
-        if let Some(open) = s.store.sessions(1000)?.into_iter().find(|r| {
-            r.agent_id == agent_id
-                && r.status.is_open()
-                && r.agent_session_id.as_deref() == Some(resume.as_str())
+        let existing = s.store.sessions(1000)?;
+        for prior in existing.into_iter().filter(|r| {
+            r.agent_id == agent_id && r.agent_session_id.as_deref() == Some(resume.as_str())
         }) {
-            return Ok(open);
+            if prior.last_stop_reason.as_deref() == Some("native_handoff_pending") {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "the previous process release has not been confirmed",
+                ));
+            }
+            if prior.status.is_open() {
+                return Ok(prior);
+            }
         }
     }
     validate_config(&config)?;
@@ -3770,6 +3772,85 @@ async fn owner_close(
     };
     Ok(Json(project_mcp_child(scope.as_ref(), record)))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeHandback {
+    #[serde(default)]
+    confirm_process_stopped: bool,
+}
+
+async fn owner_native_handback(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<NativeHandback>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    let (native_id, live) = {
+        let _guard = s.sessions.starting.lock().map_err(crate::internal)?;
+        let mut record = s.store.session(id)?;
+        let native_id = record
+            .agent_session_id
+            .clone()
+            .filter(|_| record.origin.node_id == s.card().node_id)
+            .ok_or_else(|| {
+                MeshError::input("only a local owner's native conversation can be handed back")
+            })?;
+        let live = s.sessions.live(id);
+        if record.status != SessionStatus::Idle && record.status != SessionStatus::Closed {
+            return Err(err(
+                ErrorCode::TaskConflict,
+                "wait for the current turn to end or stop it before handback",
+            ));
+        }
+        if s.store
+            .session_workspace_leases()?
+            .iter()
+            .any(|lease| lease.session_id == id)
+        {
+            return Err(err(
+                ErrorCode::TaskConflict,
+                "workspace release has not been confirmed",
+            ));
+        }
+        if record.status == SessionStatus::Closed
+            && record.last_stop_reason.as_deref() != Some("native_handoff_released")
+            && !body.confirm_process_stopped
+        {
+            return Err(err(
+                ErrorCode::TaskConflict,
+                "the old process has not been confirmed stopped",
+            ));
+        }
+        record.status = SessionStatus::Closed;
+        record.last_stop_reason = Some("native_handoff_pending".into());
+        save(&s, &mut record)?;
+        (native_id, live)
+    };
+    if let Some(live) = live
+        && !discard(&s, id, &live).await
+    {
+        return Err(err(
+            ErrorCode::TaskConflict,
+            "the old process has not been confirmed stopped",
+        ));
+    }
+    cancel_delegations(&s, id);
+    update_record(&s, id, |record| {
+        record.last_stop_reason = Some("native_handoff_released".into())
+    })?;
+    record_event(
+        &s,
+        id,
+        "status",
+        json!({"status":"closed","phase":"native_handoff_released"}),
+    )?;
+    Ok(Json(
+        json!({"session_id":id,"agent_session_id":native_id,"released":true}),
+    ))
+}
 async fn owner_approve(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
@@ -4138,6 +4219,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/local/sessions/{id}/cancel", post(owner_cancel))
         .route("/local/sessions/{id}/close", post(owner_close))
+        .route(
+            "/local/sessions/{id}/native-handback",
+            post(owner_native_handback),
+        )
         .route("/local/sessions/{id}/approve", post(owner_approve))
         .route("/local/sessions/{id}/reject", post(owner_reject))
         .route("/local/sessions/{id}/config", post(owner_config))

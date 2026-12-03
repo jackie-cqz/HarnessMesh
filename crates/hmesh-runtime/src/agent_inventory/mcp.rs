@@ -81,7 +81,7 @@ impl Profile {
         node: &Path,
         home: Option<&Path>,
         search: Option<&OsStr>,
-    ) -> (McpState, Option<PathBuf>) {
+    ) -> (McpState, Option<PathBuf>, Option<uuid::Uuid>) {
         let mut entry = None;
         let mut source = self.sources.first().cloned();
         for file in &self.sources {
@@ -93,7 +93,7 @@ impl Profile {
                     source = Some(file.clone());
                 }
                 Ok(_) => {}
-                Err(()) => return (McpState::Unresolved, Some(file.clone())),
+                Err(()) => return (McpState::Unresolved, Some(file.clone()), None),
             }
         }
         if matches!(self.format, Format::OpenCode)
@@ -101,7 +101,7 @@ impl Profile {
             && !content.trim().is_empty()
         {
             if content.len() as u64 > LIMIT {
-                return (McpState::Unresolved, None);
+                return (McpState::Unresolved, None, None);
             }
             match self.format.entry(&content) {
                 Ok(Some(value)) => {
@@ -109,14 +109,26 @@ impl Profile {
                     source = None;
                 }
                 Ok(None) => {}
-                Err(()) => return (McpState::Unresolved, None),
+                Err(()) => return (McpState::Unresolved, None, None),
             }
         }
         let state = entry.as_ref().map_or(McpState::NotConfigured, |entry| {
             target(entry, node, home, search)
         });
-        (state, source)
+        let identity = (state == McpState::Configured)
+            .then(|| entry.as_ref().and_then(configured_profile_id))
+            .flatten();
+        (state, source, identity)
     }
+}
+
+fn configured_profile_id(entry: &Value) -> Option<uuid::Uuid> {
+    let argv = entry["args"]
+        .as_array()
+        .or_else(|| entry["command"].as_array())?;
+    argv.windows(2)
+        .find(|pair| pair[0] == "--profile")
+        .and_then(|pair| uuid::Uuid::parse_str(pair[1].as_str()?).ok())
 }
 
 pub(super) fn bounded_config(file: &Path) -> Result<Option<String>, ()> {
@@ -288,6 +300,9 @@ pub(super) fn target(
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let target = match args.as_slice() {
         ["mcp"] => home.map(|p| p.join(".harnessmesh")),
+        ["mcp", "--profile", id] if uuid::Uuid::parse_str(id).is_ok() => {
+            home.map(|p| p.join(".harnessmesh"))
+        }
         ["mcp", "--data-dir", path] | ["--data-dir", path, "mcp"] => Some(PathBuf::from(path)),
         ["mcp", "--data-dir", path, "--profile", id]
         | ["--data-dir", path, "mcp", "--profile", id]

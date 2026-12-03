@@ -17,6 +17,8 @@ use tokio::{io::AsyncReadExt, process::Command};
 #[derive(Clone, Copy)]
 enum Layout {
     Pi,
+    Claude,
+    Codex,
     Dsh,
     OpenCode1,
     OpenCode2,
@@ -29,9 +31,7 @@ pub async fn connect_mcp(
     profile_id: uuid::Uuid,
 ) -> Result<McpInstallPreview> {
     if !MCP_INSTALL_KINDS.contains(&harness.as_str()) {
-        return Err(MeshError::input(
-            "native MCP install supports Pi, DSH and OpenCode",
-        ));
+        return Err(MeshError::input("unsupported native MCP client"));
     }
     let search = std::env::var_os("PATH");
     let home = user_home();
@@ -39,6 +39,8 @@ pub async fn connect_mcp(
         .ok_or_else(|| MeshError::input("this computer has no accessible user profile"))?;
     let product = match harness.as_str() {
         "pi" => on_path("pi", search.as_deref()),
+        "codex" => on_path("codex", search.as_deref()),
+        "claude-code" => on_path("claude", search.as_deref()),
         _ => crate::agent_install::detect(node)
             .into_iter()
             .find(|agent| agent.harness == harness)
@@ -51,7 +53,7 @@ pub async fn connect_mcp(
     let node = node.to_owned();
     let confirm = confirm.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        let (state, observed_path) = profile.evidence(&node, home.as_deref(), search.as_deref());
+        let (state, observed_path, _) = profile.evidence(&node, home.as_deref(), search.as_deref());
         let path = match state {
             McpState::NotConfigured if matches!(layout, Layout::OpenCode1 | Layout::OpenCode2) => {
                 // Preserve the user's format. A local JSONC file wins over its JSON counterpart.
@@ -149,6 +151,8 @@ async fn layout(harness: HarnessKind, product: &Path) -> Result<Layout> {
             "this Pi executable did not advertise native MCP support",
         )),
         "dsh" => Ok(Layout::Dsh),
+        "claude-code" => Ok(Layout::Claude),
+        "codex" => Ok(Layout::Codex),
         "opencode" => match product_output(product, "--version")
             .await
             .and_then(|output| {
@@ -280,6 +284,27 @@ impl Layout {
         };
         match self {
             Self::Pi => add_json(before, &["mcpServers", "harnessmesh"], stdio(), false),
+            Self::Claude => add_json(
+                before,
+                &["mcpServers", "harnessmesh"],
+                json!({"type":"stdio","command":command,"args":args}),
+                false,
+            ),
+            Self::Codex => {
+                let mut table = toml::Table::new();
+                table.insert("command".into(), toml::Value::String(command.to_owned()));
+                table.insert(
+                    "args".into(),
+                    toml::Value::try_from(args)
+                        .map_err(|_| MeshError::input("invalid MCP arguments"))?,
+                );
+                let entry = toml::to_string(&table)
+                    .map_err(|_| MeshError::input("invalid MCP arguments"))?;
+                Ok(format!(
+                    "{}\n[mcp_servers.harnessmesh]\n{entry}",
+                    before.unwrap_or_default()
+                ))
+            }
             Self::OpenCode1 => add_json(before, &["mcp", "harnessmesh"], opencode(), true),
             Self::OpenCode2 => {
                 add_json(before, &["mcp", "servers", "harnessmesh"], opencode(), true)

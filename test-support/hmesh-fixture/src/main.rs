@@ -914,6 +914,9 @@ fn run_acp() -> anyhow::Result<()> {
                     capabilities["loadSession"] = json!(false);
                     capabilities["sessionCapabilities"] = json!({"resume":{}});
                 }
+                if std::env::args().any(|arg| arg == "--no-restore") {
+                    capabilities["loadSession"] = json!(false);
+                }
                 // `--no-list` is an agent that cannot list its sessions.
                 if !std::env::args().any(|a| a == "--no-list") {
                     capabilities["sessionCapabilities"]["list"] = json!({});

@@ -33,6 +33,26 @@ daemon 在这些时候更新会话的工作线：
 
 下面的模板默认 `hmesh` 在 `PATH` 里、节点目录是默认的 `~/.harnessmesh`。不是的话，把 `hmesh` 换成绝对路径，并加上 `--data-dir 绝对路径`。HarnessMesh 不会替你改这些配置文件。
 
+### Pi 与 DSH 原生用量
+
+先让原生客户端通过配置档连接 MCP，用 `hmesh native profiles` 找到对应的 `profile_id`。为这个配置档导出本机采集插件。
+
+```bash
+hmesh native observer PROFILE_ID --output /absolute/path/hmesh-pi-observer.ts
+```
+
+Pi 可用 `pi -e /absolute/path/hmesh-pi-observer.ts` 试加载，也可以保存到所用 Pi 配置目录的 `extensions` 下。DSH 使用自己的配置档 ID 导出插件，再把绝对路径挂到所用 Web 配置的 Cordis overlay 中。 [Pi 扩展事件](https://docs.pi.dev/latest/extensions) · [DSH 本地插件](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/index.md)
+
+```yaml
+- insert:
+    - id: harnessmesh-native-observer
+      name: '/absolute/path/hmesh-dsh-observer.ts'
+```
+
+插件默认只上传执行状态和结构化指标，受管 ACP 会话继续由 Daemon 自行采集。原生用量在执行电脑按配置档、会话和事件 ID 去重；累计快照只在同序列计算增量，有重叠的逐次计数时以逐次上报为准。只有上报明确包含同口径的总输入和缓存读取量时，面板显示命中率。费用按实际报告币种显示。
+
+采集范围可在「高级设置 → 本机接入扫描 → 原生 MCP 配置档」设置，或用 `hmesh native usage-scope PROFILE_ID off|metrics|content` 调整。回复预览需要导出时指定 `--with-content`，并由本机 owner 选择 `content`。跨机分享沿用独立的进展分享授权。
+
 ### Claude Code：钩子
 
 加到 `~/.claude/settings.json`（对所有项目生效）或项目的 `.claude/settings.json`：

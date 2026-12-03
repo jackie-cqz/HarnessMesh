@@ -29,6 +29,9 @@ impl DelegationScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeProfile {
     pub profile_id: Uuid,
+    /// Preserve both identifiers when attaching a previously installed profile to an existing receiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_agent_id: Option<Uuid>,
     pub harness: HarnessKind,
     pub label: String,
     pub registered_at: Option<i64>,
@@ -80,9 +83,15 @@ pub struct StartCheck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceCard {
     pub profile_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_agent_id: Option<Uuid>,
     pub harness: HarnessKind,
     pub label: String,
     pub last_connected_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     #[serde(default)]
     pub accepts_delegation: bool,
 }

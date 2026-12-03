@@ -2,8 +2,8 @@
 // ACP test fixture keeps its own line; Claude Code hooks (fed synthetic hook
 // events) and hand reports add theirs; a paired computer's lines show under
 // its name, and one that is down is named, not hidden. Reports are text:
-// markup stays text and only web links become links. 卡住 and 等你 reports
-// join 工作待办. Light, dark and narrow layouts are checked for overflow and
+// markup stays text and only web links become links. Self-reports stay in
+// progress. Light, dark and narrow layouts are checked for overflow and
 // kept as screenshots. No model is called.
 import {spawn,spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -11,6 +11,7 @@ import {mkdtempSync,mkdirSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {once} from 'node:events';
+import {pathToFileURL} from 'node:url';
 import {createInterface} from 'node:readline';
 import {Mesh,assert,until} from './acceptance/common.mjs';
 const {chromium}=await import(process.env.HMESH_PLAYWRIGHT_MODULE||'playwright');
@@ -71,14 +72,55 @@ try{
  const ready=await panel(studio);
  browser=await chromium.launch({headless:true,...(process.env.HMESH_CHROME?{executablePath:process.env.HMESH_CHROME}:{})});
  const problems=[];
+ let deniedReceiptPath='';
  async function open(options={}){
   const page=await browser.newPage({viewport:{width:1280,height:900},...options});
-  page.on('pageerror',e=>problems.push(e.message));page.on('console',m=>{if(m.type()==='error')problems.push(m.text());});
+  page.on('pageerror',e=>problems.push(e.message));page.on('console',m=>{
+   if(m.type()==='error'&&!(deniedReceiptPath&&m.location().url.includes(deniedReceiptPath)&&m.text().includes('403')))problems.push(m.text());
+  });
   await page.goto(ready.url);await page.locator('#local-name').filter({hasText:'studio'}).waitFor({state:'attached'});
   await page.waitForFunction(()=>state.runtime?.capabilities?.progress===true,null,{timeout:20000});
   return page;
  }
  const page=await open();
+ stage='native metrics are deduplicated and redact content by default';
+ const profile=studio.mesh.call(['native','create','pi','Native metrics']);
+ const initialize={jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',clientInfo:{name:'pi-fixture'}}};
+ const connection=spawnSync(binary,['--data-dir',studio.dir,'mcp','--profile',profile.profile_id],{input:JSON.stringify(initialize)+'\n',encoding:'utf8'});
+ assert(connection.status===0&&JSON.parse(connection.stdout).result?.serverInfo,'Native metrics profile could not connect');
+ const sample={event_id:'call-1',at:Math.floor(Date.now()/1000),model:'fixture-flash',tokens:{input_tokens:100,output_tokens:3,cached_read_tokens:25,input_includes_cached_read:true}};
+ const measure=note=>spawnSync(binary,['--data-dir',studio.dir,'--json','native','observe',profile.profile_id],{input:JSON.stringify({session:'native-test',state:'done',note,sample}),encoding:'utf8'});
+ assert(measure('NATIVE_PRIVATE_PROBE').status===0&&measure('NATIVE_PRIVATE_PROBE').status===0,'Native measurements failed');
+ const readNative=()=>page.evaluate(async()=>(await api('/progress')).progress.data.threads.find(t=>t.agent==='Native metrics'));
+ const observed=await readNative();
+ assert(observed.detail.usage.model_calls===1&&observed.detail.usage.turn.input_tokens===100&&!JSON.stringify(observed).includes('NATIVE_PRIVATE_PROBE'),'Native observation duplicated accounting or saved text by default');
+ studio.mesh.call(['native','usage-scope',profile.profile_id,'content']);
+ assert(measure('OWNER_OPTED_IN').status===0&&(await readNative()).summary==='OWNER_OPTED_IN','Owner content opt-in was not reflected');
+ studio.mesh.call(['native','usage-scope',profile.profile_id,'metrics']);
+ assert(!(await readNative()).summary,'Disabling text collection left the prior preview visible');
+ checks.push('native-metrics-scope-and-deduplication');
+ stage='exported Pi and DSH hooks use the scoped measurement entry';
+ for(const harness of ['pi','dsh']){
+  const name=`${harness} observer fixture`;
+  const observer=studio.mesh.call(['native','create',harness,name]);
+  const connected=spawnSync(binary,['--data-dir',studio.dir,'mcp','--profile',observer.profile_id],{input:JSON.stringify(initialize)+'\n',encoding:'utf8'});
+  assert(connected.status===0,'Observer MCP handshake failed');
+  const output=join(root,`${harness}-observer.mjs`);
+  studio.mesh.call(['native','observer',observer.profile_id,'--output',output]);
+  const plugin=await import(pathToFileURL(output));
+  const callbacks=new Map(),api={on:(event,handler)=>callbacks.set(event,handler)};
+  if(harness==='pi'){
+   plugin.default(api);
+   const message={role:'assistant',timestamp:Date.now(),model:'fixture',content:[{type:'text',text:'PRIVATE_PI_TEXT'}],usage:{input:60,output:10,cacheRead:25,cacheWrite:15,totalTokens:110,cost:{total:0.02}}};
+   callbacks.get('turn_end')({message,messageEntryId:'durable-entry'},{cwd:shop,sessionManager:{getSessionId:()=>name,getBranch:()=>[]}});
+  }else{
+   plugin.apply(api);
+   callbacks.get('session/event')({id:name,header:{cwd:shop}},{type:'assistant/message',seq:5,time:Date.now(),data:{message:{content:[{type:'text',text:'PRIVATE_DSH_TEXT'}]},usage:{inputTokens:60,outputTokens:10,cacheReadTokens:25,cacheWriteTokens:15,totalTokens:110}}});
+  }
+  const line=await until(()=>page.evaluate(async name=>(await api('/progress')).progress.data.threads.find(t=>t.agent===name),name),15,'Exported hook did not report');
+  assert(line.detail.usage.turn.input_tokens===100&&line.detail.usage.cache_rate.read_tokens===25&&!line.summary,'Hook lost cache attribution or included text');
+ }
+ checks.push('exported-pi-and-dsh-observers');
  stage='a session keeps its own line';
  const requestId=randomUUID();
  const frames=[
@@ -154,22 +196,24 @@ try{
  stage='inbox';
  await page.locator('nav [data-view="inbox"]').click();
  await page.locator('[data-inbox-filter="attention"]').click();
- const items=page.locator('#inbox-items .inbox-item[data-kind="progress"]');
- await until(async()=>await items.count()===1,20,'Only the report waiting on this computer should be in 工作待办');
- const stuck=items.filter({hasText:'Agent 在等你'});
- assert((await stuck.locator('.inbox-location').textContent()).includes('Codex（自报）'),'The inbox does not say the report is self-reported');
- await stuck.getByRole('button',{name:'查看进展'}).click();
- await page.locator('#page-title').filter({hasText:'进展'}).waitFor();
- await view(page).locator('.progress-row.focused').filter({hasText:'Release notes'}).waitFor();
- checks.push('inbox-joins','inbox-opens-progress');
+ assert(await page.locator('#inbox-items [data-kind="progress"]').count()===0,'Self-reports belong in progress, not in local action inbox');
+ await page.locator('nav [data-view="progress"]').click();
+ await view(page).locator('.progress-row').filter({hasText:'Release notes'}).waitFor();
+ checks.push('inbox-local-action-only','self-reports-stay-in-progress');
  stage='check the original receipt';
  await session.getByRole('button',{name:'查看原回执'}).click();
  const trackedReceipt=page.locator('#recent-requests-dialog');
  await trackedReceipt.getByText(requestId,{exact:true}).waitFor();
  await trackedReceipt.locator('pre').filter({hasText:'Fixed'}).waitFor();
  assert(await page.getByRole('heading',{name:'运行与进展',exact:true}).isVisible(),'Receipt navigated to legacy chat');
+ deniedReceiptPath=`/api/progress/sessions/${tracked.session_id}/receipt`;
+ const receiptPath=`**${deniedReceiptPath}?**`;
+ await page.route(receiptPath,route=>route.fulfill({status:403,json:{error:{code:'PERMISSION_DENIED'}}}));
+ await trackedReceipt.locator('pre').filter({hasText:'Fixed'}).waitFor({state:'detached',timeout:14000});
+ await page.unroute(receiptPath);
+ deniedReceiptPath='';
  await trackedReceipt.locator('[data-close="recent-requests-dialog"]').click();
- checks.push('original-session-receipt');
+ checks.push('original-session-receipt','open-receipt-clears-revoked-detail');
  stage='no internals';
  await session.waitFor();
  const text=await view(page).evaluate(e=>e.innerText);
@@ -243,10 +287,10 @@ try{
 
  stage='native settings and owner startup';
  await page.locator('nav [data-view="agents"]').click();
- await page.locator('#agent-list .entity-card').filter({hasText:'helper'}).getByRole('button',{name:'接单与默认项目'}).click();
+ const localAgent=page.locator('#agent-list .entity-card').filter({hasText:'helper'});
+ await localAgent.getByRole('button',{name:'接收委派',exact:true}).click();
+ await localAgent.getByLabel('默认会话项目',{exact:true}).waitFor();
  const settings=page.locator('#native-settings-dialog');
- await settings.getByText('暂无已保存的来源授权。').waitFor();
- await settings.getByRole('button',{name:'关闭原生 MCP 设置'}).click();
  await page.locator('nav [data-view="nodes"]').click();
  await page.locator('.paired-card').filter({hasText:'laptop'}).getByRole('button',{name:'发现与连通性'}).click();
  await settings.getByRole('button',{name:'检查连接与能力'}).click();
@@ -271,7 +315,7 @@ try{
  await until(()=>viewer.evaluate(async id=>!(await api('/progress')).progress.data.threads.some(t=>t.session_id===id),measured.session_id),20,'Revoked share remains visible');
  await viewer.close();
  await settings.getByRole('button',{name:'关闭原生 MCP 设置'}).click();
- await page.locator('nav [data-view="settings"]').click();
+ await page.locator('[data-view="settings"]').click();
  const startup=page.locator('#startup-view');
  await startup.getByLabel('MCP 连接时按需启动 Daemon').check();
  await startup.getByRole('button',{name:'保存按需启动'}).click();

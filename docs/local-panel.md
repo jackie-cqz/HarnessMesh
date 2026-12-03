@@ -15,19 +15,26 @@ cargo +stable build --locked -p hmesh-cli
 
 面板默认打开「运行与进展」，按电脑和项目查看执行状态。会话行显示标题、状态、最近一条获准的回复预览和用量。可从对应工作行或「最近委派」打开原请求回执。配对电脑离线时，面板显示上次确认的状态和时间。Claude Code、Codex 等原生客户端可通过钩子或 `mesh_report` 上报进展，面板标明「自报」。 [进展上报](progress-reports.md)
 
-在「工作待办」处理本机审批、工具授权和工件验收，切到「任务记录」查看历史、模板与工作流。「Agent 接入」负责 MCP／ACP 配置、接单授权和默认项目。「电脑与授权」用于配对、诊断连通性、设置名片发现和管理对端使用权限。「设置与诊断」包含运行版本、Agent 检查、用量与预算、磁盘保留和本机服务。切换验收期间，从侧栏底部的「旧版会话」可返回现有会话入口。
+「工作待办」集中放本机可处理的配对、任务与会话审批、工具授权和工件验收。「运行与进展」中的「任务记录」保留旧任务详情和原回执。「电脑与授权」管理配对、连通性、名片发现和对端使用权限。日常委派在原生 Agent 中通过 MCP 发起。
 
-## 本机接入扫描
+侧栏底部的「高级设置」管理模型与现有独立服务配置、预算和诊断。「旧版会话与草稿」保留迁移期间的原对话和草稿复制。「旧版委派、任务模板与工作流」保留原有管理入口。
 
-在「Agent 接入 → 本机接入扫描」查看产品命令、MCP 配置、ACP 握手及登记状态。「已配置 · 等客户端加载」表示在用户配置中找到了本节点入口。需要实际派活时，先在原生客户端载入 MCP，再查目标 Agent。扫描显示最近一次结果，点「重新扫描」可刷新。缺少执行目录时可填写绝对路径，用于新登记的 Agent。已有多条匹配记录时，请在列表中绑定要沿用的 Agent。 [CLI 接入状态](mcp.md#查看本机接入状态)
+在执行电脑的「会话共享」中，可以从已共享项目查找原生会话。先在原客户端关闭会话，再确认接管，允许 HarnessMesh 恢复原上下文并生成可授权的会话引用。只给指定配对电脑开放所需操作。待当前轮次结束后，可以在同一窗口交还原生会话，等进程释放确认后回原客户端打开。
 
-Pi、DSH 和 OpenCode 在用户配置中尚无 HarnessMesh 时，卡片提供「预览 MCP 接入」。查看本机配置路径与将写入的命令，确认后保存。缺少可安装的 ACP 适配器时，从「设置 ACP」打开所选 Agent 的接入向导。 [原生 MCP 接入](mcp.md#pidsh-和-opencode)
+## 接入本机 Agent
+
+打开「Agent 接入」后，已通过认证的本机 MCP 配置档会直接显示在列表中。卡片显示在线、已断开或等待首次连接。首次登记与实际 MCP 认证绑定。面板读取已有登记，Daemon 启动时沿用扫描缓存。
+
+- **发起委派**。选择产品后点「接入 HarnessMesh MCP」，审阅将写入的文件和参数，再在原生客户端重新载入。卡片在线后设置委派范围。跨电脑发现需要两端启用配对名片发现，并允许来源 Agent 显示自己的名片。
+- **接收委派**。在同一张卡片选择已有项目目录或添加目录，检查 ACP 并登记。缺少独立适配器时可以安装推荐版本。显式完成「验证运行」后开启接单，再从名单选来源 Agent、项目和操作。配对电脑仍须按其现有审批模式处理请求。未接 MCP 的 ACP Agent 也可单独接单。
+
+模型验证会调用模型。接入检查、配置预览和 ACP 握手均为本机检查。选择某个 Agent 时只检查它。手动绑定、完整路径、配置档 ID 和全量扫描都在「高级设置 → 本机接入扫描」。 [CLI 接入状态](mcp.md#查看本机接入状态)
 
 ## 安装 ACP 适配器
 
-![在「接入 Agent」选择产品，查看本机检测或安装状态](images/agent-onboarding.png)
+![在「添加本机 Agent」选择产品，查看本机检测或安装状态](images/agent-onboarding.png)
 
-在运行 Agent 的电脑打开面板，进入「Agent 接入 → 接入 Agent」。选择 Codex、Claude Code、Pi 或 DeepSeek Harness 后，面板会先找本机已经安装的 ACP 命令。缺少时可以点「安装推荐版本」，确认后使用本机 Node.js 和 npm 下载。推荐版本以界面显示为准。
+在运行 Agent 的电脑打开面板，进入「Agent 接入 → 添加本机 Agent」。选择产品并展开「接收委派」，面板检查该产品的 ACP 入口。缺少时可以点「安装推荐 ACP 适配器」，确认后使用本机 Node.js 和 npm 下载。推荐版本以界面显示为准。
 
 - Pi：装的是适配器 `pi-acp`，它会启动本机的 `pi`，所以要先装好 Pi 本体（`npm install -g @earendil-works/pi-coding-agent`，0.81 或更新）。
 - DeepSeek Harness：需要 Node.js 24.9 或更新版本，装好后约 1.4 GB，下载要几分钟。PATH 上第一个 `node` 版本不够时，会在 PATH 其余位置和 nvm、fnm、Volta、asdf、mise、Homebrew、Pi 自带的 Node.js 目录里找一个够新的来安装和运行，并在登记时写入 `adapter.node_executable`。都不够新时会提示需要的版本和找到的最高版本。
@@ -107,7 +114,7 @@ Pi 的独立模型配置沿用本机的提示模板、技能、扩展和主题�
 
 在执行任务的电脑上安装官方 CLI。选「用它自己的登录」时，先在 `kimi` 内输入 `/login`，或运行 `mcode login` 登录 MiniMax（国际站使用 `mcode login --region global`）。选「自定义地址」时，为这个 Agent 填写服务地址、协议、Key 和模型 ID。Kimi Code 会员可以沿用 CLI 的登录；国内开放平台的 Key 请在「自定义地址」选择对应的国内站预设。[Kimi Code 安装指南](https://www.kimi.com/code/docs/kimi-code-cli/guides/getting-started.html) · [MiniMax Code 安装指南](https://github.com/MiniMax-AI/minimax-code#quick-start)
 
-在「Agent 接入 → 接入 Agent」选择对应产品，再选择项目并登记。HarnessMesh 会以 `kimi acp` 或 `mcode acp` 启动它。新会话中输入 `/` 即可查看这个项目里 Agent 公布的命令。当 Agent 通过 ACP 提供可选模型时，也可以在会话中切换模型。[Kimi ACP 文档](https://www.kimi.com/code/docs/kimi-code-cli/reference/kimi-acp.html) · [MiniMax ACP 命令](https://github.com/MiniMax-AI/minimax-code/blob/main/docs/tui-capabilities.md#acp-skill-commands)
+在「Agent 接入 → 添加本机 Agent」选择对应产品，再选择项目并登记。HarnessMesh 会以 `kimi acp` 或 `mcode acp` 启动它。新会话中输入 `/` 即可查看这个项目里 Agent 公布的命令。当 Agent 通过 ACP 提供可选模型时，也可以在会话中切换模型。[Kimi ACP 文档](https://www.kimi.com/code/docs/kimi-code-cli/reference/kimi-acp.html) · [MiniMax ACP 命令](https://github.com/MiniMax-AI/minimax-code/blob/main/docs/tui-capabilities.md#acp-skill-commands)
 
 MiniMax Code 0.8.1 默认使用 `Auto` 权限模式。在会话设置中可将 `Permission mode` 切为 `Ask`。MiniMax 在这两种模式下都可能直接允许项目内的写入。它向客户端请求许可时，HarnessMesh 会转给该会话的审批人。
 
@@ -116,7 +123,7 @@ MiniMax Code 0.8.1 默认使用 `Auto` 权限模式。在会话设置中可将 `
 ## DeepSeek Harness（DSH）
 
 1. 在执行 Agent 的电脑上安装 Node.js 24.9 或更新版本，然后在面板里点「安装推荐版本」，或运行 `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`。可用 `hmesh agent detect` 检查 HarnessMesh 能否找到 `dsh`。
-2. 在面板「Agent 接入 → 接入 Agent」选择「DeepSeek Harness (DSH)」，选择默认工作项目，预览后登记。执行端以 `dsh --profile acp` 启动。旧 headless 登记可用 `hmesh agent update <原 Agent ID> --config <ACP 配置文件>` 保留原 ID。
+2. 在面板「Agent 接入 → 添加本机 Agent」选择「DeepSeek Harness (DSH)」，选择默认工作项目，预览后登记。执行端以 `dsh --profile acp` 启动。旧 headless 登记可用 `hmesh agent update <原 Agent ID> --config <ACP 配置文件>` 保留原 ID。
 3. 在 HarnessMesh「Agents → 这个 Agent 的模型服务」选择「单独给它一个 key」连接 DeepSeek 官方服务。使用网关时，选「自定义地址」，填写协议、地址、Key 和网关的模型 ID。选「用它自己的登录」会沿用 DSH 的本机账号和模型设置。[官方模型设置指南](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/user/guide/providers.zh.md)
 4. 在「会话 → 新会话」选择刚登记的 Agent。输入 `/` 可查看可用操作，有模型选项时可用面板快捷方式 `/model` 切换。模型和推理强度均取自当前 DSH 会话。`/compact` 不在此版本的官方 ACP 接口中。执行进程重启后，下一轮会通过 `session/resume` 继续已有的 DSH 会话，历史消息由 HarnessMesh 展示。[官方 ACP 协议](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/acp/acp/README.md#protocol-contract)
 
@@ -126,7 +133,7 @@ MiniMax Code 0.8.1 默认使用 `Auto` 权限模式。在会话设置中可将 `
 
 ## 运行版本与兼容模式
 
-「设置与诊断」页顶部显示 CLI 版本、运行中的 Daemon 版本、PID、schema 和功能能力；其他页面只在只读、兼容模式或需要升级时显示这块提醒。旧 Daemon 没有报告版本时显示未知，不用本机新 CLI 的版本推断正在运行的版本。面板通过自己的 `/api/runtime` 读取白名单摘要，不向浏览器返回 owner token 或私有配置。
+「高级设置」页顶部显示 CLI 版本、运行中的 Daemon 版本、PID、schema 和功能能力；其他页面只在只读、兼容模式或需要升级时显示这块提醒。旧 Daemon 没有报告版本时显示未知，不用本机新 CLI 的版本推断正在运行的版本。面板通过自己的 `/api/runtime` 读取白名单摘要，不向浏览器返回 owner token 或私有配置。
 
 - `full`：支持基础任务工作流、`task-preflight-v1` 和开发工作流。
 - `compatible`：支持基础任务工作流和预检，可用任务管理；缺失的开发功能单独停用。
@@ -147,13 +154,13 @@ MiniMax Code 0.8.1 默认使用 `Auto` 权限模式。在会话设置中可将 `
 
 ## 从项目和会话发起任务
 
-打开「新建委派任务」，选择执行电脑、Agent 和项目，再填写任务目标。也可以展开「按项目查找 Agent」比较不同电脑与 Agent 的验证和审批状态。执行限额、Git 版本和工件验收可分别展开。点「预检并审阅」核对目标、限额、版本和审批要求，再确认发送。已登记项目的路径和凭据保留在执行端。
+在「高级设置 → 旧版委派、任务模板与工作流」打开「新建委派任务」，选择执行电脑、Agent 和项目，再填写任务目标。也可以展开「按项目查找 Agent」比较不同电脑与 Agent 的验证和审批状态。执行限额、Git 版本和工件验收可分别展开。点「预检并审阅」核对目标、限额、版本和审批要求，再确认发送。已登记项目的路径和凭据保留在执行端。
 
 在你打开的会话中点「作为任务执行」，检查预填的任务目标并编辑验收条件。任务沿用该会话的电脑、Agent 和项目，保存任务 ID 与会话的关联。可声明工件并冻结一个 JSON 子集断言，执行完成后由面板从原会话查看报告、diff 和核验结果。Agent 执行报告和工件核验分开显示。
 
 对于 Git 项目，先用「检查执行条件」对比发起端与执行端的分支、完整提交和工作区状态。可以选择执行端当前检出，或让执行端在独立工作目录检出一个完整提交 ID。指定提交必须已存在于执行端仓库。新任务记录选定版本，执行时再核对，并展示实际提交。独立目录生成的 diff 可由原发起端查看。已有的离线 patch 审阅和应用流程适用于执行端。
 
-「工作待办」集中显示本机任务和会话审批、工具授权、远端等待、执行进度和待验收结果。远端记录显示最后一次确认时间。连接中断保留已确认状态，恢复连接后只读刷新原记录。未确认提交可明确选择「检查原请求」，使用原 UUID 恢复。
+「工作待办」集中显示本机能处理的审批、工具授权和工件验收。「运行与进展」显示远端执行状态、等待原因和最后一次确认时间。连接中断保留已确认状态，恢复连接后只读刷新原记录。旧版委派的未确认提交可从迁移入口选择「检查原请求」。
 
 ## 执行前预检与工件契约
 
@@ -195,9 +202,9 @@ hmesh --data-dir NODE task preflight TASK_UUID
 
 局域网直连（`hmesh setup --network direct`）时，「配对节点」页顶部「这台电脑」卡片标出网络（局域网直连，认了 Tailscale 时是「局域网直连 · Tailscale」）。这台电脑监听所有网卡、但现在所在的网络还没认过时，卡片下面显示「这台电脑现在的网络还没认过：别的电脑连不进来。」，带着那个网络的网段和网卡，点「信任这个网络」就认下它（网关硬件地址由 daemon 自己填），不用重启。读不到那个网络路由器的硬件地址时，信任前就提示「信任后只按网段认」，信任后卡片下面一直写着「只按网段认：同网段的别的网络也会被当成认过。」；记了路由器、但现在核对不了的，写「暂时只按网段认」。打开配对弹窗会启用 10 分钟的配对窗口。倒计时结束后可以手动续开。窗口开着时，接受连入的电脑显示 6 位口令和剩余次数；直连电脑（包括仅 MCP 模式的）的弹窗顶部列出「附近的电脑」，每 3 秒刷新：选中一台，点「用口令配对」，输入它屏幕上的口令就配好，不用批准。没列出来的（在另一个网段，或者 Wi-Fi 挡住了查找），展开「其他配对方式」，在「按地址配对」填它的 IP 或主机名（不是 39880 端口时带上端口）和口令，一样配好；填的地址和对方名片上的不同时，记成它的手动地址。用过或错满 3 次的口令会注明，点「换一个口令」换新的，配对码一直能用。弹窗开着时每 3 秒和 daemon 同步一次，关上就停。仅 MCP 模式（`hmesh setup --mcp-only`）的电脑从本机粘贴对方的配对码发起申请，在对方的节点列表标为「只调用」。
 
-本机 Agent 可退役和恢复。恢复后通过 CLI 显式重新验证。「设置与诊断」页下半部分显示租约、受管进程、HTTP 健康、连接和隧道，支持重启受管服务和撤销访问。发布服务和建隧道用 CLI。
+本机 Agent 可退役和恢复。恢复后通过 CLI 显式重新验证。「高级设置」页下半部分显示租约、受管进程、HTTP 健康、连接和隧道，支持重启受管服务和撤销访问。发布服务和建隧道用 CLI。
 
-「设置与诊断」里的「会话用量」只统计在这台电脑上运行的 agent 的会话，只显示 agent 自己报的数：累计费用和上下文占用取它最近一次 ACP `usage_update`，token 取最近一次报了数的那一轮 prompt 返回里的 `usage`（ACP 里还是不稳定字段）。一轮结束时只要 agent 报了新数，HarnessMesh 就记一个 `usage` 会话事件，没报新数的轮次不记；agent 重新启动后先沿用上次的上下文和费用，直到它报新的。不自己相加或估价；不报的 agent 显示「—」，没上报的会话只计入总数。委派任务的用量仍在「任务用量与项目预算」里，两者分开。
+「高级设置」里的「会话用量」只统计在这台电脑上运行的 agent 的会话，只显示 agent 自己报的数：累计费用和上下文占用取它最近一次 ACP `usage_update`，token 取最近一次报了数的那一轮 prompt 返回里的 `usage`（ACP 里还是不稳定字段）。一轮结束时只要 agent 报了新数，HarnessMesh 就记一个 `usage` 会话事件，没报新数的轮次不记；agent 重新启动后先沿用上次的上下文和费用，直到它报新的。不自己相加或估价；不报的 agent 显示「—」，没上报的会话只计入总数。委派任务的用量仍在「任务用量与项目预算」里，两者分开。
 
 Agent 登记可通过接入向导完成，凭据只接受本机引用并提供精确授权预览。模型验证、通用策略修改、撤销配对与服务发布保留在 CLI。面板没有任意命令、任意 API 代理或配置文件编辑入口。
 

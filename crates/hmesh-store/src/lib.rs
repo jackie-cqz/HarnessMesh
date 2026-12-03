@@ -47,7 +47,7 @@ pub struct Store {
     artifact_retention_seconds: u32,
 }
 /// The database schema this build creates and reads (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 /// Event kind of a message sent while a session's earlier history is not
 /// loaded yet. Stored at once; shown as a `user_message` after the history
 /// (see `Store::release_queued_messages`).
@@ -150,6 +150,7 @@ impl Store {
                 include_str!("../migrations/028_native_delegation.sql"),
                 include_str!("../migrations/029_evidence_retention.sql"),
                 include_str!("../migrations/030_native_children.sql"),
+                include_str!("../migrations/031_native_usage.sql"),
             ];
             for migration in migrations.iter().skip(version as usize) {
                 tx.execute_batch(migration).map_err(internal)?;
