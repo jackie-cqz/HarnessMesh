@@ -884,6 +884,15 @@ try {
   const crashBeforeSeal = once(worker.child, 'exit');
   worker.child.kill('SIGKILL');
   await crashBeforeSeal;
+  // Process cleanup and sealing are distinct commits. Read the exact lease
+  // phase after the crash, before startup recovery can remove a stopped lease.
+  let phaseBeforeRecovery;
+  if (sqlite) {
+    const db = new sqlite.DatabaseSync(join(worker.dir, 'state.sqlite3'), {readOnly:true});
+    phaseBeforeRecovery = db.prepare('SELECT phase FROM workspace_leases WHERE attempt_id=?').get(beforeSeal.attempt_id)?.phase;
+    db.close();
+    assert(['may_be_running', 'stopped'].includes(phaseBeforeRecovery), 'The checker left no recorded workspace phase at the crash');
+  }
   worker.child = await startDaemon(worker.dir, worker.mesh);
   const afterCrash = (await mcp.tool('mesh_get_request', {request_id:unsealed.request_id,kind:'task'})).structuredContent;
   assert(afterCrash.status === 'UNKNOWN' && afterCrash.attempt_id === beforeSeal.attempt_id &&
@@ -891,7 +900,11 @@ try {
   const interruptedVerification = (await mcp.tool('mesh_verify_task', {request_id:unsealed.request_id})).structuredContent;
   assert(interruptedVerification.passed === false && interruptedVerification.test_delivery?.state === 'seal_interrupted', 'Interrupted snapshot produced a verification pass');
   const reviewLease = worker.mesh.call(['workspace', 'leases']).find(lease => lease.task_id === unsealed.request_id);
-  assert(reviewLease?.needs_review && reviewLease.attempt_id === afterCrash.attempt_id, 'Crash incorrectly released an unconfirmed process group');
+  if (phaseBeforeRecovery === 'stopped') {
+    assert(!reviewLease, 'Recovery kept a lease after confirmed process cleanup');
+  } else if (phaseBeforeRecovery === 'may_be_running' || reviewLease) {
+    assert(reviewLease?.needs_review && reviewLease.attempt_id === afterCrash.attempt_id, 'Crash incorrectly released an unconfirmed process group');
+  }
   writeFileSync(policy, scopedPolicy);
   worker.mesh.call(['policy', '--file', policy]);
   pass(stage);
