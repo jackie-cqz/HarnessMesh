@@ -122,7 +122,7 @@ impl Profile {
     }
 }
 
-fn configured_profile_id(entry: &Value) -> Option<uuid::Uuid> {
+pub(super) fn configured_profile_id(entry: &Value) -> Option<uuid::Uuid> {
     let argv = entry["args"]
         .as_array()
         .or_else(|| entry["command"].as_array())?;
@@ -217,7 +217,7 @@ fn dsh_entry(text: &str) -> Result<Option<Value>, ()> {
     Ok(entry)
 }
 
-fn dsh_server(row: &Yaml) -> Option<Value> {
+pub(super) fn dsh_server(row: &Yaml) -> Option<Value> {
     let config = &row["config"];
     let source = match row["name"].as_str() {
         Some("@deepseek-ai/dsh-mcp-client" | "@deepseek-ai/dsh-mcp-manager/server")
@@ -234,7 +234,7 @@ fn dsh_server(row: &Yaml) -> Option<Value> {
     if source.is_badvalue() {
         return None;
     }
-    if row["disabled"].as_bool() == Some(true) || source.is_null() {
+    if source.is_null() {
         return Some(json!({"enabled":false}));
     }
     let args: Option<Vec<_>> = source["args"]
@@ -242,7 +242,7 @@ fn dsh_server(row: &Yaml) -> Option<Value> {
         .map(|args| args.iter().map(Yaml::as_str).collect())
         .unwrap_or_else(|| Some(vec![]));
     Some(
-        json!({"command":source["command"].as_str(),"args":args,"transport":source["transport"].as_str(),"enabled":source["enabled"].as_bool()}),
+        json!({"command":source["command"].as_str(),"args":args,"transport":source["transport"].as_str(),"enabled":if row["disabled"].as_bool() == Some(true) { Some(false) } else { source["enabled"].as_bool() }}),
     )
 }
 
@@ -255,6 +255,15 @@ pub(super) fn target(
     if entry["enabled"] == false || entry["disabled"] == true {
         return McpState::Disabled;
     }
+    stdio_target(entry, node, home, Some(search))
+}
+
+pub(super) fn stdio_target(
+    entry: &Value,
+    node: &Path,
+    home: Option<&Path>,
+    search: Option<Option<&OsStr>>,
+) -> McpState {
     if entry["url"].is_string()
         || entry["type"] == "remote"
         || entry["transport"] == "streamable-http"
@@ -289,12 +298,16 @@ pub(super) fn target(
     if !name.eq_ignore_ascii_case("hmesh") && !name.eq_ignore_ascii_case("hmesh.exe") {
         return McpState::Unresolved;
     }
-    let available = if command.is_absolute() {
-        command.is_file()
-    } else {
-        command.components().count() == 1 && super::on_path(name, search).is_some()
-    };
-    if !available {
+    if !command.is_absolute() && command.components().count() != 1 {
+        return McpState::Unresolved;
+    }
+    if search.is_some_and(|search| {
+        if command.is_absolute() {
+            !command.is_file()
+        } else {
+            super::on_path(name, search).is_none()
+        }
+    }) {
         return McpState::Unresolved;
     }
     let args: Vec<_> = args.iter().map(String::as_str).collect();

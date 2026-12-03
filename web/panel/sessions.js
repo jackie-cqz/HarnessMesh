@@ -143,6 +143,8 @@ async function loadAgentDirectory(){
   catch{updateAgentDirectory(await readRegistryDirectory());}
   finally{
     agentDirectoryLoading=false;
+    renderAgentSidebar();
+    if(progressState.agent)renderProgress();
     if(['agents','legacy-agents'].includes(state.view))renderAgents();
   }
 }

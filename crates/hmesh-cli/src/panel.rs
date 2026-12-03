@@ -53,6 +53,9 @@ const KNOWN_FEATURES: &[&str] = &[
     crate::artifact_download::FEATURE,
     hmesh_core::agent_inventory::FEATURE,
     hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,
+    hmesh_core::agent_inventory::MCP_VERIFY_FEATURE,
+    hmesh_core::agent_inventory::MCP_DETACH_FEATURE,
+    hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE,
     hmesh_core::agent_inventory::GUIDED_FEATURE,
     native_delegation::FEATURE,
     hmesh_core::task_approval::REPLACEMENT_FEATURE,
@@ -285,6 +288,7 @@ pub async fn run(
         .route("/api/services/{id}/{action}", post(service_action))
         .route("/api/peers/{id}/agents", get(remote_agents))
         .route("/api/peers/{id}/access", post(set_peer_access))
+        .route("/api/peers/{id}/revoke", post(revoke_peer))
         .route(
             "/api/peers/{id}/agent-access",
             get(agent_access).post(set_agent_access),
@@ -420,8 +424,21 @@ pub async fn run(
             "/api/agent-inventory/mcp/{harness}",
             get(preview_inventory_mcp).post(apply_inventory_mcp),
         )
+        .route("/api/agent-inventory/legacy-mcp", get(read_legacy_mcp))
+        .route(
+            "/api/agent-inventory/legacy-mcp/{harness}/detach",
+            get(preview_legacy_mcp_detach).post(apply_legacy_mcp_detach),
+        )
         .route("/api/native/profiles", get(read_native_profiles))
         .route("/api/native/profiles/{id}", post(save_native_profile))
+        .route(
+            "/api/native/profiles/{id}/verify-mcp",
+            post(verify_native_mcp),
+        )
+        .route(
+            "/api/native/profiles/{id}/detach",
+            get(preview_profile_detach).post(detach_profile),
+        )
         .route(
             "/api/native/profiles/{id}/usage-scope",
             post(save_native_usage_scope),
@@ -675,6 +692,15 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
         || (path.starts_with("/api/agents/") && path.ends_with("/verify"));
     let native_profiles =
         path == "/api/native/profiles" || path.starts_with("/api/native/profiles/");
+    let mcp_feature = if path.starts_with("/api/agent-inventory/legacy-mcp") {
+        Some(hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE)
+    } else if native_profiles && path.ends_with("/detach") {
+        Some(hmesh_core::agent_inventory::MCP_DETACH_FEATURE)
+    } else if native_profiles && path.ends_with("/verify-mcp") {
+        Some(hmesh_core::agent_inventory::MCP_VERIFY_FEATURE)
+    } else {
+        None
+    };
     let preflight = path == "/api/tasks/preflight"
         || (path.starts_with("/api/tasks/") && path.ends_with("/preflight"));
     if path != "/api/panel/stop"
@@ -779,6 +805,13 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
                 })
         {
             return unavailable("native_delegation");
+        }
+        if let Some(feature) = mcp_feature
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|supported| supported == feature))
+        {
+            return unavailable(feature);
         }
     }
     next.run(req).await
@@ -1413,6 +1446,69 @@ async fn apply_inventory_mcp(
 
 async fn read_native_profiles(State(s): State<Panel>) -> Response {
     mutation(s.client.get("/local/native/profiles").await)
+}
+
+async fn verify_native_mcp(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .post(
+                &format!("/local/native/profiles/{id}/verify-mcp"),
+                &json!({}),
+            )
+            .await,
+    )
+}
+
+async fn read_legacy_mcp(State(s): State<Panel>) -> Response {
+    mutation(s.client.get("/local/agent-inventory/legacy-mcp").await)
+}
+
+async fn preview_legacy_mcp_detach(
+    State(s): State<Panel>,
+    Path(harness): Path<HarnessKind>,
+) -> Response {
+    mutation(
+        s.client
+            .get(&format!(
+                "/local/agent-inventory/legacy-mcp/{harness}/detach"
+            ))
+            .await,
+    )
+}
+
+async fn apply_legacy_mcp_detach(
+    State(s): State<Panel>,
+    Path(harness): Path<HarnessKind>,
+    Json(body): Json<hmesh_core::agent_inventory::McpInstallRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(
+                &format!("/local/agent-inventory/legacy-mcp/{harness}/detach"),
+                &body,
+            )
+            .await,
+    )
+}
+
+async fn preview_profile_detach(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .get(&format!("/local/native/profiles/{id}/detach"))
+            .await,
+    )
+}
+
+async fn detach_profile(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<hmesh_core::agent_inventory::McpInstallRequest>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/native/profiles/{id}/detach"), &body)
+            .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -2298,6 +2394,14 @@ async fn set_peer_access(
             .post(&format!("/local/peers/{id}/access"), &body)
             .await,
     )
+}
+
+async fn revoke_peer(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    action(s, "peers", id, "revoke", body, &["revoke"]).await
 }
 
 async fn agent_access(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {

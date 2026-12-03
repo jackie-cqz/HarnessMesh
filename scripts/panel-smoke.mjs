@@ -39,7 +39,7 @@ async function checkProductArtwork(page, theme){
  // A <dialog> that is not open renders nothing, and the catalog can still be
  // one animation frame away on a slow runner: make sure the dialog is open
  // and its icons are on screen before counting.
- if(await page.locator('#onboard-dialog[open]').count()===0)await page.locator('#legacy-agent-registration').click();
+ if(await page.locator('#onboard-dialog[open]').count()===0)await page.evaluate(()=>openOnboarding());
  await page.locator('#onboard-dialog[open]').waitFor({timeout:20000});
  await choices.locator('.product-icon').first().waitFor({state:'visible',timeout:20000});
  for(const kind of ['pi','opencode','dsh','codex','claude-code']){
@@ -117,8 +117,8 @@ try{
  await page.goto(ready.url);await page.waitForLoadState('networkidle');await page.locator('#local-name').filter({hasText:'panel-worker'}).waitFor({state:'attached'});
  assert(!await page.evaluate(()=>!!window.panelInjected),'Task text executed');
  stage='local-agent-inventory';
- await page.locator('[data-view="settings"]').click();
- await page.getByRole('button',{name:'本机接入扫描',exact:true}).click();
+ await openPanelAdvanced(page,'settings');
+ await page.evaluate(()=>openAgentInventory());
  const inventory=page.locator('#agent-inventory-dialog');
  await inventory.locator('#agent-inventory-status').filter({hasText:'等待首次扫描'}).waitFor();
  await inventory.getByRole('button',{name:'重新扫描',exact:true}).click();
@@ -128,16 +128,18 @@ try{
  const native=inventory.locator('.entity-card').filter({has:page.getByRole('heading',{name:'Pi',exact:true})});
  await native.getByRole('button',{name:'预览 MCP 接入',exact:true}).click();
  await page.getByRole('heading',{name:'写入 HarnessMesh MCP 配置？'}).waitFor();
- assert((await page.locator('#confirm-description').innerText()).includes('独立配置档'),'Native MCP preview did not identify the profile permission boundary');
+ const profilePreview=await page.locator('#confirm-description').innerText();
+ assert(profilePreview.includes('--profile')&&profilePreview.includes('权限默认关闭'),'Native MCP preview did not identify the profile permission boundary');
  assert(!existsSync(join(clientHome,'mcp.json')),'Panel preview wrote to the native profile');
  await page.locator('#confirm-dialog').getByRole('button',{name:'返回',exact:true}).click();
  assert(!existsSync(join(clientHome,'mcp.json')),'Panel cancelled preview wrote to the native profile');
  await native.getByRole('button',{name:'预览 MCP 接入',exact:true}).click();
  await confirm(page);
- await inventory.locator('#agent-inventory-install-status').filter({hasText:'配置已保存。'}).waitFor();
+ await inventory.locator('#agent-inventory-install-status').filter({hasText:'MCP 握手通过'}).waitFor();
  assert(JSON.parse(readFileSync(join(clientHome,'mcp.json'),'utf8')).mcpServers.harnessmesh.args[2]===b.mesh.nodeDir,'Panel connected the wrong node');
  stage='native-profile-permissions';
- const nativeProfile=inventory.locator('#native-profile-list .entity-card').filter({hasText:'待首次连接'});
+ const profileId=JSON.parse(readFileSync(join(clientHome,'mcp.json'),'utf8')).mcpServers.harnessmesh.args.at(-1);
+ const nativeProfile=inventory.locator('#native-profile-list .entity-card').filter({hasText:profileId});
  const nativeScope=nativeProfile.getByRole('combobox',{name:'委派范围',exact:true});
  const nativeDiscover=nativeProfile.getByRole('checkbox',{name:'向已开启双向发现的配对电脑显示名片'});
  await nativeScope.waitFor().catch(async error=>{throw Error(`${error.message}\nNative profile section: ${await inventory.locator('#native-profiles').innerText()}`);});
@@ -289,12 +291,12 @@ try{
  await page.locator('.theme-options label[title="深色"]').click();
  await page.reload();
  await checkTabIcon(page);
- await page.locator('[data-view="settings"]').click();await page.locator('#legacy-agent-registration').click();
+ await openPanelAdvanced(page,'settings');await page.evaluate(()=>openOnboarding());
  assert(await page.locator('html').getAttribute('data-theme')==='dark','Appearance lost on reload');
  await checkProductArtwork(page,'dark');
  await page.locator('#close-onboard').click();
  await page.locator('.theme-options label[title="浅色"]').click();
- await page.locator('#legacy-agent-registration').click();
+ await page.evaluate(()=>openOnboarding());
  await checkProductArtwork(page,'light');
  assert(await page.locator('#onboard-submit').isDisabled(),'Wizard allowed an unselected Agent');
  assert(await page.locator('#onboard-harness label').count()===await page.locator('#onboard-harness .product-icon').count(),'Missing product icon in the Agent catalog');
@@ -310,7 +312,7 @@ try{
  assert(await page.locator('#onboard-legacy-root').isHidden(),'Asked twice for the project folder');
  const setProjectHidden=hidden=>page.evaluate(hidden=>api('/projects/panel-test',{method:'POST',body:JSON.stringify({hidden})}).then(unwrap),hidden);
  await setProjectHidden(true);await page.locator('#close-onboard').click();
- await page.route('**/api/projects',route=>route.abort('failed'));await page.locator('#legacy-agent-registration').click();
+ await page.route('**/api/projects',route=>route.abort('failed'));await page.evaluate(()=>openOnboarding());
  await page.locator('#onboard-retry-projects').waitFor();
  assert(await page.locator('#onboard-submit').isDisabled()&&await page.locator('#onboard-add-project').isHidden(),'Failed read treated as an empty project list');
  await page.unroute('**/api/projects');await page.locator('#onboard-retry-projects').click();
@@ -348,7 +350,7 @@ try{
  // An adapter installed with a Node.js other than PATH's first one: the preview carries that Node.js, a hand-edited path does not.
  if(await page.locator('#onboard-dialog[open]').count())await page.locator('#close-onboard').click();
  await page.route('**/api/agents/detect',route=>route.fulfill({json:{data:[{harness:'dsh',command:'dsh',executable:fixture,node:process.execPath}]}}));
- await page.locator('[data-view="settings"]').click();await page.locator('#legacy-agent-registration').click();
+ await openPanelAdvanced(page,'settings');await page.evaluate(()=>openOnboarding());
  await page.locator('#onboard-status-dsh').filter({hasText:'本机已找到'}).waitFor();
  await page.locator('.onboard-choice').filter({hasText:'DeepSeek Harness'}).click();
  assert(await page.locator('#onboard-executable').inputValue()===fixture,'Detected DSH path missing');
@@ -375,17 +377,17 @@ try{
  await openPanelTaskHistory(page);await page.locator('[data-filter="all"]').click();await page.locator('#task-list tr').filter({hasText:gitTask.task_id.slice(0,8)}).locator('.task-title').click();await page.getByRole('button',{name:'查看修改 diff',exact:true}).click();await page.locator('.workspace-diff').filter({hasText:'out/health.json'}).waitFor();await page.getByRole('button',{name:'diff 已读完',exact:true}).waitFor();
  assert(JSON.parse(readFileSync(join(project,'out/health.json'),'utf8')).status==='base','Worktree changed original project');await page.locator('[data-close="task-dialog"]').click();
  for(const [name,section] of [['sessions','sessions'],['inbox','inbox'],['agents','agents'],['nodes','nodes'],['settings','operations'],['settings','services']]){
-  if(name==='sessions')await openPanelAdvanced(page,'sessions');
+  if(['sessions','settings'].includes(name))await openPanelAdvanced(page,name);
   else await page.locator('[data-view="'+name+'"]').click();
   assert(await page.locator('#'+section+'-view').isVisible(),'Navigation failed: '+name+' / '+section);
  }
  await openPanelTaskHistory(page);
  assert(await page.locator('#tasks-view').isVisible()&&await page.locator('#development-view').isHidden(),'Legacy development tools appeared in task history');
  assert(await page.locator('[data-view="progress"]').getAttribute('aria-current')==='page','Task history lost its progress navigation');
- assert(await page.locator('[data-view="overview"],[data-view="tasks"],[data-view="development"],[data-view="operations"],[data-view="services"]').count()===0,'Old navigation entries are still shown');
+ assert(await page.locator('[data-view="overview"],[data-view="tasks"],[data-view="development"],[data-view="operations"],[data-view="services"],[data-view="settings"]').count()===0,'Old navigation entries are still shown');
  // The version box lives on the settings page; elsewhere it shows only when something needs attention.
  await openPanelTaskHistory(page);assert(await page.locator('#runtime-summary').isHidden(),'Version box shown outside settings');
- await page.locator('[data-view="settings"]').click();assert(await page.locator('#runtime-summary').isVisible(),'Version box missing from settings');
+ await openPanelAdvanced(page,'settings');assert(await page.locator('#runtime-summary').isVisible(),'Version box missing from settings');
  await page.setViewportSize({width:390,height:844});await openPanelTaskHistory(page);assert(!await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),'Mobile overflow');
  await page.setViewportSize({width:360,height:540});
   await openPanelAdvanced(page,'legacy-tasks');
@@ -396,7 +398,7 @@ try{
     footer.getBoundingClientRect().bottom<=innerHeight;
   }),'Mobile delegation overflows or hides its actions');
   await page.locator('#close-compose').click();
- await page.locator('[data-view="settings"]').click();await page.locator('#legacy-agent-registration').click();
+ await openPanelAdvanced(page,'settings');await page.evaluate(()=>openOnboarding());
  await page.locator('.onboard-choice').filter({hasText:'其他 ACP Agent'}).click();
  await page.locator('#onboard-executable').fill(fixture);await page.locator('#onboard-submit').click();
  await page.locator('#onboard-advanced summary').click();

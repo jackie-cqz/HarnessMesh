@@ -184,10 +184,13 @@ async fn native_mcp_only_source_previews_an_explicit_local_project() {
         label: "Pi".into(),
         registered_at: None,
         last_connected_at: None,
+        mcp_verified_at: None,
         discoverable: false,
         scope: DelegationScope::Local,
         local_generation: 1,
         cross_generation: 1,
+        detached: false,
+        detached_at: None,
     };
     store
         .add_native_profile(&profile, "test-only credential digest")

@@ -1,7 +1,9 @@
 //! Passive local configuration discovery and model-free ACP initialization.
 mod mcp;
+mod mcp_detach;
 mod mcp_install;
 
+pub use mcp_detach::{disconnect_mcp, legacy_mcp_clients};
 pub use mcp_install::connect_mcp;
 
 use hmesh_core::{

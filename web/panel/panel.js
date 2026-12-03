@@ -45,7 +45,7 @@ const state={snapshot:null,runtime:null,details:new Map(),view:'progress',filter
 let access='';
 try { access=new URLSearchParams(location.hash.slice(1)).get('access')||sessionStorage.getItem('hmesh.panel.access')||''; if(access)sessionStorage.setItem('hmesh.panel.access',access); } catch { access=new URLSearchParams(location.hash.slice(1)).get('access')||''; }
 if(location.hash)history.replaceState(null,'',location.pathname);
-function gate() { $('#access-gate').hidden=false; $('#app').hidden=true; $('#sync-state').textContent='需要访问链接'; }
+function gate() { $('#access-gate').hidden=false; $('#app').hidden=true; $('#sidebar-agents').hidden=true; $('#sync-state').textContent='需要访问链接'; }
 async function api(path, options={}) {
   if(options.method&&options.method!=='GET'&&path!=='/panel/stop'&&!canWrite())throw Object.assign(Error('面板处于只读模式，请查看运行版本与升级步骤。'),{code:'PANEL_READ_ONLY',submission_attempted:false});
   const response=await fetch('/api'+path,{...options,credentials:'omit',redirect:'error',headers:{Authorization:`Bearer ${access}`,...(options.body?{'content-type':'application/json'}:{})},signal:options.signal??AbortSignal.timeout(20000)});
@@ -101,7 +101,7 @@ function renderRuntime(){
     box.replaceChildren(el('strong','',r.mode==='full'?'运行版本与能力':r.mode==='compatible'?'兼容模式 · 基础任务管理':(r.daemon?.running?'只读模式 · 现有 Daemon 保持运行':'只读模式 · Daemon 不可达')),meta([['CLI',`${r.cli_version} / schema ${r.cli_schema_version}`],['Daemon',r.daemon?.running?`${r.daemon.version||"版本未报告"} / PID ${r.daemon.pid} / schema ${r.daemon.schema_version}`:'当前不可达'],['当前能力',canWrite()?'任务预检、审批与核验可用':'只读观察；提交、审批与其他写操作已停用']]));
     if(r.upgrade?.required){const details=el('details'),summary=el('summary','','查看显式升级步骤'),list=el('ol');for(const step of r.upgrade.steps||[])list.append(el('li','',step));details.append(summary,list,el('p','form-note','不会自动停止、迁移或重启现有 Daemon。'));box.append(details);}
   }
-  for(const id of ['new-task','new-agent','legacy-agent-registration'])$('#'+id).disabled=!canWrite();
+  for(const id of ['new-task','new-agent'])$('#'+id).disabled=!canWrite();
   applySections();
   if($('#save-task-template'))$('#save-task-template').hidden=!hasDevelopment();
 }
@@ -114,7 +114,7 @@ function allTasks() {
 }
 let toastTimer;
 function toast(message) { clearTimeout(toastTimer); $('#toast').textContent=message; $('#toast').hidden=false; toastTimer=setTimeout(()=>$('#toast').hidden=true,6500); }
-const pages={sessions:['sessions'],inbox:['inbox'],progress:['progress'],tasks:['tasks'],agents:['agents'],nodes:['nodes'],settings:['advanced-tools','startup','operations','services'],'legacy-agents':['agents'],'legacy-tasks':['legacy-task-tools','development']};
+const pages={sessions:['sessions'],inbox:['inbox'],progress:['progress'],tasks:['tasks'],agents:['agents'],nodes:['nodes'],settings:['startup','operations','services'],'legacy-agents':['agents'],'legacy-tasks':['legacy-task-tools','development']};
 const pageNames={sessions:['旧版会话与草稿','查看原有会话并复制未发送的草稿。'],inbox:['工作待办','查看这台电脑可以处理的审批、工具授权和工件验收。'],progress:['运行与进展','查看本机和配对电脑上的执行状态、回复和原请求回执。'],tasks:['任务记录','搜索已有委派，查看原任务回执和工件。'],agents:['Agent 接入','连接本机 Agent、配置接单，并查看配对电脑开放的 Agent。'],nodes:['电脑与授权','管理配对、Agent 使用范围和接单审批。'],settings:['高级设置','管理本机服务、诊断和旧版面板功能。'],'legacy-agents':['模型服务与 Agent 管理','管理已登记 Agent 的模型服务和历史配置。'],'legacy-tasks':['旧版委派与工作流','管理原有的任务模板、工作流和面板委派。']};
 function shownSections(name=state.view){return (pages[name]||[]).filter(part=>!['development','operations'].includes(part)||hasDevelopment());}
 // The development part of the current page: 'development' (templates and
@@ -124,7 +124,7 @@ function applySections(){const shown=shownSections();for(const view of document.
 function showView(name) {
   if(!pageNames[name])return;
   state.view=name;$('#app').dataset.page=name;document.body.dataset.panelView=name;
-  const nav=name==='tasks'?'progress':['sessions','legacy-agents','legacy-tasks'].includes(name)?'settings':name;
+  const nav=name==='tasks'?'progress':name;
   for(const b of document.querySelectorAll('[data-view]')){b.classList.toggle('selected',b.dataset.view===nav);b.setAttribute('aria-current',b.dataset.view===nav?'page':'false');}
   $('#sidebar-directory').hidden=name!=='sessions';
   $('#new-session').hidden=name!=='sessions';
@@ -137,7 +137,6 @@ function showView(name) {
   if(name==='sessions'&&typeof sessionsShown==='function')sessionsShown();
   if(['agents','legacy-agents'].includes(name)&&typeof loadAgentDirectory==='function')loadAgentDirectory();
   if(name==='agents')refreshAgentOnboarding();
-  if(name==='settings')$('#open-agent-inventory').hidden=!state.runtime?.daemon?.api_features?.includes('agent-inventory-v1');
   if(name==='inbox'&&typeof refreshInbox==='function')refreshInbox();
   if(name==='progress'&&typeof refreshProgress==='function')refreshProgress(true);
   if(name==='settings')loadStartupSettings();
@@ -189,6 +188,13 @@ function agentCard(agent,node,retired=false,legacy=false) {
   const product=agentProduct(node,agent.agent_id,agent.harness);
   name.prepend(productIcon(product.kind));
   card.dataset.ownerNode=node.node_id;
+  card.dataset.agentSearch=[agent.name,product.label,node.name,...(agent.project_ids||[])].join(' ');
+  card.dataset.agentKey=node.node_id+'/'+agent.agent_id;
+  card.dataset.agentName=agent.name;
+  card.dataset.agentKind=product.kind;
+  card.dataset.agentNode=node.name;
+  card.dataset.agentStatus=discoveryOnly?'仅可发现':remote&&!node.reachable?'电脑不可达':ready?'可接收请求':'待授权或验证';
+  card.dataset.agentTone=ready&&!discoveryOnly?'ready':remote&&!node.reachable?'attention':'';
   title.append(name,el('div','entity-harness',product.label+' · '+node.name+(node.local?'（本机）':'')));
   top.append(title,discoveryOnly?el('span','badge','仅可发现'):badge(remote&&!node.reachable?'unreachable':agent.availability));
   const service=agent.service_configured?'单独配置':({configured:'用它自己的登录（已配好）',not_configured:'用它自己的登录（没检测到）'}[agent.own_login]||'用它自己的登录');
@@ -220,7 +226,9 @@ ${retired?'恢复后需通过 CLI 显式重新验证模型；不会自动调用�
 }
 function outboundOnly(){return data('node',{}).outbound_only===true;}
 function openAgentDirectory(peerId='',legacy=false){
-  state.agentPeer=peerId;state.agentFilter=peerId?'paired':'all';showView(legacy?'legacy-agents':'agents');
+  state.agentPeer=peerId;state.agentFilter=peerId?'paired':legacy?'all':'active';
+  $('#agent-search').value='';
+  showView(legacy?'legacy-agents':'agents');
 }
 async function readRegistryDirectory(){
   // Daemons without the merged session directory still expose each peer's
@@ -236,12 +244,19 @@ async function readRegistryDirectory(){
     }
   }));
 }
+const agentSelection={active:'',paired:''};
 function renderAgents() {
   const legacy=state.view==='legacy-agents';
-  $('#new-agent').hidden=legacy||!guidedOnboardingAvailable();
-  if(legacy){$('#agent-picker').hidden=true;$('#agent-connection-note').hidden=true;$('#new-agent').setAttribute('aria-expanded','false');}
+  const guided=!legacy&&guidedOnboardingAvailable();
+  $('#new-agent').hidden=!guided;
+  $('#agent-search-box').hidden=!guided;
+  if(!guided){
+    $('#agent-connection-note').hidden=true;
+    if($('#agent-picker').open)$('#agent-picker').close();
+  }
   const note=$('#outbound-note');note.hidden=!outboundOnly();note.textContent=outboundOnly()?'这台电脑只用 MCP 调用别的电脑上的 Agent，不对外开放，配对的电脑用不了这里的 Agent。要分享本机 Agent，在终端运行 hmesh setup --full。':'';
-  const filter=state.agentFilter,retired=filter==='retired';
+  const filter=guided&&['all','retired'].includes(state.agentFilter)?'active':state.agentFilter;
+  const retired=filter==='retired';
   // The overview includes retired Agents and can still be read when the
   // session directory is unavailable, for example during a daemon upgrade.
   const owner=data('node',{}).node;
@@ -256,8 +271,9 @@ function renderAgents() {
     select.value=state.agentPeer;
   }
   const cards=[];
+  const localGuides=guided&&filter==='active';
   if(filter!=='paired'){
-    if(legacy||retired||!guidedOnboardingAvailable()){
+    if(!localGuides){
       for(const agent of data(retired?'retired':'agents'))cards.push(agentCard(agent,local,retired,legacy));
     }else cards.push(...guidedAgentCards(data('agents')));
   }
@@ -268,8 +284,77 @@ function renderAgents() {
       if(!node.reachable&&!node.agents.length)cards.push(empty(node.name+' 暂不可达','恢复连接后可以查看这台电脑的 Agent。'));
     }
   }
-  const list=$('#agent-list');
-  const visible=cards.length?cards:[empty(retired?'没有已退役 Agent':filter==='paired'?'该范围内没有可见的 Agent':'还没有已接入的 Agent',retired||filter==='paired'?'':'点「添加本机 Agent」选择客户端。')];
+  const query=guided?$('#agent-search').value.trim().toLowerCase():'';
+  const visible=cards.filter(card=>!query||(card.dataset.agentSearch||card.textContent).toLowerCase().includes(query));
+  const inspectable=guided?visible.filter(card=>card.dataset.agentKey):[];
+  renderAgentInspector(inspectable,filter,!!query,guided);
+  const other=inspectable.length?visible.filter(card=>!card.dataset.agentKey):visible;
+  const fallback=$('#agent-cards');
+  fallback.hidden=guided&&!other.length;
+  syncAgentCards(fallback,fallback.hidden?[]:other.length?other:[
+    empty(query?'没有匹配的 Agent':retired?'没有已退役 Agent':filter==='paired'?'该范围内没有可见的 Agent':'还没有已接入的 Agent',
+      query||retired||filter==='paired'?'':'点「接入 Agent」选择本机客户端。')
+  ]);
+  for(const b of document.querySelectorAll('[data-agent-filter]')){
+    const selected=b.dataset.agentFilter===filter;
+    b.hidden=guided&&['all','retired'].includes(b.dataset.agentFilter);
+    b.classList.toggle('selected',selected);b.setAttribute('aria-pressed',String(selected));
+  }
+}
+function renderAgentInspector(cards,scope,searching,guided){
+  const panel=$('#agent-inspector'),list=$('#agent-inspector-list'),detail=$('#agent-inspector-detail');
+  panel.hidden=!guided;
+  if(!guided){
+    syncAgentCards(list,[]);
+    syncAgentCards(detail,[]);
+    return;
+  }
+  if(!cards.length){
+    const local=scope==='active';
+    const message=searching?'没有匹配的 Agent':local?'暂无本机 Agent':'暂无可用的远端 Agent';
+    const heading=searching?message:local?'接入第一个 Agent':message;
+    const emptyDetail=el('div','agent-inspector-empty');
+    emptyDetail.append(el('h2','',heading));
+    if(searching)emptyDetail.append(el('p','','清除搜索词可查看这个范围内的 Agent。'));
+    else if(local){
+      emptyDetail.append(el('p','','选择本机客户端后，可以配置发起委派或接收委派。'));
+      const add=button('选择客户端','button secondary',toggleAgentPicker);
+      add.disabled=!canWrite();
+      emptyDetail.append(add);
+    }else emptyDetail.append(el('p','','配对电脑开放的 Agent 会显示在这里。'));
+    syncAgentCards(list,[el('p','agent-inspector-list-note',message)]);
+    syncAgentCards(detail,[emptyDetail]);
+    return;
+  }
+  const chosen=cards.find(card=>card.dataset.agentKey===agentSelection[scope])||cards[0];
+  if(!searching&&chosen)agentSelection[scope]=chosen.dataset.agentKey;
+  const previous=new Map([...list.children].map(row=>[row.dataset.agentKey,row]));
+  const rows=cards.map(card=>{
+    const {agentKey,agentName,agentKind,agentNode,agentStatus,agentTone}=card.dataset;
+    const row=previous.get(agentKey)||button('','agent-inspector-item',()=>{
+      agentSelection[scope]=agentKey;
+      renderAgents();
+    });
+    row.dataset.agentKey=agentKey;
+    row.dataset.agentKind=agentKind;
+    if(card===chosen)row.setAttribute('aria-current','true');
+    else row.removeAttribute('aria-current');
+    const signature=JSON.stringify([agentName,agentKind,agentNode,agentStatus,agentTone]);
+    if(row.dataset.signature!==signature){
+      const text=el('span','agent-inspector-labels');
+      const status=el('span','guide-card-state',agentStatus);
+      status.dataset.tone=agentTone||'';
+      text.append(el('strong','',agentName),status);
+      if(agentNode)text.append(el('small','',agentNode));
+      row.replaceChildren(productIcon(agentKind),text);
+      row.dataset.signature=signature;
+    }
+    return row;
+  });
+  syncAgentCards(list,rows);
+  syncAgentCards(detail,chosen?[chosen]:[]);
+}
+function syncAgentCards(list,visible){
   // Keep active controls attached while refreshing unrelated cards.
   let position=list.firstElementChild;
   for(const card of visible){
@@ -278,10 +363,6 @@ function renderAgents() {
   }
   const keep=new Set(visible);
   for(const card of [...list.children])if(!keep.has(card))card.remove();
-  for(const b of document.querySelectorAll('[data-agent-filter]')){
-    const selected=b.dataset.agentFilter===filter;
-    b.classList.toggle('selected',selected);b.setAttribute('aria-pressed',String(selected));
-  }
 }
 function isActive(row) { return row.enabled&&row.expires_at>Date.now()/1000; }
 function renderServices() {
@@ -418,7 +499,7 @@ async function changePeerAccess(peer, mode) {
 function renderNodes() {
   if(typeof renderPairing==='function')renderPairing();
   const pairing=typeof pairingReady==='function'&&pairingReady();
-  const peers=data('peers');
+  const peers=data('peers').filter(peer=>peer.status==='trusted');
   const cards=peers.map(peer=>{
     const calls=peer.node_connectivity==='outbound_only';
     const card=el('article','entity-card paired-card'),top=el('div','entity-top');
@@ -437,19 +518,23 @@ function renderNodes() {
     const details=el('details','paired-record');
     details.append(el('summary','','节点标识'),el('p','mono',peer.card.node_id));
     const view=button('查看远端 Agent','button secondary',()=>openAgentDirectory(peer.card.node_id));
-    view.disabled=peer.status!=='trusted'||calls;
     const actions=el('div','paired-actions');actions.append(details);
     if(!calls)actions.append(view);
-    if(peer.status==='trusted'&&nativePanelControls())actions.append(
+    if(nativePanelControls())actions.append(
       button('发现与连通性','button secondary',()=>openNativePeerSettings(peer)),
       button('会话共享','button secondary',()=>openSessionShares(peer)));
-    if(peer.status==='trusted'&&state.runtime?.daemon?.api_features?.includes('agent-project-access-v1')){
+    if(state.runtime?.daemon?.api_features?.includes('agent-project-access-v1')){
       actions.append(button('本机 Agent 权限','button secondary',()=>openAgentAccess(peer)));
     }
+    const unpair=button('解除配对','button secondary paired-revoke',()=>act(
+      'peers',peer.card.node_id,'revoke',`解除与 ${peer.card.display_name} 的配对？`,
+      '这台电脑将失去对本机的访问权限。它在本机打开的会话会关闭，本机历史记录仍可查阅。以后互相调用需要重新配对。'
+    ));
+    unpair.disabled=!canWrite();actions.append(unpair);
     card.append(top,inventory);
-    if(peer.status==='trusted'&&Object.hasOwn(peerAccessLabels,peer.access))card.append(peerAccessRow(peer));
-    if(!calls&&peer.status==='trusted'&&typeof peerReachRows==='function')card.append(...peerReachRows(peer));
-    if(!calls&&peer.status==='trusted'&&typeof peerAddressRow==='function'&&addressesReady())card.append(peerAddressRow(peer));
+    if(Object.hasOwn(peerAccessLabels,peer.access))card.append(peerAccessRow(peer));
+    if(!calls&&typeof peerReachRows==='function')card.append(...peerReachRows(peer));
+    if(!calls&&typeof peerAddressRow==='function'&&addressesReady())card.append(peerAddressRow(peer));
     card.append(actions);
     return card;
   });
@@ -463,7 +548,7 @@ function renderNodes() {
 }
 function render() {
   if(!state.snapshot)return;
-  renderRuntime();renderPending();
+  renderRuntime();renderPending();renderAgentSidebar();
   if(state.view==='tasks')renderTasks();if(['agents','legacy-agents'].includes(state.view))renderAgents();if(state.view==='settings')renderServices();if(state.view==='nodes')renderNodes();if(typeof renderSessions==='function')renderSessions();
   if(typeof renderWorkflow==='function')renderWorkflow();
   if(typeof renderInbox==='function')renderInbox();
@@ -483,8 +568,9 @@ async function refresh() {
       ?'本机 Daemon 没有响应：部分状态来自上次读取，提交、审批和其他写操作已停用；恢复连接后会自动刷新。'
       :`部分状态暂不可读取。${failures.map(([key,name])=>`${name}: ${state.snapshot[key].error.code}`).join('；')}`)]:[]));
     $('#sync-state').textContent=failures.length?'部分数据不可用':'已同步 · 10 秒刷新';$('#last-observed').textContent=`最后观察 ${fullTime(state.snapshot.observed_at)}`;render();
-    if(state.view==='agents')void refreshAgentOnboarding();
-    if(['agents','legacy-agents'].includes(state.view))void loadAgentDirectory();
+    void refreshAgentOnboarding();
+    void loadAgentDirectory();
+    if(state.view!=='progress')void refreshProgress();
     if($('#task-dialog').open&&state.selected)await Promise.all([readDetail(state.detailVersion),loadEvents(state.detailVersion)]);
   }catch(e){if(typeof noteInboxOverviewError==='function')noteInboxOverviewError(e);$('#sync-state').textContent='连接中断';$('#alerts').replaceChildren(el('div','alert',`读取失败：${e.message}。页面可能保留上次观察结果，未自动重试任何操作。`));}
   finally{state.refreshing=false;$('#refresh').disabled=false;if(typeof renderInbox==='function')renderInbox();if(state.view==='inbox'&&typeof refreshInbox==='function')refreshInbox();}
@@ -636,12 +722,16 @@ async function loadEvents(version=state.detailVersion) {
   }catch(e){if(version===state.detailVersion)toast(`读取事件失败：${e.message}`);}
   finally{if(state.eventsLoading===version)state.eventsLoading=false;if(version===state.detailVersion)$('#load-events').disabled=state.events>=2000;}
 }
-for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>showView(b.dataset.view));
+for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{
+  if(b.dataset.view==='progress')showAllProgress();
+  else showView(b.dataset.view);
+});
 for(const b of document.querySelectorAll('[data-filter]'))b.addEventListener('click',()=>{state.filter=b.dataset.filter;renderTasks();});
 for(const b of document.querySelectorAll('[data-agent-filter]'))b.addEventListener('click',()=>{state.agentFilter=b.dataset.agentFilter;state.agentPeer='';renderAgents();});
 $('#agent-peer select').addEventListener('change',event=>{state.agentPeer=event.target.value;renderAgents();});
+$('#agent-search').addEventListener('input',renderAgents);
 for(const b of document.querySelectorAll('[data-close]'))b.addEventListener('click',()=>$('#'+b.dataset.close).close());
-$('.brand').addEventListener('click',e=>{e.preventDefault();showView('progress');});
+$('.brand').addEventListener('click',e=>{e.preventDefault();showAllProgress();});
 $('#task-search').addEventListener('input',renderTasks);$('#show-inactive').addEventListener('change',renderServices);
 $('#load-events').addEventListener('click',()=>loadEvents());$('#refresh').addEventListener('click',refresh);
 $('#refresh-task').addEventListener('click',()=>Promise.all([readDetail(state.detailVersion,true),loadEvents()]));

@@ -1774,12 +1774,14 @@ pub async fn serve_stdio_profile(
                                 .is_some_and(|id| id.is_string() || id.as_i64().is_some())
                             && request.get("params").is_none_or(Value::is_object)
                         {
+                            let verification_only =
+                                request["params"]["_meta"]["harnessmesh/verify-only"] == true;
                             let result = async {
                                 let client = protocol.backend.connect().await?;
                                 client
                                     .post::<_, Value>(
                                         "/local/native/connect",
-                                        &json!({"connection_id":connection_id}),
+                                        &json!({"connection_id":connection_id,"verification_only":verification_only}),
                                     )
                                     .await
                             }
@@ -1789,7 +1791,8 @@ pub async fn serve_stdio_profile(
                                     json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":error.message}}),
                                 ),
                                 Ok(reply) => {
-                                    if reply["connection_leases"] == true
+                                    if !verification_only
+                                        && reply["connection_leases"] == true
                                         && let Some(credential) =
                                             protocol.backend.credential.clone()
                                     {

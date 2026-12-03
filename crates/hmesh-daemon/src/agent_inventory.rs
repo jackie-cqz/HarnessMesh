@@ -2,12 +2,13 @@
 use super::*;
 use futures_util::{StreamExt, stream};
 use hmesh_core::agent_inventory::{
-    AcpState, AgentInventory, AgentInventoryEntry, AgentScan, McpInstallPreview, McpInstallRequest,
-    McpState, ReceiverPreparation, Registration,
+    AcpState, AgentInventory, AgentInventoryEntry, AgentScan, McpDetachPreview, McpInstallPreview,
+    McpInstallRequest, McpState, ReceiverPreparation, Registration,
 };
 use hmesh_runtime::agent_inventory::Candidate;
 use hmesh_store::{InventoryBinding, InventoryRegistration};
-use std::{collections::HashSet, path::PathBuf, sync::atomic::Ordering};
+use std::{collections::HashSet, path::PathBuf, process::Stdio, sync::atomic::Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -24,6 +25,16 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/local/agent-inventory/mcp/{harness}",
             get(preview_mcp).post(apply_mcp),
+        )
+        .route(
+            "/local/native/profiles/{id}/detach",
+            get(preview_detach).post(detach),
+        )
+        .route("/local/native/profiles/{id}/verify-mcp", post(verify_mcp))
+        .route("/local/agent-inventory/legacy-mcp", get(legacy_mcp))
+        .route(
+            "/local/agent-inventory/legacy-mcp/{harness}/detach",
+            get(preview_legacy_detach).post(detach_legacy),
         )
 }
 
@@ -42,7 +53,7 @@ async fn setup_profile(
                 MeshError::input("the existing MCP profile belongs to another client").into(),
             );
         }
-        return Ok(Json(profile));
+        return Ok(Json(native_delegation::reactivate_profile(&s, profile)?));
     }
     Ok(Json(native_delegation::provision(
         &s,
@@ -113,8 +124,11 @@ async fn prepare_receiver(
     let mut candidate = selected(&s, harness)?;
     if let Some(id) = request.profile_id {
         let profile = s.store.native_profile(id)?;
-        if profile.harness != harness || profile.registered_at.is_none() {
-            return Err(MeshError::input("select a connected profile for this client").into());
+        if profile.harness != harness
+            || profile.detached
+            || (profile.registered_at.is_none() && profile.mcp_verified_at.is_none())
+        {
+            return Err(MeshError::input("select a verified MCP profile for this client").into());
         }
         candidate.entry.native_profile_id = Some(id);
     }
@@ -183,6 +197,12 @@ async fn apply_mcp(
     {
         return Err(MeshError::input("expected a confirmation from the native MCP preview").into());
     }
+    let _guard = s.integration_slots.try_acquire().map_err(|_| {
+        MeshError::new(
+            ErrorCode::TaskConflict,
+            "a local Agent configuration change is already in progress",
+        )
+    })?;
     let profile_id = install_profile(&s, harness)?;
     let preview =
         hmesh_runtime::agent_inventory::connect_mcp(&s.instance.dir, harness, None, profile_id)
@@ -206,7 +226,205 @@ async fn apply_mcp(
         profile_id,
     )
     .await?;
+    if result.installed {
+        let profile = s.store.native_profile(profile_id)?;
+        native_delegation::reactivate_profile(&s, profile)?;
+    }
     Ok(Json(result))
+}
+
+async fn preview_detach(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<McpDetachPreview> {
+    s.owner(&headers, &c)?;
+    let profile = s.store.check_native_detach(id)?;
+    Ok(Json(
+        hmesh_runtime::agent_inventory::disconnect_mcp(
+            &s.instance.dir,
+            profile.harness,
+            Some(id),
+            None,
+        )
+        .await?,
+    ))
+}
+
+async fn verify_mcp(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<hmesh_core::native_delegation::NativeProfile> {
+    s.owner(&headers, &c)?;
+    let _guard = local_config_change(&s)?;
+    let profile = s.store.native_profile(id)?;
+    if profile.detached {
+        return Err(MeshError::input("reconnect this native MCP profile first").into());
+    }
+    let entry = selected(&s, profile.harness)?.entry;
+    if entry.mcp != McpState::Configured || entry.native_profile_id != Some(id) {
+        return Err(
+            MeshError::input("native MCP configuration no longer matches this profile").into(),
+        );
+    }
+    let checked = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        initialize_mcp(&s.instance.dir, id),
+    )
+    .await;
+    if !matches!(checked, Ok(Ok(()))) {
+        return Err(
+            MeshError::new(ErrorCode::AgentUnavailable, "local MCP handshake failed").into(),
+        );
+    }
+    Ok(Json(s.store.note_native_mcp_verification(id)?))
+}
+
+async fn initialize_mcp(dir: &std::path::Path, id: Uuid) -> anyhow::Result<()> {
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .arg("--data-dir")
+        .arg(dir)
+        .args(["mcp", "--profile", &id.to_string()])
+        .env_remove(hmesh_core::progress::MANAGED_MCP_ENV)
+        .env_remove(hmesh_core::progress::SESSION_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().expect("piped stdin");
+    input.write_all(concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"HarnessMesh setup","version":"1"},"_meta":{"harnessmesh/verify-only":true}}}"#,
+        "\n"
+    ).as_bytes()).await?;
+    input.shutdown().await?;
+    drop(input);
+    let mut output = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(65537)
+        .read_to_end(&mut output)
+        .await?;
+    anyhow::ensure!(output.len() <= 65536 && child.wait().await?.success());
+    let response: Value = serde_json::from_slice(&output)?;
+    anyhow::ensure!(
+        response["id"] == 1 && response["result"]["serverInfo"]["name"] == "harnessmesh",
+        "MCP initialization returned an unexpected response"
+    );
+    Ok(())
+}
+
+fn detach_guard<'a>(
+    s: &'a AppState,
+    request: &McpInstallRequest,
+) -> std::result::Result<tokio::sync::SemaphorePermit<'a>, ApiError> {
+    if request.confirm.len() != 64 || !request.confirm.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(
+            MeshError::input("expected a confirmation from the native MCP detach preview").into(),
+        );
+    }
+    local_config_change(s)
+}
+
+fn local_config_change(
+    s: &AppState,
+) -> std::result::Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
+    if s.restore_review.is_some() || *s.shutdown.borrow() {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "node is stopping or under restore review",
+        )
+        .into());
+    }
+    s.integration_slots.try_acquire().map_err(|_| {
+        MeshError::new(
+            ErrorCode::TaskConflict,
+            "a local Agent configuration change is already in progress",
+        )
+        .into()
+    })
+}
+
+async fn detach(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(request): Json<McpInstallRequest>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    let _guard = detach_guard(&s, &request)?;
+    let profile = s.store.check_native_detach(id)?;
+    let removed = hmesh_runtime::agent_inventory::disconnect_mcp(
+        &s.instance.dir,
+        profile.harness,
+        Some(id),
+        Some(&request.confirm),
+    )
+    .await?;
+    let profile = s.store.detach_native_profile(s.card().node_id, id)?;
+    s.native_connections
+        .lock()
+        .unwrap()
+        .retain(|(profile, _), _| *profile != id);
+    let receiver = profile.receiver_agent_id.unwrap_or(id);
+    if s.store.agent_retired(receiver)? {
+        sessions::close_for_detached_agent(&s, receiver);
+    }
+    native_delegation::reap(&s)?;
+    Ok(Json(
+        json!({"profile_id":id,"detached":true,"removed_paths":removed.paths}),
+    ))
+}
+
+async fn legacy_mcp(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<HarnessKind>> {
+    s.owner(&headers, &c)?;
+    Ok(Json(
+        hmesh_runtime::agent_inventory::legacy_mcp_clients(&s.instance.dir).await?,
+    ))
+}
+
+async fn preview_legacy_detach(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(harness): Path<HarnessKind>,
+) -> ApiResult<McpDetachPreview> {
+    s.owner(&headers, &c)?;
+    Ok(Json(
+        hmesh_runtime::agent_inventory::disconnect_mcp(&s.instance.dir, harness, None, None)
+            .await?,
+    ))
+}
+
+async fn detach_legacy(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(harness): Path<HarnessKind>,
+    Json(request): Json<McpInstallRequest>,
+) -> ApiResult<McpDetachPreview> {
+    s.owner(&headers, &c)?;
+    let _guard = detach_guard(&s, &request)?;
+    Ok(Json(
+        hmesh_runtime::agent_inventory::disconnect_mcp(
+            &s.instance.dir,
+            harness,
+            None,
+            Some(&request.confirm),
+        )
+        .await?,
+    ))
 }
 
 async fn read(
@@ -286,7 +504,7 @@ fn registration(s: &AppState, entry: &AgentInventoryEntry) -> Result<InventoryRe
             return Ok(InventoryRegistration::NeedsBinding);
         }
         let profile = s.store.native_profile(id)?;
-        if profile.harness != entry.harness {
+        if profile.harness != entry.harness || profile.detached {
             return Ok(InventoryRegistration::NeedsBinding);
         }
         s.store.scoped_inventory_registration(
@@ -404,7 +622,7 @@ fn reconcile(
     let mut apply = || -> Result<Registration> {
         let found = registration(s, &entry)?;
         match found {
-            InventoryRegistration::Bound(binding) => {
+            InventoryRegistration::Bound(mut binding) => {
                 if eligible && entry.native_profile_id.is_none() {
                     s.store.bind_inventory_agent(
                         &entry.profile_id,
@@ -415,6 +633,15 @@ fn reconcile(
                 if let Some(id) = entry.native_profile_id {
                     s.store
                         .bind_native_receiver_identity(id, binding.card.agent_id)?;
+                    let profile = s.store.native_profile(id)?;
+                    if explicit_receiver
+                        && eligible
+                        && project.is_some()
+                        && profile.detached_at.is_some()
+                        && binding.card.availability == "retired"
+                    {
+                        binding.card = s.store.retire_agent(binding.card.agent_id, true)?;
+                    }
                 }
                 apply_binding(&mut entry, &binding, shared);
                 return Ok(entry.registration);

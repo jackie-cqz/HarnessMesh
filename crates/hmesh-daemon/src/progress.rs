@@ -583,17 +583,51 @@ fn own_threads(s: &AppState) -> Result<Vec<ProgressThread>> {
         .map(|m| m.session_id)
         .collect();
     let node = s.instance.card.node_id;
+    let retired: BTreeSet<_> = s
+        .store
+        .retired_agents()?
+        .into_iter()
+        .map(|card| card.agent_id)
+        .collect();
+    let detached: BTreeMap<_, _> = s
+        .store
+        .native_profiles()?
+        .into_iter()
+        .filter_map(|profile| {
+            profile
+                .detached_at
+                .map(|at| (profile.profile_id, (profile.detached, at)))
+        })
+        .collect();
     Ok(s.store
         .progress_threads(hmesh_store::MAX_PROGRESS_THREADS)?
         .into_iter()
         .filter(|t| t.node_id == node && !t.session_id.is_some_and(|id| hidden.contains(&id)))
-        .map(|mut thread| {
+        .filter_map(|mut thread| {
+            if native_progress_profile(&thread.thread_id)
+                .and_then(|id| detached.get(&id))
+                .is_some_and(|(detached, at)| *detached || thread.updated_at <= *at)
+            {
+                return None;
+            }
             if let Some(session) = thread.session_id.and_then(|id| s.store.session(id).ok()) {
+                if retired.contains(&session.agent_id) {
+                    return None;
+                }
                 project_session_thread(s, &session, &mut thread, None);
             }
-            thread
+            Some(thread)
         })
         .collect())
+}
+
+fn native_progress_profile(thread: &str) -> Option<Uuid> {
+    let id = thread
+        .strip_prefix("report:native:")
+        .or_else(|| thread.strip_prefix("report:observation:"))?
+        .split(':')
+        .next()?;
+    Uuid::parse_str(id).ok()
 }
 
 fn project_session_thread(

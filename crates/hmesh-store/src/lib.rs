@@ -1170,18 +1170,7 @@ impl Store {
         })
     }
     pub fn retire_agent(&self, id: Uuid, restore: bool) -> Result<AgentCard> {
-        self.transaction(|tx| {
-            let busy: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE json_extract(record_json,'$.agent_id')=?1 AND status IN ('PENDING_APPROVAL','QUEUED','RUNNING','WAITING_INPUT','CANCELLING'))",[id.to_string()],|r|r.get(0)).map_err(internal)?;
-            if busy { return Err(MeshError::new(ErrorCode::TaskConflict,"resolve outstanding tasks before retiring or restoring Agent")); }
-            let text: String=tx.query_row("SELECT card_json FROM agents WHERE agent_id=?1",[id.to_string()],|r|r.get(0)).map_err(internal)?;
-            let mut card: AgentCard=decode(&text)?;
-            if restore { tx.execute("DELETE FROM retired_agents WHERE agent_id=?1",[id.to_string()]).map_err(internal)?; }
-            else { tx.execute("INSERT OR IGNORE INTO retired_agents VALUES(?1,?2)",params![id.to_string(),now()]).map_err(internal)?; }
-            card.availability=if restore {"unverified"} else {"retired"}.into(); card.probe.managed_run="not_checked".into(); card.probe.authentication="not_checked".into(); card.probe.unavailable_reason=Some("owner lifecycle change; explicit model verification required".into());
-            tx.execute("UPDATE agents SET card_json=?1 WHERE agent_id=?2",params![encode(&card)?,id.to_string()]).map_err(internal)?;
-            audit_in(tx,None,if restore {"agent.restore"} else {"agent.retire"},&id.to_string(),"owner-approved",Uuid::new_v4())?;
-            Ok(card)
-        })
+        self.transaction(|tx| retire_agent_in(tx, id, restore))
     }
     pub fn record_verification(&self, id: Uuid, evidence: &Value) -> Result<Value> {
         self.transaction(|tx| {
@@ -1213,6 +1202,65 @@ impl Store {
         })
     }
 }
+fn ensure_agent_tasks_idle(tx: &Connection, id: Uuid) -> Result<()> {
+    let busy: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE json_extract(record_json,'$.agent_id')=?1 AND status IN ('PENDING_APPROVAL','QUEUED','RUNNING','WAITING_INPUT','CANCELLING'))",[id.to_string()],|r|r.get(0)).map_err(internal)?;
+    if busy {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "resolve outstanding tasks before retiring or restoring Agent",
+        ));
+    }
+    Ok(())
+}
+
+fn retire_agent_in(tx: &Transaction<'_>, id: Uuid, restore: bool) -> Result<AgentCard> {
+    ensure_agent_tasks_idle(tx, id)?;
+    let text: String = tx
+        .query_row(
+            "SELECT card_json FROM agents WHERE agent_id=?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let mut card: AgentCard = decode(&text)?;
+    if restore {
+        tx.execute(
+            "DELETE FROM retired_agents WHERE agent_id=?1",
+            [id.to_string()],
+        )
+        .map_err(internal)?;
+    } else {
+        tx.execute(
+            "INSERT OR IGNORE INTO retired_agents VALUES(?1,?2)",
+            params![id.to_string(), now()],
+        )
+        .map_err(internal)?;
+    }
+    card.availability = if restore { "unverified" } else { "retired" }.into();
+    card.probe.managed_run = "not_checked".into();
+    card.probe.authentication = "not_checked".into();
+    card.probe.unavailable_reason =
+        Some("owner lifecycle change; explicit model verification required".into());
+    tx.execute(
+        "UPDATE agents SET card_json=?1 WHERE agent_id=?2",
+        params![encode(&card)?, id.to_string()],
+    )
+    .map_err(internal)?;
+    audit_in(
+        tx,
+        None,
+        if restore {
+            "agent.restore"
+        } else {
+            "agent.retire"
+        },
+        &id.to_string(),
+        "owner-approved",
+        Uuid::new_v4(),
+    )?;
+    Ok(card)
+}
+
 fn register_agent_in(conn: &Connection, card: &AgentCard, config: &AgentConfig) -> Result<()> {
     let mut query = conn
         .prepare("SELECT config_json FROM agents WHERE project_id=?1")

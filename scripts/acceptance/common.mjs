@@ -157,8 +157,9 @@ export function flags(argv, names) {
 
 
 export async function openPanelAdvanced(page, view){
-  await page.locator('[data-view="settings"]').click();
-  await page.locator(`#advanced-tools-view [data-view="${view}"]`).click();
+  // Legacy controls have no daily navigation. Exercise their retained paths directly.
+  await page.waitForFunction(()=>state.snapshot!==null);
+  await page.evaluate(name=>showView(name),view);
 }
 
 export async function openPanelTaskHistory(page){

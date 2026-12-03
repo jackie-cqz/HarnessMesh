@@ -3476,6 +3476,14 @@ pub fn close_for_peer(s: &AppState, peer: Uuid) {
     }
 }
 
+pub(super) fn close_for_detached_agent(s: &AppState, agent: Uuid) {
+    for record in s.store.sessions(10_000).unwrap_or_default() {
+        if record.agent_id == agent && record.status.is_open() {
+            let _ = close_session(s, record.session_id, "Agent was detached");
+        }
+    }
+}
+
 // ---- HTTP: owner ----
 
 #[derive(Deserialize)]

@@ -22,15 +22,27 @@ const mcpStatus={not_configured:'未接入',configured:'指向本节点 · 加�
 const acpStatus={not_installed:'未找到',initialize_passed:'握手通过',protocol_unsupported:'协议版本不兼容',probe_failed:'握手失败',product_missing:'缺少产品命令'};
 const inventoryStatus={not_registered:'未登记',needs_project:'请选择目录',needs_binding:'请选择已有 Agent',local:'已登记 · 仅本机',shared:'已共享',disabled:'已停用',retired:'已退役',registration_failed:'登记失败'};
 
+function nativeMcpVerified(profile){
+ return !!(profile?.registered_at||profile?.mcp_verified_at);
+}
+function canVerifyNativeMcp(){
+ return state.runtime?.daemon?.api_features?.includes('native-mcp-verify-v1')===true;
+}
+function verifyNativeMcp(id){
+ return guidedRequest(`/native/profiles/${id}/verify-mcp`,{});
+}
+
 function nativeProfileCard(profile){
  const card=el('article','entity-card'),heading=el('div','entity-top');
  heading.append(productIcon(profile.harness),el('h4','entity-name',profile.label));
  card.append(heading,meta([
-  ['MCP 登记',({online:'在线',disconnected:'已断开',awaiting_connection:'待首次连接'})[profile.connection_state]||(profile.registered_at?'已连接登记':'待首次连接')],
-  ['上次连接',profile.last_connected_at?fullTime(profile.last_connected_at):'未连接']
+  ['MCP 登记',({online:'在线',disconnected:'已断开',awaiting_connection:'待首次连接',detached:'已解除接入'})[profile.connection_state]||(profile.registered_at?'已连接登记':'待首次连接')],
+  ['上次连接',profile.last_connected_at?fullTime(profile.last_connected_at):'未连接'],
+  ...(profile.mcp_verified_at?[['本机握手校验',fullTime(profile.mcp_verified_at)]]:[])
  ]));
  const id=el('code','mono native-profile-id',profile.profile_id);
  id.setAttribute('aria-label','配置档 ID');card.append(id);
+ if(profile.detached)return card;
  const fields=el('div','native-profile-fields'),scopeLabel=el('label','form-label','委派范围'),scope=el('select');
  scope.setAttribute('aria-label','委派范围');
  for(const [value,label]of Object.entries(nativeScopeLabels))option(scope,value,label);
@@ -144,8 +156,11 @@ async function connectInventoryMcp(harness,status=$('#agent-inventory-install-st
   onPreview(preview);
   if(!preview.confirm){status.textContent=mcpStatus[preview.state];if(!guided)readAgentInventory();return;}
   const detail=el('div');
-  const boundary=preview.args.includes('--profile')
-   ?'这个 MCP 入口使用独立配置档，委派权限默认关闭。保存后重新载入原生客户端，再为该配置档选择委派范围。'
+  const profileIndex=preview.args.indexOf('--profile');
+  const profileId=profileIndex>=0?preview.args[profileIndex+1]:null;
+  const boundary=profileId
+   ?(canVerifyNativeMcp()?'保存后会自动验证 MCP 握手，发起权限默认关闭。':
+     '这个 MCP 入口使用独立配置档，委派权限默认关闭。保存后在原生客户端重新载入。')
    :'当前 Daemon 安装的 MCP 入口使用本机 owner 权限。保存后在原生客户端重新载入。';
   detail.append(meta([['客户端',onboardKinds[harness]?.[0]||harness],['配置文件',preview.config]]),el('p','',boundary));
   const command=meta([['启动程序',preview.executable],['启动参数',preview.args.join(' ')]]);
@@ -156,7 +171,16 @@ async function connectInventoryMcp(harness,status=$('#agent-inventory-install-st
   if(!await confirmAction('写入 HarnessMesh MCP 配置？',detail)){status.textContent='接入预览已关闭';return;}
   const saved=unwrap(await api(route,{method:'POST',body:JSON.stringify({confirm:preview.confirm})}));
   status.textContent=saved.installed?'配置已保存。请在原生客户端重新载入，确认 HarnessMesh 已连接。':mcpStatus[saved.state];
-  if(guided)await refreshAgentOnboarding();else await Promise.all([readAgentInventory(),readNativeProfiles()]);
+  if(saved.installed&&profileId&&canVerifyNativeMcp()){
+   status.textContent='配置已写入，正在验证 MCP 握手…';
+   try{
+    await verifyNativeMcp(profileId);
+    status.textContent='MCP 握手通过，可以设置发起权限。';
+   }catch{
+    status.textContent='配置已写入。握手待重试，请在「发起委派」中选择「验证 MCP 连接」。';
+   }
+  }
+  if(guided)await refreshAgentOnboarding(true);else await Promise.all([readAgentInventory(),readNativeProfiles()]);
  }catch(error){status.textContent=problem(error);}
  finally{inventoryMcpBusy=false;}
 }
@@ -172,7 +196,9 @@ async function readAgentInventory(){
  }catch(error){if(inventoryDialog.open&&generation===inventoryGeneration)$('#agent-inventory-status').textContent=problem(error);}
 }
 
-$('#open-agent-inventory').addEventListener('click',()=>{$('#agent-inventory-install-status').hidden=true;inventoryDialog.showModal();readAgentInventory();readNativeProfiles();});
+function openAgentInventory(){
+ $('#agent-inventory-install-status').hidden=true;inventoryDialog.showModal();readAgentInventory();readNativeProfiles();
+}
 $('#refresh-native-profiles').addEventListener('click',readNativeProfiles);
 inventoryDialog.addEventListener('close',()=>{inventoryGeneration++;nativeProfilesGeneration++;clearTimeout(inventoryPoll);refresh();});
 $('#scan-agents').addEventListener('click',async()=>{
@@ -471,7 +497,6 @@ function onboardError(error){
  return hints[error.message]||error.message||problem(error);
 }
 
-$('#legacy-agent-registration').addEventListener('click',openOnboarding);
 $('#new-agent').addEventListener('click',toggleAgentPicker);
 $('#close-onboard').addEventListener('click',()=>onboardDialog.close());
 onboardDialog.addEventListener('cancel',event=>{if(onboardBusy)event.preventDefault();});
@@ -776,9 +801,9 @@ async function loadStartupSettings(){
 }
 
 // A local profile and its optional execution Agent share this card. The guided
-// path reads presence and the selected product. Full scans stay in diagnostics.
+// path reads presence and the selected product. Full scans are available in the CLI.
 const agentGuides=new Map();
-let guidedProfiles=[],guidedPresenceBusy=false,guidedPresenceError=false;
+let guidedProfiles=[],legacyMcpClients=[],guidedProjects=[],guidedPresenceBusy=null,guidedPresenceError=false;
 
 function guidedOnboardingAvailable(){
  return state.runtime?.daemon?.api_features?.includes('guided-agent-onboarding-v1')===true;
@@ -786,30 +811,70 @@ function guidedOnboardingAvailable(){
 function guidedRequest(path,value,timeout=40000){
  return api(path,{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(timeout)}).then(unwrap);
 }
-async function refreshAgentOnboarding(){
- if(!guidedOnboardingAvailable()||guidedPresenceBusy)return;
- guidedPresenceBusy=true;
- try{
-  guidedProfiles=unwrap(await api('/native/profiles'));
-  guidedPresenceError=false;
- }catch{guidedPresenceError=true;}
- finally{
-  guidedPresenceBusy=false;
-  if(state.view==='agents')renderAgents();
+async function refreshAgentOnboarding(fresh=false){
+ if(!guidedOnboardingAvailable())return;
+ if(guidedPresenceBusy){
+  if(!fresh)return guidedPresenceBusy;
+  await guidedPresenceBusy;
  }
+ guidedPresenceBusy=(async()=>{
+  const legacyAvailable=state.runtime?.daemon?.api_features?.includes('legacy-mcp-detach-v1');
+  const [profiles,legacy,projects]=await Promise.allSettled([
+   api('/native/profiles').then(unwrap),
+   legacyAvailable?api('/agent-inventory/legacy-mcp').then(unwrap):[],
+   state.runtime?.capabilities?.project_collaboration?api('/projects').then(unwrap):[]
+  ]);
+  if(profiles.status==='fulfilled')guidedProfiles=profiles.value;
+  if(legacy.status==='fulfilled')legacyMcpClients=legacy.value;
+  if(projects.status==='fulfilled')guidedProjects=projects.value;
+  guidedPresenceError=profiles.status==='rejected'||legacy.status==='rejected';
+ })().finally(()=>{
+  guidedPresenceBusy=null;
+  renderAgentSidebar();
+  if(progressState.agent)renderProgress();
+  if(state.view==='agents')renderAgents();
+ });
+ return guidedPresenceBusy;
 }
 function makeGuide(key,harness){
  const card=el('article','entity-card agent-guide');
  const name=el('h3','entity-name directory-name');
- const top=el('div','entity-top');top.append(name);
+ const host=el('span','guide-host');
+ const connection=el('span','guide-card-state');
+ const labels=el('div');labels.append(name,host);
+ const title=el('div','guide-title');title.append(productIcon(harness),labels);
+ const top=el('header','entity-top');top.append(title,connection);
  const actions=el('div','guide-capabilities');
  const content=el('div','guide-content');
  const form=el('fieldset','guide-controls');
  const status=el('p','form-note guide-status');status.setAttribute('role','status');status.hidden=true;
- const guide={key,harness,card,name,content,form,status,role:null,project:'',busy:false};
+ const guide={key,harness,card,name,host,connection,content,form,status,role:null,project:'',busy:false};
+ guide.refresh=button('刷新接入状态','text-button guide-refresh',()=>guideAction(guide,async()=>{
+  await refreshAgentOnboarding(true);await loadGuide(guide);
+ }));
+ const feedback=el('div','guide-feedback');feedback.append(status,guide.refresh);
+ guide.legacyNote=el('p','guide-legacy-note','旧版 MCP 条目仍保存在客户端配置中。');
+ const foot=el('div','guide-card-footer');
+ guide.foot=foot;
+ guide.detach=button('解除接入','text-button guide-detach',()=>detachGuide(guide));
+ guide.verify=button('验证运行','button guide-verify',()=>chooseGuideRole(guide,'receive',verifyGuideAgent));
+ guide.nextAction=el('div','guide-next-action');
+ const nextText=el('div');
+ nextText.append(el('strong','','运行验证待完成'),el('p','','验证会使用原生客户端的登录和模型。'));
+ guide.nextAction.append(nextText,guide.verify);
+ foot.append(guide.detach);
  const id='agent-capabilities-'+crypto.randomUUID();
- const capability=(role,label,direction)=>{
-  const row=el('div','guide-capability'),body=el('div','guide-details'),state=el('span','guide-state');
+ const capability=(role,label,direction,firstField,stateField)=>{
+  const row=el('section','guide-capability'),body=el('div','guide-details');
+  const summary=el('dl','guide-capability-summary'),extraLabel=el('dt','',firstField),extra=el('dd'),state=el('dd','guide-state');
+  const detail=el('div');detail.append(extraLabel,extra);
+  const authorization=el('div');authorization.append(el('dt','',stateField),state);
+  const verification=role==='source'?el('dd'):null;
+  if(verification){
+   const check=el('div');check.append(el('dt','','MCP 校验'),verification);
+   summary.append(check);
+  }
+  summary.append(detail,authorization);
   const trigger=button('','guide-capability-trigger',()=>chooseGuideRole(guide,role));
   body.id=id+'-'+role;body.hidden=true;
   state.id=body.id+'-state';
@@ -817,14 +882,14 @@ function makeGuide(key,harness){
   trigger.setAttribute('aria-describedby',state.id);
   trigger.setAttribute('aria-controls',body.id);
   trigger.setAttribute('aria-expanded','false');
-  trigger.append(icon(direction,'sm'),el('span','guide-capability-name',label),state,icon('chevron-right','sm'));
-  row.append(trigger,body);actions.append(row);
-  return {row,body,trigger,state};
+  trigger.append(icon(direction,'sm'),el('span','guide-capability-name',label),icon('chevron-right','sm'));
+  row.append(trigger,summary,body);actions.append(row);
+  return {row,body,trigger,summary,extraLabel,extra,state,verification};
  };
- guide.source=capability('source','发起委派','send');
- guide.receive=capability('receive','接收委派','server');
- content.append(form,status);
- card.append(top,actions);
+ guide.source=capability('source','发起委派','send','客户端','委派范围');
+ guide.receive=capability('receive','接收委派','server','项目','接单状态');
+ content.append(form,feedback);
+ card.append(top,guide.nextAction,guide.legacyNote,actions,foot);
  if(key!==null)agentGuides.set(key,guide);
  return guide;
 }
@@ -838,23 +903,40 @@ function guidedAgentCards(agents){
    ));
   const guide=current||makeGuide(key,harness);
   if(used.has(guide))return;
+  if(guide.key!==key){
+   const oldKey=guide.key;
+   agentGuides.delete(oldKey);
+   guide.key=key;
+   agentGuides.set(key,guide);
+   if(agentSelection.active===oldKey)agentSelection.active=key;
+  }
   used.add(guide);
   guide.agent=agent||guide.agent;
-  const connectedNow=profile?.registered_at&&!guide.profile?.registered_at;
+  const verifiedNow=nativeMcpVerified(profile)&&!nativeMcpVerified(guide.profile);
   guide.profile=profile||null;
-  if(connectedNow&&guide.role==='source'&&!guide.busy)drawGuide(guide);
+  if(verifiedNow&&guide.role==='source'&&!guide.busy)drawGuide(guide);
   updateGuideHeader(guide);
   visible.push(guide.card);
  }
  const byId=new Map(agents.map(agent=>[agent.agent_id,agent]));
  const owners=new Set();
  for(const profile of guidedProfiles){
+  if(profile.detached)continue;
   const agent=byId.get(profile.receiver_agent_id||profile.profile_id);
   if(agent)owners.add(agent.agent_id);
   add(profile.profile_id,profile.harness,agent,profile);
  }
  for(const agent of agents){
   if(!owners.has(agent.agent_id))add(agent.agent_id,agent.harness,agent,null);
+ }
+ for(const harness of legacyMcpClients){
+  const key='legacy-mcp:'+harness;
+  const guide=agentGuides.get(key)||makeGuide(key,harness);
+  guide.legacyMcp=true;
+  guide.card.dataset.legacyMcp='';
+  used.add(guide);
+  updateGuideHeader(guide);
+  visible.push(guide.card);
  }
  for(const guide of agentGuides.values()){
   if(used.has(guide))continue;
@@ -871,31 +953,72 @@ function updateGuideHeader(guide){
  const profileName=profile?.label===harness?productName(harness):profile?.label;
  const title=profileName||agent?.name||productName(harness);
  if(guide.name.dataset.label!==title){
-  guide.name.replaceChildren(productIcon(harness),document.createTextNode(title));
+  guide.name.textContent=title;
   guide.name.dataset.label=title;
  }
+ const host=data('node',{}).node?.display_name;
+ guide.host.textContent=host?host+' · 本机':'本机';
  const connected=!guidedPresenceError&&profile?.connection_state==='online';
- const scope={denied:'待授权',local:'本机',cross_computer:'跨电脑'}[profile?.scope];
- const source=guidedPresenceError?'状态待核对':connected?['已连接',scope].filter(Boolean).join(' · '):
-  ({disconnected:'已断开',awaiting_connection:'待连接'}[profile?.connection_state]||
-  (profile?.registered_at?'已登记':'未配置'));
+ const scope={denied:'待授权',local:'仅本机',cross_computer:'跨电脑'}[profile?.scope];
+ const source=nativeMcpVerified(profile)?scope||'待授权':'未配置';
  const receiverEnabled=guide.receiver?.enabled??agent?.capabilities?.includes('native-receiver-enabled');
  const verified=agent?.probe?.managed_run==='passed'&&['idle','busy'].includes(agent?.availability);
  const receive=agent?.availability==='disabled'?'已停用':!agent?'未配置':
   !verified?'待验证':receiverEnabled?'已开启':'未开启';
+ const needsVerification=receive==='待验证'&&agent?.probe?.managed_run!=='passed';
+ const waiting=profile&&!nativeMcpVerified(profile);
+ const draft=!agent&&!profile&&!guide.legacyMcp;
+ const mcp=guidedPresenceError?'状态待核对':connected?'已连接':waiting?'待连接':
+  profile?.connection_state==='disconnected'?'已断开':profile?'未连接':'未接入';
+ const [connection,tone]=guide.legacyMcp?['旧版 MCP','attention']:
+  needsVerification?['运行待验证','attention']:connected?['已连接','ready']:
+  waiting?['待连接','attention']:draft?['待接入','']:
+  profile?.mcp_verified_at&&!profile.registered_at?['握手通过','ready']:
+  profile?[mcp,'']:
+  receive==='已停用'?['已停用','']:['已登记 ACP','ready'];
+ guide.connection.textContent=connection;
+ guide.connection.dataset.tone=tone;
+ guide.card.dataset.agentKey=guide.key||'';
+ guide.card.dataset.agentName=title;
+ guide.card.dataset.agentKind=harness;
+ guide.card.dataset.agentStatus=connection;
+ guide.card.dataset.agentTone=tone;
+ const projectId=guide.receiver?.default_project_id||agent?.project_ids?.[0];
+ const project=guide.projects?.find(item=>item.project_id===projectId)||guidedProjects.find(item=>item.project_id===projectId);
+ guide.card.dataset.agentSearch=[title,productName(harness),harness,project?.name].filter(Boolean).join(' ');
+ guide.source.verification.textContent=nativeMcpVerified(profile)?'握手通过':profile?'待校验':'未配置';
+ guide.source.extra.textContent=connected?'在线':mcp;
+ if(guide.sourceConnection){
+  const {client,hint}=guide.sourceConnection;
+  client.textContent=guidedPresenceError?'客户端状态待核对':connected?'客户端在线':'客户端未连接';
+  client.dataset.tone=connected?'ready':'';
+  hint.hidden=connected||guidedPresenceError;
+ }
  guide.source.state.textContent=source;
- guide.source.state.dataset.tone=connected?(profile.scope==='denied'?'attention':'ready'):'';
+ guide.source.state.dataset.tone=nativeMcpVerified(profile)&&profile.scope==='denied'?'attention':'';
  guide.receive.state.textContent=receive;
  guide.receive.state.dataset.tone=receive==='已开启'?'ready':receive==='待验证'?'attention':'';
+ guide.receive.extraLabel.textContent=guide.receiver?'默认项目':'项目';
+ guide.receive.extra.textContent=project?.name||(projectId?'查看接单设置':'未选择');
  guide.card.dataset.harness=harness;
  if(profile)guide.card.dataset.nativeProfile=profile.profile_id;
+ else delete guide.card.dataset.nativeProfile;
  if(agent)guide.card.dataset.agentId=agent.agent_id;
- guide.source.row.hidden=guide.advanced||onboardCustom(harness)&&!profile;
- guide.receive.row.hidden=!guide.advanced&&outboundOnly();
+ else delete guide.card.dataset.agentId;
+ guide.detach.hidden=guide.advanced||(!profile&&!agent&&!guide.legacyMcp)||(profile&&!state.runtime?.daemon?.api_features?.includes('native-mcp-detach-v1'));
+ guide.detach.disabled=guide.busy||!canWrite();
+ guide.foot.hidden=guide.detach.hidden;
+ guide.nextAction.hidden=guide.advanced||!needsVerification||guide.role==='receive'||outboundOnly();
+ guide.verify.disabled=guide.busy||!canWrite();
+ guide.refresh.disabled=guide.busy;
+ guide.legacyNote.hidden=!guide.legacyMcp;
+ guide.source.row.hidden=guide.legacyMcp||guide.advanced||onboardCustom(harness)&&!profile;
+ guide.receive.row.hidden=guide.legacyMcp||!guide.advanced&&outboundOnly();
  guide.receive.trigger.hidden=!!guide.advanced;
  for(const role of ['source','receive']){
-  const {body,trigger}=guide[role],expanded=guide.role===role;
+  const {body,trigger,summary}=guide[role],expanded=guide.role===role;
   body.hidden=!expanded;
+  summary.hidden=expanded||!!guide.advanced;
   trigger.setAttribute('aria-expanded',String(expanded));
   trigger.disabled=guide.busy;
  }
@@ -914,18 +1037,70 @@ async function guideAction(guide,operation){
  catch(error){guideStatus(guide,problem(error),true);}
  finally{guide.busy=false;updateGuideHeader(guide);}
 }
-async function chooseGuideRole(guide,role){
- if(guide.role===role){guide.role=null;updateGuideHeader(guide);return;}
+async function detachGuide(guide){
+ if(guide.busy||!canWrite())return;
+ const name=guide.name.dataset.label;
+ const history='该 Agent 的记录会从「运行与进展」移除。历史回执和会话保留在本机。';
+ if(!guide.profile&&!guide.legacyMcp){
+  await act('agents',guide.agent.agent_id,'retire',`解除 ${name} 的接入？`,`将停用此 Agent 的接单能力。\n${history}`);
+  void refreshProgress(true);
+  return;
+ }
+ guide.busy=true;
+ updateGuideHeader(guide);
+ const release=await claimAction();
+ let applying=false;
+ try{
+  const id=guide.profile?.profile_id;
+  const route=guide.legacyMcp?`/agent-inventory/legacy-mcp/${guide.harness}/detach`:`/native/profiles/${id}/detach`;
+  const preview=unwrap(await api(route));
+  if(guide.legacyMcp&&!preview.paths.length){
+   await refreshAgentOnboarding();
+   toast('这条旧版 MCP 配置已变更。');
+   return;
+  }
+  const detail=el('div');
+  if(preview.paths.length){
+   detail.append(el('p','','将从以下客户端配置移除对应的 HarnessMesh MCP 条目。'));
+   const paths=el('ul');
+   for(const path of preview.paths)paths.append(el('li','mono',path));
+   detail.append(paths);
+  }else detail.append(el('p','','本机未找到可移除的 MCP 条目。手动配置在其他位置的条目可从原客户端移除。'));
+  if(id)detail.append(el('p','','此 Agent 的发起和接单权限将被收回。'),el('p','',history));
+  if(!await confirmAction(`解除 ${name} 的接入？`,detail))return;
+  applying=true;
+  await guidedRequest(route,{confirm:preview.confirm});
+  if(id)guidedProfiles=guidedProfiles.filter(profile=>profile.profile_id!==id);
+  else legacyMcpClients=legacyMcpClients.filter(harness=>harness!==guide.harness);
+  agentGuides.delete(guide.key);
+  guide.card.remove();
+  if(state.view==='agents')renderAgents();
+  await refresh();
+  void refreshProgress(true);
+  toast(`${name} 已解除接入。`);
+ }catch(error){
+  const conflict=applying||guide.legacyMcp?'客户端配置或任务状态发生变化，请重新预览后再试。':'请先处理该 Agent 未结束的任务和会话，再解除接入。';
+  toast(error.code==='TASK_CONFLICT'?conflict:error.code==='INVALID_INPUT'?'无法安全修改 MCP 配置，请检查原客户端的配置。':problem(error));
+ }finally{
+  release();
+  guide.busy=false;
+  updateGuideHeader(guide);
+ }
+}
+async function chooseGuideRole(guide,role,action){
+ if(guide.busy)return;
+ if(guide.role===role&&!action){guide.role=null;updateGuideHeader(guide);return;}
  guide.role=role;guideStatus(guide);
  guide[role].body.append(guide.content);
  await guideAction(guide,async()=>{
   guide.form.replaceChildren(el('p','form-note',role==='source'?'正在读取 MCP 配置…':'正在读取接单设置…'));
   await loadGuide(guide);
+  if(action)await action(guide);
  });
 }
 async function loadGuide(guide){
  const selected='/agent-inventory/onboard/'+guide.harness;
- const reads=guide.role==='source'?[guide.profile?.registered_at?null:api(selected).then(unwrap)]:
+ const reads=guide.role==='source'?[nativeMcpVerified(guide.profile)?null:api(selected).then(unwrap)]:
   [guide.agent?null:api(selected).then(unwrap),api('/projects').then(unwrap),
    guide.agent?api('/native/receivers/'+guide.agent.agent_id).then(unwrap):null];
  const [inspection,projects,receiver]=await Promise.all(reads);
@@ -939,15 +1114,26 @@ function drawGuide(guide){
  form.replaceChildren();
  if(guide.role==='source')drawSourceGuide(guide);
  else drawReceiverGuide(guide);
- form.append(button('刷新接入状态','text-button',()=>guideAction(guide,async()=>{
-  await refreshAgentOnboarding();await loadGuide(guide);
- })));
  updateGuideHeader(guide);
 }
 function drawSourceGuide(guide){
  const {entry,profile,form}=guide;
- if(!profile?.registered_at){
+ guide.sourceConnection=null;
+ if(!nativeMcpVerified(profile)){
   const state=entry?.mcp||'not_configured';
+  if(profile&&state==='configured'&&canVerifyNativeMcp()){
+   const panel=el('div','guide-setting-group');
+   panel.append(el('h4','','MCP 配置已写入'),el('p','form-note','验证完成后可以直接设置发起权限。'),
+    button('验证 MCP 连接','button',()=>guideAction(guide,async()=>{
+     guideStatus(guide,'正在验证 MCP 握手…');
+     await verifyNativeMcp(profile.profile_id);
+     await refreshAgentOnboarding(true);
+     await loadGuide(guide);
+     guideStatus(guide,'MCP 握手通过。');
+    })));
+   form.append(panel);
+   return;
+  }
   form.append(el('p','form-note',mcpStatus[state]||'等待 MCP 连接'));
   if(!entry?.product_path)form.append(el('p','form-note','请先安装此原生客户端，再刷新接入状态。'));
   else if(state==='manual')form.append(el('p','form-note','请按原生客户端的 MCP 配置方式接入。使用 hmesh native create 建立配置档，再在客户端载入 scoped MCP。'));
@@ -958,24 +1144,65 @@ function drawSourceGuide(guide){
    }});
    await loadGuide(guide);
   })));
-  else if(state==='configured')form.append(el('p','form-note',entry?.native_profile_id?
-   '请在原生客户端重新载入 MCP，等待首次连接。':
-   '这个 MCP 条目使用旧版入口。请在原生客户端移除该条目，然后在这里安装独立配置档。'));
+  else if(state==='configured'){
+   const current=agentGuides.get(entry?.native_profile_id);
+   if(current&&current!==guide){
+    form.append(el('p','form-note','当前客户端配置已绑定到一个 Agent。切换客户端配置后可在这里接入另一个。'),
+     button('查看当前配置档','button secondary',()=>{
+      agentSelection.active=current.key;
+      renderAgents();
+     }));
+   }else form.append(el('p','form-note',entry?.native_profile_id?
+    '请在原生客户端重新载入 MCP，等待首次连接。':
+    '这个 MCP 条目使用旧版入口。请在原生客户端移除该条目，然后在这里安装独立配置档。'));
+  }
   else form.append(el('p','form-note','请在该客户端核对 HarnessMesh MCP 条目，然后刷新。'));
   return;
  }
- const scope=el('select'),discover=el('input');
- for(const [value,label] of Object.entries(nativeScopeLabels))option(scope,value,label);
- scope.value=profile.scope;discover.type='checkbox';discover.checked=profile.discoverable;
+ let scope=profile.scope;
+ const ranges=el('fieldset','guide-scope');
+ const options=el('div','guide-scope-options');
+ const hint=el('p','form-note');
+ const descriptions={denied:'此 Agent 暂停发起新委派。',local:'可以向这台电脑上的 Agent 派活。',cross_computer:'可以向本机及有授权的配对电脑上的 Agent 派活。'};
+ ranges.append(el('legend','','委派范围'),options,hint);
+ const discover=el('input');
+ discover.type='checkbox';discover.checked=profile.discoverable;
  const visible=el('label','native-profile-discovery');
  visible.append(discover,el('span','','向开启双向发现的配对电脑显示名片'));
  const save=button('保存发起授权','button',()=>guideAction(guide,async()=>{
-  const updated=await guidedRequest('/native/profiles/'+profile.profile_id,{scope:scope.value,discoverable:discover.checked});
+  const updated=await guidedRequest('/native/profiles/'+profile.profile_id,{scope,discoverable:discover.checked});
   Object.assign(profile,updated);
   guideStatus(guide,'已保存发起授权。');
-  await refreshAgentOnboarding();
+  await refreshAgentOnboarding(true);
+  syncSave();
  }));
- form.append(nativeSettingsField('委派范围',scope),visible,save);
+ const syncSave=()=>{
+  hint.textContent=descriptions[scope];
+  save.disabled=scope===profile.scope&&discover.checked===profile.discoverable;
+ };
+ for(const [value,label]of Object.entries(nativeScopeLabels)){
+  const choice=el('label'),input=el('input');
+  input.type='radio';
+  input.name=guide.source.body.id+'-scope';
+  input.value=value;input.checked=scope===value;
+  input.addEventListener('change',()=>{if(input.checked){scope=value;syncSave();}});
+  choice.append(input,el('span','',label));
+  options.append(choice);
+ }
+ discover.addEventListener('change',syncSave);
+ syncSave();
+ const connection=el('div','guide-mcp-evidence');
+ const client=el('span','guide-card-state');
+ const clientHint=el('p','form-note',guide.harness==='dsh'?'运行 dsh web 后，客户端会加载已保存的 MCP 配置。':
+  '打开或重新载入原生客户端以使用 MCP。');
+ const heading=el('div','guide-mcp-line');
+ heading.append(el('strong','','MCP 握手通过'),client);
+ guide.sourceConnection={client,hint:clientHint};
+ connection.append(heading,clientHint);
+ const authorization=el('div','guide-setting-group guide-source-settings');
+ const saveBar=el('div','guide-action-bar');saveBar.append(visible,save);
+ authorization.append(ranges,saveBar);
+ form.append(connection,authorization);
 }
 function drawReceiverGuide(guide){
  const {agent,form,entry,receiver}=guide;
@@ -1000,26 +1227,46 @@ function drawReceiverGuide(guide){
   guide.project=saved.project_id;guide.projectSelected=true;
   await loadGuide(guide);
  })));
- form.append(nativeSettingsField('默认会话项目',directoryOptions),add);
+ if(!guide.advanced){
+  const activeStep=!agent?0:!verified?1:2;
+  const steps=el('ol','guide-steps');
+  for(const [index,label]of ['检查 ACP','验证运行','开启接单'].entries()){
+   const done=index<activeStep||(index===2&&receiver?.enabled);
+   const step=el('li',done?'done':'',label);
+   if(!done&&index===activeStep)step.setAttribute('aria-current','step');
+   if(done)step.prepend(icon('check','sm'));
+   steps.append(step);
+  }
+  form.append(steps);
+ }
+ const projectFields=el('div','guide-setting-group');
+ const picker=el('div','guide-project-picker');
+ picker.append(nativeSettingsField('默认会话项目',directoryOptions),add);
+ projectFields.append(picker);
+ form.append(projectFields);
+ const stage=el('div','guide-stage');
+ const explanation=el('p','form-note');
+ const actions=el('div','guide-action-bar');
+ stage.append(explanation,actions);
+ form.append(stage);
  if(!agent){
   const acp=guide.prepared?.acp||entry?.acp;
-  const description=guide.prepared?acpStatus[acp]:
-   entry?.adapter_path?'发现 ACP 入口，待握手检查':'尚未找到 ACP 入口';
-  form.append(el('p','form-note',description));
+  explanation.textContent=guide.prepared?acpStatus[acp]:
+   entry?.adapter_path?'已找到 ACP 入口，可以开始检查。':'尚未找到 ACP 入口。';
   if(guide.prepared?.registration==='needs_binding'){
-   form.append(el('p','form-note','检测到已有 ACP 登记。请在高级设置的「本机接入扫描」中绑定对应 Agent。'));
+   explanation.textContent='检测到已有 ACP 登记。请用 hmesh agent bind-profile 绑定对应 Agent。';
   }else if(guide.prepared?.registration==='needs_project'){
-   form.append(el('p','form-note','请选择已有项目目录，或添加一个目录。'));
+   explanation.textContent='请选择已有项目目录，或添加一个目录。';
   }
   if(entry?.separate_adapter&&!entry.product_path){
-   form.append(el('p','form-note','请先安装此原生客户端，再刷新接入状态。'));
+   explanation.textContent='请先安装这个原生客户端。';
   }else if(entry&&!entry.adapter_path){
-   form.append(button('安装推荐 ACP 适配器','button secondary',()=>guideAction(guide,()=>installGuideAdapter(guide))));
+   actions.append(button('安装推荐 ACP 适配器','button secondary',()=>guideAction(guide,()=>installGuideAdapter(guide))));
   }
-  form.append(button('检查 ACP 并登记','button',()=>guideAction(guide,()=>prepareGuideReceiver(guide))));
+  actions.append(button('检查 ACP 并登记','button',()=>guideAction(guide,()=>prepareGuideReceiver(guide))));
   return;
  }
- if(!receiver)return;
+ if(!receiver){stage.hidden=true;return;}
  const route='/native/receivers/'+agent.agent_id;
  function savedProject(){return guide.project||receiver.own_project_id;}
  async function saveDefault(){
@@ -1029,13 +1276,14 @@ function drawReceiverGuide(guide){
  const save=button('保存默认项目','button secondary',()=>guideAction(guide,async()=>{
   await saveDefault();await loadGuide(guide);guideStatus(guide,'已保存默认会话项目。');
  }));
- const updateSave=()=>{save.disabled=savedProject()===receiver.default_project_id;};
+ const updateSave=()=>{save.hidden=savedProject()===receiver.default_project_id;};
  directoryOptions.addEventListener('change',updateSave);updateSave();
- const actions=el('div','detail-toolbar');actions.append(save);form.append(actions);
+ actions.append(save);
  if(!verified){
+  explanation.textContent='验证会使用原生客户端的登录和模型，调用一次模型。';
   actions.append(button('验证运行','button',()=>guideAction(guide,()=>verifyGuideAgent(guide))));
-  form.append(el('p','form-note','验证会使用原生客户端的登录和模型，调用一次模型。'));
  }else{
+  explanation.textContent=receiver.enabled?'已开启接单，可在下方管理来源授权。':'已通过运行验证，可以开启接单。';
   const toggle=button(receiver.enabled?'停用接单':'确认开启接单',receiver.enabled?'button secondary':'button',()=>guideAction(guide,async()=>{
    const enable=!receiver.enabled;
    if(!await confirmAction(enable?'开启此 Agent 的接单能力？':'停用此 Agent 的接单能力？',enable?'来源 Agent 需要获得项目和操作授权后才可派活。':'停用会撤销此入口受管的执行授权。'))return;
@@ -1061,7 +1309,7 @@ async function installGuideAdapter(guide){
 async function prepareGuideReceiver(guide){
  guideStatus(guide,'正在检查 ACP 握手和项目目录…');
  const entry=await guidedRequest('/agent-inventory/onboard/'+guide.harness,{
-  profile_id:guide.profile?.registered_at?guide.profile.profile_id:null,project_id:guide.project||null
+  profile_id:nativeMcpVerified(guide.profile)?guide.profile.profile_id:null,project_id:guide.project||null
  });
  guide.prepared=entry;guide.entry=entry;
  if(!entry.agent_id){
@@ -1121,15 +1369,19 @@ function drawGuideGrants(guide,route){
  const local=data('node',{}).node?.node_id;
  const sources=new Map(receiver.sources.map(row=>[row.node_id,row.cards]));
  const reasons={peer_project_denied:'电脑的项目权限已停用',receiver_disabled:'接单已停用',project_changed:'项目目录已变化',agent_unverified:'运行验证待完成'};
- fieldset.append(el('h4','','允许哪些 Agent 派活'));
+ fieldset.append(el('h4','','来源授权'));
  for(const grant of receiver.grants){
   const card=sources.get(grant.source_node)?.find(card=>card.profile_id===grant.source_profile);
   const row=el('div','guide-grant');
-  row.append(el('span','',[
-   card?.label||(guide.advanced?grant.source_profile:'已保存的来源'),nodeName(grant.source_node),
-   guide.projects.find(p=>p.project_id===grant.project)?.name||grant.project,
-   grant.operation==='task'?'任务':'会话',reasons[grant.blocked_by]||'已授权'
-  ].join(' · ')),button('撤回','text-button',()=>guideAction(guide,async()=>{
+  const source=el('div','guide-grant-source');
+  const name=card?.label||(guide.advanced?grant.source_profile:'已保存的来源');
+  const project=guide.projects.find(p=>p.project_id===grant.project)?.name||grant.project;
+  source.append(el('strong','',name),el('span','',[
+   nodeName(grant.source_node),project,grant.operation==='task'?'任务':'会话'
+  ].join(' · ')));
+  const state=el('span','guide-card-state',reasons[grant.blocked_by]||'已授权');
+  state.dataset.tone=grant.blocked_by?'attention':'ready';
+  row.append(source,state,button('撤回','text-button',()=>guideAction(guide,async()=>{
    if(!await confirmAction('撤回这项来源授权？','撤回后，该来源在这个项目上的对应操作会被拦截。'))return;
    const {source_node,source_profile,project,operation}=grant;
    await guidedRequest(route,{enabled:false,source_node,source_profile,project,operation});
@@ -1146,8 +1398,10 @@ function drawGuideGrants(guide,route){
   for(const card of cards){option(source,node+'/'+card.profile_id,card.label+' · '+nodeName(node));count++;}
  }
  if(!receiver.enabled){form.append(fieldset);return;}
- if(!count){
+ if(!count&&!guide.advanced){
   fieldset.append(el('p','form-note','暂无可选来源。请在来源 Agent 连上 MCP，并在「电脑与授权」为两端开启双向发现。'));
+  form.append(fieldset);
+  return;
  }
  if(guide.advanced){
   option(source,'manual','手动指定配置档');
@@ -1193,25 +1447,27 @@ function drawGuideGrants(guide,route){
  const fields=el('div','guide-grant-fields');
  fields.append(nativeSettingsField('来源 Agent',source),nativeSettingsField('授权项目',project),
   nativeSettingsField('接单操作',operation));
- fieldset.append(fields,manual,save);
+ const saveLine=el('div','guide-action-bar');saveLine.append(save);
+ fieldset.append(fields,manual,saveLine);
  form.append(fieldset);
 }
 function toggleAgentPicker(){
- const picker=$('#agent-picker'),trigger=$('#new-agent');
- picker.hidden=!picker.hidden;trigger.setAttribute('aria-expanded',String(!picker.hidden));
- if(picker.hidden)return;
- picker.replaceChildren();
+ const picker=$('#agent-picker'),choices=$('#agent-picker-products');
+ if(picker.open)return;
+ choices.replaceChildren();
  for(const product of agentCatalog.filter(product=>!product.custom&&product.command)){
   const choose=button(product.label,'button secondary',()=>{
    const key='product:'+product.kind;
-   const guide=[...agentGuides.values()].find(guide=>guide.harness===product.kind)||
-    makeGuide(key,product.kind);
+   const guide=agentGuides.get(key)||makeGuide(key,product.kind);
    state.agentFilter='active';state.agentPeer='';
-   picker.hidden=true;trigger.setAttribute('aria-expanded','false');
+   agentSelection.active=guide.key;
+   $('#agent-search').value='';
+   picker.close();
    renderAgents();guide.card.scrollIntoView({block:'nearest'});
-   (guide.source.row.hidden?guide.receive.trigger:guide.source.trigger).focus();
+   (guide.legacyMcp?guide.detach:guide.source.row.hidden?guide.receive.trigger:guide.source.trigger).focus();
   });
-  choose.prepend(productIcon(product.kind));picker.append(choose);
+  choose.prepend(productIcon(product.kind));choices.append(choose);
  }
- picker.querySelector('button')?.focus();
+ picker.showModal();
+ choices.querySelector('button')?.focus();
 }

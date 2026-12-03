@@ -4,39 +4,24 @@
 
 > **Early and experimental (0.0.x).** Tested on real Macs, and only partly on Linux and Windows. Pair only computers you own; see [Status](#status) and [SECURITY.md](SECURITY.md).
 
-One place to work with the coding agents on all of your own computers. HarnessMesh talks to agents such as OpenCode, Claude Code, Codex, Pi, DeepSeek Harness, Hermes Agent, Kimi Code CLI and MiniMax Code over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). You chat with any of them from a local web panel, whichever computer it runs on. They can also hand work to each other, across computers, through a built-in MCP server.
+HarnessMesh connects coding agents across computers you own. From their native clients, agents find authorized peers over MCP, delegate work, resume an existing session, and retrieve the original result. The receiving computer runs the agent over [ACP](https://agentclientprotocol.com). The local panel manages connections and approvals and shows progress.
 
-![On studio, backend, a Pi agent, shows the login fix and the review it received from laptop.](docs/images/session.png)
-
-<sub>These screenshots were taken on two loopback test nodes, studio and laptop, with real Pi and OpenCode agents calling models through a local gateway.</sub>
+![HarnessMesh Agent setup showing two independent Pi profiles](docs/images/native-profile-onboarding.png)
 
 ## What you get
 
-- **One panel for every agent.** Start a session with any agent on this computer or a paired one, keep a multi-turn conversation, and follow its thinking, plan and tool calls as they happen. You can stop or close it at any time. Each session can switch model, mode and reasoning level between turns. Sessions are grouped by project, and the sessions your agents already have (Claude Code, Codex, OpenCode, Pi) are listed there too: open one to see its earlier conversation and keep going. To add a project, pick a folder in your computer's own folder dialog and see what each agent already has there.
-- **Agents call each other.** Every session gets the HarnessMesh MCP server, so an agent can open a session with another agent (`mesh_send`), follow up, and read its reply (`mesh_wait`), even on another computer. Calls go at most three levels deep and never loop back to an agent already in the chain.
-- **You stay in charge.** When an agent wants to edit a file or run a command, the question comes back to whoever opened the session: 允许一次 (allow once) or 拒绝 (reject). In sessions an agent opened, they are answered automatically; set the calling computer to `confirm` and they wait for you instead.
-- **Pair a computer in two steps.** Paste the other computer's pairing code; it approves once with a six-character check code. On a LAN or VPN of your own it is quicker: choose the computer under 附近的电脑 (computers nearby) and type the 6-digit passcode on its screen. Then both sides can use each other's agents. Revoking a pairing closes the sessions that computer opened.
-- **Still connected when the network changes.** LAN, Tailscale and host names work together: when a computer gets a new IP, its paired computers find it again; on a network you have not trusted it opens no port and only connects out; two computers both behind NAT go through a relay on a server of your own.
-- **Model service per agent.** Each agent can use its own login, an API key, or a custom endpoint (31 provider presets). Keys stay on the execution computer. Pi, OpenCode, DSH, Kimi Code CLI and MiniMax Code can select Chat Completions, Responses or Anthropic Messages for a custom endpoint. See the [model service options](docs/local-panel.md#各-agent-可选的协议).
-- **See where every agent stands.** The 进展 (progress) page lists what each agent on this computer and the paired ones is doing, grouped by computer and project: what it is working on, what it finished, where it is stuck or waits for you. Sessions HarnessMesh runs report on their own; Claude Code, Codex and any MCP client in a terminal report through a hook or `mesh_report` (see [progress reports](docs/progress-reports.md)).
-- **Work beyond chat.** The 工作待办 (inbox) collects whatever waits for you. One-shot tasks come with artifact checks, templates and multi-stage workflows, and you can see usage per session and per project.
+- **Connect agents.** Add MCP from the **Agent 接入** panel and restart or reload the native client to register the profile. To accept work, set up ACP for the target agent, validate execution, and grant access by source and project.
+- **Delegate from the native client.** Discover an authorized agent, send work with `mesh_send`, and wait by request ID with `mesh_wait`. You can start work in a permitted project or continue a session you are authorized to use.
+- **Review work across computers.** Select any visible Agent under **电脑与 Agent** to open its reports. **运行与进展** shows session summaries, measured usage, and original receipts. **工作待办** collects approvals you can act on.
+- **Control who can use an agent.** Pair computers, choose what each can discover and use, and require local approval or allow automatic starts. A detached profile loses its authority, while the node owner can still audit old receipts.
+- **Hand off versioned work.** Submit selected Git changes to an isolated worktree, verify which version ran, and recover sealed artifacts by their original request.
+- **Use the network you already have.** Connect over LAN or Tailscale, with an optional relay when a direct connection is unavailable. Model credentials stay on the execution computer.
 
 ## Screens
 
-**Choose an agent and its computer.** The **Agents** page lists backend (Pi) on studio and frontend (OpenCode) and reviewer (Pi) on laptop. Click **开会话** on the card for the agent you want.
+**Open progress by computer and Agent.** The sidebar leads to each Agent's authorized reports. The example below is from two loopback nodes on one Mac, using real Pi and DeepSeek Harness clients.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.png">
-  <img src="docs/images/start.png" alt="Agents on studio and laptop, with the product icon, computer name and start-session button on each card">
-</picture>
-
-**The other computer sees who called it.** The reviewer session on laptop shows that studio's backend agent opened it, and the call chain studio → laptop.
-
-![The reviewer session on laptop, opened by studio's backend agent](docs/images/delegated.png)
-
-**Permission questions come back to you.** The frontend agent (OpenCode) on laptop asks to run `npm install react-loading-skeleton`. Studio opened the session, so the command and the **允许一次** (allow once) and **拒绝** (reject) buttons appear there.
-
-![A permission request from an agent on another computer](docs/images/permission.png)
+![The DSH Agent reports that a required fixture is missing](docs/images/native-agent-reports.png)
 
 **Pair with a code.** On studio, open **配对新电脑 → 其他配对方式 → 粘贴对方的码** and paste laptop's pairing code. Studio displays a six-character check code. Enter it in the incoming request on laptop and click **批准**. Both computers finish pairing.
 
@@ -177,31 +162,17 @@ No Tailscale needed:
 ./target/release/hmesh panel --start-daemon
 ```
 
-1. Open the link the panel prints.
-2. On **Agents**, select **接入 Agent** (add an agent), choose the product, then select its default project. If the list is empty, use **前往添加项目** to add a local folder and return to setup.
-3. Click **开会话** (start a session) on the agent’s card. Check the computer and project beneath the composer, then send your first message.
+1. Open the link the panel prints. In **Agent 接入**, choose **接入 Agent**, then select your product.
+2. Open **发起委派**, confirm the MCP setup and reload the native client. For another configuration of the same product, switch to that client configuration before opening the picker.
+3. On the receiving Agent, open **接收委派**, select a project, check ACP, then explicitly verify execution and open the allowed source. From your native client, call `mesh_list_agents` and `mesh_send`. Open **运行与进展** to see the result.
 
-Registering an agent runs only an ACP `initialize` handshake. No model is called until you send a message. Data lives in `~/.harnessmesh`; pass `--data-dir /absolute/path` to use another directory.
+MCP and ACP handshakes make no model request. Execution verification and delegated work can use a model. Use `--data-dir /absolute/path` for a separate node.
 
 Working on HarnessMesh itself? `node scripts/start-tailnet.mjs --name studio` (Node.js 20 or newer) builds the checkout and runs a full node in the foreground; see the [Tailscale guide](docs/quickstart-tailnet.md).
 
 ### Let your own agent use the mesh
 
-Sessions started by HarnessMesh get the MCP tools automatically. `hmesh setup` adds them to Claude Code and Codex when you agree. To add them by hand:
-
-```sh
-claude mcp add -s user harnessmesh -- /absolute/path/to/hmesh mcp
-```
-
-```toml
-# ~/.codex/config.toml
-[mcp_servers.harnessmesh]
-command = "/absolute/path/to/hmesh"
-args = ["mcp"]
-tool_timeout_sec = 660
-```
-
-On a computer set up with `hmesh setup`, the MCP server starts the daemon when it is not running. The seven tools and their limits are described in [MCP](docs/mcp.md).
+Use the panel or `hmesh agent connect-mcp <product>` to preview MCP setup for a supported client. Each new entry uses a native profile with its own delegation permissions. The current client configuration is detected separately from previously registered profiles. See [MCP setup, discovery, and permissions](docs/mcp.md).
 
 ## Security in brief
 
@@ -234,6 +205,7 @@ On a computer set up with `hmesh setup`, the MCP server starts the daemon when i
 | Managed HTTP services and tunnels | [docs/managed-services.md](docs/managed-services.md) |
 | Prebuilt runtime packages (no Rust needed) | [docs/runtime-packages.md](docs/runtime-packages.md) |
 | Wire protocol | [docs/protocol.md](docs/protocol.md) |
+| Two-node Agent acceptance on one Mac | [Test plan](docs/local-agent-mesh-acceptance.md) · [Acceptance report](docs/evidence/local-agent-mesh-acceptance-2026-12-04.html) |
 | What is built and what has been accepted on real hardware | [docs/implementation-status.md](docs/implementation-status.md) |
 
 ## Development
@@ -244,7 +216,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked -p hmesh-cli -p hmesh-fixture
 npm ci && npx playwright install chromium
-npm run test:panel   # and test:sessions-panel, test:pairing-panel, …
+npm run test:panel
+npm run test:guided-onboarding
+npm run test:progress-panel
 ```
 
 None of the checks call a model or read your agent configuration. They use `test-support/hmesh-fixture`, a scripted ACP agent; a run with it never counts as a real agent run. A real agent run needs a separate, explicit opt-in and your own credentials.

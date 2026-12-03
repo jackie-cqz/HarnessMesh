@@ -6,6 +6,9 @@ use uuid::Uuid;
 
 pub const FEATURE: &str = "agent-inventory-v1";
 pub const MCP_INSTALL_FEATURE: &str = "native-mcp-install-v1";
+pub const MCP_VERIFY_FEATURE: &str = "native-mcp-verify-v1";
+pub const MCP_DETACH_FEATURE: &str = "native-mcp-detach-v1";
+pub const LEGACY_MCP_DETACH_FEATURE: &str = "legacy-mcp-detach-v1";
 pub const GUIDED_FEATURE: &str = "guided-agent-onboarding-v1";
 
 pub const MCP_INSTALL_KINDS: &[&str] = &["pi", "dsh", "opencode", "codex", "claude-code"];
@@ -20,6 +23,12 @@ pub struct ReceiverPreparation {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpInstallRequest {
+    pub confirm: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct McpDetachPreview {
+    pub paths: Vec<PathBuf>,
     pub confirm: String,
 }
 

@@ -12,7 +12,7 @@ hmesh-core = { path = "../hmesh-core" }
 hmesh-store = { path = "../hmesh-store" }
 hmesh-security = { path = "../hmesh-security" }
 hmesh-adapters = { path = "../hmesh-adapters" }
-jsonc-parser = { version = "=0.34.0", features = ["serde"] }
+jsonc-parser = { version = "=0.34.0", features = ["cst", "serde"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

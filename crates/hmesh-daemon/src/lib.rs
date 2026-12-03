@@ -1182,7 +1182,7 @@ async fn status(
         "tailscale":match (s.instance.config.node.network.as_str(), s.instance.config.outbound_only()) {("tailscale", true) => "not_checked", ("tailscale", false) => "verified_at_startup", _ => "not_required"},
         "allowed_sources":(s.instance.config.node.network == "direct" && !s.instance.config.outbound_only()).then(|| s.instance.config.allowed_sources()),
         "pairing_window":s.pairing_window(),
-        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::agent_inventory::GUIDED_FEATURE,hmesh_core::native_delegation::FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1","native-panel-controls-v1","native-history-handback-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
+        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::agent_inventory::MCP_VERIFY_FEATURE,hmesh_core::agent_inventory::MCP_DETACH_FEATURE,hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE,hmesh_core::agent_inventory::GUIDED_FEATURE,hmesh_core::native_delegation::FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1","native-panel-controls-v1","native-history-handback-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
     ))
 }
 async fn stop(
@@ -2848,7 +2848,17 @@ async fn owner_result(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<TaskResult> {
-    s.owner(&headers, &c)?;
+    if let Some(profile) = native_delegation::owner_or_caller(&s, &headers, &c)?
+        && !s
+            .store
+            .owns_native_outbound_task(s.card().node_id, id, profile)?
+    {
+        return Err(MeshError::new(
+            ErrorCode::TaskUnknown,
+            "unknown task for this Agent profile",
+        )
+        .into());
+    }
     let Some(client) = outbound_client(&s, id)? else {
         return Ok(Json(local_result(&s, s.store.task(id)?)?));
     };

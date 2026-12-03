@@ -212,7 +212,7 @@ fn changed() -> MeshError {
     )
 }
 
-fn resolved_file(path: &Path) -> Result<PathBuf> {
+pub(super) fn resolved_file(path: &Path) -> Result<PathBuf> {
     match fs::symlink_metadata(path) {
         Ok(_) => fs::canonicalize(path)
             .map_err(|_| MeshError::input("native configuration target is inaccessible")),
@@ -223,7 +223,12 @@ fn resolved_file(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn write_config(path: &Path, target: &Path, before: Option<&str>, after: &str) -> Result<()> {
+pub(super) fn write_config(
+    path: &Path,
+    target: &Path,
+    before: Option<&str>,
+    after: &str,
+) -> Result<()> {
     let failed = |_| MeshError::input("could not save native MCP configuration");
     let parent = target
         .parent()

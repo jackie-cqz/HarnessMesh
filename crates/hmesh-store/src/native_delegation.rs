@@ -24,6 +24,87 @@ fn profile_in(c: &Connection, id: Uuid) -> Result<NativeProfile> {
     decode(&body.ok_or_else(denied)?)
 }
 
+fn write_profile(tx: &Connection, profile: &NativeProfile) -> Result<()> {
+    tx.execute(
+        "UPDATE native_profiles SET profile_json=?2 WHERE profile_id=?1",
+        params![profile.profile_id.to_string(), encode(profile)?],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+fn change_scope(
+    tx: &Connection,
+    node: Uuid,
+    profile: &mut NativeProfile,
+    scope: DelegationScope,
+    discoverable: bool,
+) -> Result<()> {
+    for cross in [false, true] {
+        if profile.scope.permits(cross) && !scope.permits(cross) {
+            tx.execute(
+                "UPDATE native_delegations SET revoked=1,nonce=NULL,permitted=0 WHERE sender=?1 AND profile_id=?2
+                 AND generation=?3 AND (executor<>sender)=?4",
+                params![node.to_string(), profile.profile_id.to_string(), generation(profile, cross), cross],
+            )
+            .map_err(internal)?;
+            if cross {
+                profile.cross_generation += 1;
+            } else {
+                profile.local_generation += 1;
+            }
+        }
+    }
+    profile.scope = scope;
+    profile.discoverable = discoverable;
+    Ok(())
+}
+
+fn change_receiver(tx: &Transaction<'_>, agent: Uuid, enabled: bool) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO native_receivers VALUES(?1,?2)",
+        params![agent.to_string(), enabled],
+    )
+    .map_err(internal)?;
+    if !enabled {
+        revoke_receiver_in(tx, agent, None, None)?;
+    }
+    Ok(())
+}
+
+fn detached_receiver(c: &Connection, profile: &NativeProfile) -> Result<Option<Uuid>> {
+    let id = profile.profile_id;
+    let agent = profile.receiver_agent_id.unwrap_or(id);
+    let exclusive: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM native_profiles WHERE profile_id<>?2
+                AND coalesce(json_extract(profile_json,'$.detached'),0)=0
+                AND coalesce(json_extract(profile_json,'$.receiver_agent_id'),profile_id)=?1)",
+            params![agent.to_string(), id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(internal)?;
+    if !exclusive {
+        return Ok(None);
+    }
+    let busy: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE agent_id=?1
+            AND status IN ('pending_approval','running','waiting_permission'))",
+            [agent.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(internal)?;
+    if busy {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "finish or stop the Agent's active sessions before detaching",
+        ));
+    }
+    Ok(Some(agent))
+}
+
 fn generation(profile: &NativeProfile, cross: bool) -> i64 {
     if cross {
         profile.cross_generation
@@ -34,7 +115,7 @@ fn generation(profile: &NativeProfile, cross: bool) -> i64 {
 
 fn origin_in(c: &Connection, id: Uuid, cross: bool) -> Result<OriginAuthorization> {
     let profile = profile_in(c, id)?;
-    if profile.registered_at.is_none() || !profile.scope.permits(cross) {
+    if profile.detached || profile.registered_at.is_none() || !profile.scope.permits(cross) {
         return Err(denied());
     }
     Ok(OriginAuthorization {
@@ -575,7 +656,9 @@ impl Store {
         digest: &str,
     ) -> Result<NativeProfile> {
         self.transaction(|tx| {
-            let profile = profile_in(tx, id)?;
+            let mut profile = profile_in(tx, id)?;
+            profile.mcp_verified_at = None;
+            write_profile(tx, &profile)?;
             tx.execute(
                 "UPDATE native_profiles SET credential_sha256=?2 WHERE profile_id=?1",
                 params![id.to_string(), digest],
@@ -588,6 +671,9 @@ impl Store {
     pub fn note_native_connection(&self, id: Uuid) -> Result<NativeProfile> {
         self.transaction(|tx| {
             let mut profile = profile_in(tx, id)?;
+            if profile.detached {
+                return Err(denied());
+            }
             let time = now();
             profile.registered_at.get_or_insert(time);
             profile.last_connected_at = Some(time);
@@ -596,6 +682,18 @@ impl Store {
                 params![id.to_string(), encode(&profile)?],
             )
             .map_err(internal)?;
+            Ok(profile)
+        })
+    }
+
+    pub fn note_native_mcp_verification(&self, id: Uuid) -> Result<NativeProfile> {
+        self.transaction(|tx| {
+            let mut profile = profile_in(tx, id)?;
+            if profile.detached {
+                return Err(denied());
+            }
+            profile.mcp_verified_at = Some(now());
+            write_profile(tx, &profile)?;
             Ok(profile)
         })
     }
@@ -632,19 +730,80 @@ impl Store {
     ) -> Result<NativeProfile> {
         self.transaction(|tx| {
             let mut profile = profile_in(tx, id)?;
-            for cross in [false, true] {
-                if profile.scope.permits(cross) && !scope.permits(cross) {
-                    tx.execute(
-                        "UPDATE native_delegations SET revoked=1,nonce=NULL,permitted=0 WHERE sender=?1 AND profile_id=?2
-                         AND generation=?3 AND (executor<>sender)=?4",
-                        params![node.to_string(),id.to_string(),generation(&profile,cross),cross],
-                    ).map_err(internal)?;
-                    if cross { profile.cross_generation += 1; } else { profile.local_generation += 1; }
-                }
+            if profile.detached {
+                return Err(denied());
             }
-            profile.scope = scope;
-            profile.discoverable = discoverable;
-            tx.execute("UPDATE native_profiles SET profile_json=?2 WHERE profile_id=?1",params![id.to_string(),encode(&profile)?]).map_err(internal)?;
+            change_scope(tx, node, &mut profile, scope, discoverable)?;
+            write_profile(tx, &profile)?;
+            Ok(profile)
+        })
+    }
+
+    pub fn reactivate_native_profile(&self, id: Uuid, digest: &str) -> Result<NativeProfile> {
+        self.transaction(|tx| {
+            let mut profile = profile_in(tx, id)?;
+            if profile.detached {
+                profile.detached = false;
+                profile.registered_at = None;
+                profile.last_connected_at = None;
+                profile.mcp_verified_at = None;
+                write_profile(tx, &profile)?;
+                tx.execute(
+                    "UPDATE native_profiles SET credential_sha256=?2 WHERE profile_id=?1",
+                    params![id.to_string(), digest],
+                )
+                .map_err(internal)?;
+            }
+            Ok(profile)
+        })
+    }
+
+    pub fn check_native_detach(&self, id: Uuid) -> Result<NativeProfile> {
+        self.read(|c| {
+            let profile = profile_in(c, id)?;
+            if !profile.detached
+                && let Some(agent) = detached_receiver(c, &profile)?
+            {
+                super::ensure_agent_tasks_idle(c, agent)?;
+            }
+            Ok(profile)
+        })
+    }
+
+    pub fn detach_native_profile(&self, node: Uuid, id: Uuid) -> Result<NativeProfile> {
+        self.transaction(|tx| {
+            let mut profile = profile_in(tx, id)?;
+            if profile.detached {
+                return Ok(profile);
+            }
+            if let Some(agent_id) = detached_receiver(tx, &profile)? {
+                super::retire_agent_in(tx, agent_id, false)?;
+                change_receiver(tx, agent_id, false)?;
+                tx.execute(
+                    "INSERT INTO session_marks (session_id, hidden, updated_at)
+                     SELECT session_id, 1, ?2 FROM sessions WHERE agent_id=?1
+                     ON CONFLICT(session_id) DO UPDATE SET hidden=1, updated_at=excluded.updated_at",
+                    params![agent_id.to_string(), now()],
+                )
+                .map_err(internal)?;
+            }
+            change_scope(tx, node, &mut profile, DelegationScope::Denied, false)?;
+            profile.detached = true;
+            profile.detached_at = Some(now());
+            write_profile(tx, &profile)?;
+            tx.execute(
+                "UPDATE native_profiles SET credential_sha256='' WHERE profile_id=?1",
+                [id.to_string()],
+            )
+            .map_err(internal)?;
+            audit_in(
+                tx,
+                Some(node),
+                "native.detach",
+                &id.to_string(),
+                "owner-approved",
+                Uuid::new_v4(),
+            )?;
             Ok(profile)
         })
     }
@@ -654,17 +813,7 @@ impl Store {
     }
 
     pub fn set_native_receiver(&self, agent: Uuid, enabled: bool) -> Result<()> {
-        self.transaction(|tx| {
-            tx.execute(
-                "INSERT OR REPLACE INTO native_receivers VALUES(?1,?2)",
-                params![agent.to_string(), enabled],
-            )
-            .map_err(internal)?;
-            if !enabled {
-                revoke_receiver_in(tx, agent, None, None)?;
-            }
-            Ok(())
-        })
+        self.transaction(|tx| change_receiver(tx, agent, enabled))
     }
 
     pub fn set_native_receiver_grant(
@@ -820,6 +969,26 @@ impl Store {
                 .map_err(internal)?;
             id.map(|value| Uuid::parse_str(&value).map_err(internal))
                 .transpose()
+        })
+    }
+
+    pub fn owns_native_outbound_task(
+        &self,
+        sender: Uuid,
+        task: Uuid,
+        profile: Uuid,
+    ) -> Result<bool> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM outbound_tasks t
+                    JOIN native_delegations d ON d.request_id=t.request_id AND d.executor=t.peer_id
+                    WHERE t.task_id=?1 AND d.sender=?2 AND d.kind='task' AND d.profile_id=?3
+                )",
+                [task.to_string(), sender.to_string(), profile.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(internal)
         })
     }
 

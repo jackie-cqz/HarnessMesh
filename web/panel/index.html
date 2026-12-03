@@ -44,10 +44,17 @@
       <button class="nav-item" data-view="agents"><svg class="icon" aria-hidden="true"><use href="#i-bot"/></svg>Agent 接入</button>
       <button class="nav-item" data-view="nodes"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg>电脑与授权</button>
     </nav>
+    <section id="sidebar-agents" aria-labelledby="sidebar-agents-title" hidden>
+      <h2 id="sidebar-agents-title">电脑与 Agent</h2>
+      <div id="sidebar-agent-list"></div>
+    </section>
     <div class="sidebar-scroll" id="sidebar-directory">
       <section class="side-section"><button class="side-label" type="button" aria-expanded="true" aria-controls="session-pane">会话<svg class="icon xs" aria-hidden="true"><use href="#i-chevron-right"/></svg></button><div id="session-pane"><div id="session-tools" class="session-tools" hidden><label class="session-search"><svg class="icon sm" aria-hidden="true"><use href="#i-search"/></svg><input id="session-search" type="search" placeholder="搜索会话" aria-label="搜索会话" autocomplete="off" spellcheck="false" maxlength="200"></label></div><div id="session-list" class="session-list"></div><div id="session-footer" class="session-footer" hidden><label class="side-toggle"><input id="show-hidden" type="checkbox">显示隐藏的项目和会话</label></div></div></section>
     </div>
-    <div class="sidebar-bottom"><button class="nav-item nav-settings" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-wrench"/></svg>高级设置</button><button id="new-session" hidden class="nav-item legacy-sessions-link" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-square-pen"/></svg>新建旧版会话<span id="nav-sessions" class="nav-count" hidden></span></button><div class="local-scope"><i class="dot"></i>本机控制 · 127.0.0.1</div></div>
+    <div class="sidebar-bottom">
+      <button id="new-session" hidden class="nav-item legacy-sessions-link" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-square-pen"/></svg>新建旧版会话<span id="nav-sessions" class="nav-count" hidden></span></button>
+      <div class="local-scope"><i class="dot"></i>本机控制 · 127.0.0.1</div>
+    </div>
   </aside>
   <main>
     <header class="topbar"><span>工作空间 <span class="slash">/</span> <strong id="breadcrumb">运行与进展</strong></span><div class="topbar-right"><span id="sync-state" role="status">等待连接</span><button id="refresh" class="icon-button" aria-label="刷新数据" title="刷新数据">↻</button><button id="stop-panel" class="icon-button" aria-label="关闭本次面板" title="关闭本次面板">×</button></div></header>
@@ -65,27 +72,34 @@
         <section id="inbox-view" class="view" hidden></section>
         <section id="progress-view" class="view" aria-label="各 Agent 的进展"></section>
         <section id="tasks-view" class="view" hidden><div class="toolbar"><div class="segmented" id="task-filters" aria-label="任务状态"><button data-filter="all" class="selected">全部</button><button data-filter="pending">本机待审批</button><button data-filter="active">进行中</button><button data-filter="acceptance">待验收</button><button data-filter="attention">需关注</button></div><label class="search"><span aria-hidden="true">⌕</span><input id="task-search" type="search" placeholder="搜索任务、项目或 UUID" aria-label="搜索任务"></label></div><p class="list-note">执行成功与工件验收分别记录。发出任务的列表为最近观察缓存，打开详情可实时查询执行端。</p><div class="surface" id="task-list"></div></section>
-        <section id="agents-view" class="view" hidden><div class="toolbar"><div class="segmented" id="agent-filters" role="group" aria-label="Agent 范围"><button class="selected" data-agent-filter="all">全部 Agent</button><button data-agent-filter="active">本机 Agent</button><button data-agent-filter="paired">已配对电脑</button><button data-agent-filter="retired">已退役</button></div><label id="agent-peer" class="setting-pill" hidden><select aria-label="筛选已配对的电脑"></select><svg class="icon xs" aria-hidden="true"><use href="#i-chevron-down"/></svg></label><button class="button" id="new-agent" aria-expanded="false" aria-controls="agent-picker"><svg class="icon sm" aria-hidden="true"><use href="#i-plus"/></svg>添加本机 Agent</button></div><p id="outbound-note" class="mode-note" hidden></p><div id="agent-picker" class="surface agent-picker" role="group" aria-label="选择本机 Agent" hidden></div><p id="agent-connection-note" class="form-note" role="status" hidden></p><div id="agent-list" class="card-grid entity-list"></div></section>
+        <section id="agents-view" class="view" hidden>
+          <div class="toolbar agent-toolbar">
+            <div class="segmented" id="agent-filters" role="group" aria-label="Agent 范围">
+              <button class="selected" data-agent-filter="all">全部 Agent</button>
+              <button data-agent-filter="active"><svg class="icon sm" aria-hidden="true"><use href="#i-monitor"/></svg>本机 Agent</button>
+              <button data-agent-filter="paired">配对电脑</button>
+              <button data-agent-filter="retired">已退役</button>
+            </div>
+            <label id="agent-peer" class="setting-pill" hidden><select aria-label="筛选已配对的电脑"></select><svg class="icon xs" aria-hidden="true"><use href="#i-chevron-down"/></svg></label>
+            <label id="agent-search-box" class="search agent-search" hidden><svg class="icon sm" aria-hidden="true"><use href="#i-search"/></svg><input id="agent-search" type="search" placeholder="搜索 Agent" aria-label="搜索 Agent" autocomplete="off"></label>
+            <button class="button" id="new-agent" aria-haspopup="dialog" aria-controls="agent-picker"><svg class="icon sm" aria-hidden="true"><use href="#i-plus"/></svg>接入 Agent</button>
+          </div>
+          <p id="outbound-note" class="mode-note" hidden></p>
+          <p id="agent-connection-note" class="form-note" role="status" hidden></p>
+          <div id="agent-list">
+            <div id="agent-inspector" class="agent-inspector surface" hidden>
+              <nav id="agent-inspector-list" aria-label="选择 Agent"></nav>
+              <div id="agent-inspector-detail" class="entity-list" role="region" aria-label="Agent 接入详情"></div>
+            </div>
+            <div id="agent-cards" class="card-grid entity-list"></div>
+          </div>
+        </section>
         <section id="nodes-view" class="view" hidden>
           <div id="pairing"></div>
           <section class="paired-computers" aria-labelledby="paired-computers-title">
             <h2 id="paired-computers-title">已配对的电脑</h2>
             <div id="node-list" class="card-grid entity-list"></div>
           </section>
-        </section>
-        <section id="advanced-tools-view" class="view" hidden>
-          <div class="section-heading"><h2>Agent 管理</h2></div>
-          <div class="detail-toolbar">
-            <button class="button secondary" id="open-agent-inventory" hidden>本机接入扫描</button>
-            <button class="button secondary" id="legacy-agent-registration">手动登记 ACP Agent</button>
-            <button class="button secondary" data-view="legacy-agents">模型服务与 Agent 管理</button>
-          </div>
-          <div class="section-heading subheading"><h2>旧版迁移</h2></div>
-          <p class="list-note">查看旧对话、复制草稿，或管理原来的面板任务和工作流。</p>
-          <div class="detail-toolbar">
-            <button class="button secondary" id="open-legacy-sessions" data-view="sessions">旧版会话与草稿</button>
-            <button class="button secondary" data-view="legacy-tasks">旧版委派、任务模板与工作流</button>
-          </div>
         </section>
         <section id="legacy-task-tools-view" class="view" hidden>
           <div class="section-heading"><h2>旧版委派</h2><button id="new-task" type="button" class="button secondary">新建委派任务</button></div>
@@ -100,6 +114,10 @@
   </main>
   <dialog id="task-dialog" class="task-dialog" aria-labelledby="task-dialog-title"><div class="dialog-heading"><div><span class="eyebrow">TASK INSPECTOR</span><h2 id="task-dialog-title">任务详情</h2></div><div class="detail-toolbar"><button id="refresh-task" class="text-button">刷新任务与验收</button><button class="icon-button" data-close="task-dialog" aria-label="关闭任务详情">×</button></div></div><div id="detail-updates" class="alert" hidden><span>检测到新的任务或核验结果，输入内容已保留。</span><button id="apply-detail-updates" class="text-button">更新结果并保留输入</button></div><p id="task-read-error" class="alert" role="status" hidden></p><div id="task-detail"></div><div class="events-heading"><h3>事件流</h3><span id="event-count" class="mono muted">0 events</span></div><div id="event-list" class="event-list"></div><button id="load-events" class="button secondary">加载后续事件</button></dialog>
   <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title"><h2 id="confirm-title"></h2><div id="confirm-description"></div><div class="confirm-actions"><button id="confirm-cancel" class="button secondary">返回</button><button id="confirm-accept" class="button">确认</button></div></dialog>
+  <dialog id="agent-picker" class="compose-dialog agent-picker" aria-labelledby="agent-picker-title">
+    <div class="dialog-heading"><h2 id="agent-picker-title">接入本机 Agent</h2><button type="button" class="icon-button" data-close="agent-picker" aria-label="关闭 Agent 选择">×</button></div>
+    <div id="agent-picker-products" role="group" aria-label="选择本机 Agent"></div>
+  </dialog>
   <dialog id="agent-inventory-dialog" class="compose-dialog service-dialog" aria-labelledby="agent-inventory-title">
     <div class="dialog-heading"><h2 id="agent-inventory-title">本机接入扫描</h2><button class="icon-button" data-close="agent-inventory-dialog" type="button" aria-label="关闭本机接入扫描">×</button></div>
     <section id="native-profiles" class="native-profiles" aria-labelledby="native-profiles-title" hidden>

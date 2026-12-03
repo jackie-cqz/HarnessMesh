@@ -78,6 +78,9 @@ jobs:
       - name: Progress of every agent on this and paired computers, without models
         if: runner.os == 'Linux'
         run: npm run test:progress-panel
+      - name: Independent native Agent profiles and onboarding without models
+        if: runner.os == 'Linux'
+        run: npm run test:guided-onboarding
       # Computers nearby are found over mDNS, which reaches loopback on macOS.
       - name: Install pinned browser regression tools (macOS)
         if: runner.os == 'macOS'

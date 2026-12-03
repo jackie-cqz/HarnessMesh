@@ -448,7 +448,7 @@ try{
  await page.locator('#service-cancel').click();
  stage='session usage on the settings page';
  await openSession(page,'mac-a（本机）','helper','fixture:usage');
- await page.locator('[data-view="settings"]').click();
+ await openPanelAdvanced(page,'settings');
  const usageBox=page.locator('#session-usage-list');
  await usageBox.getByText('$0.0125').first().waitFor({timeout:30000});
  const usageText=await usageBox.innerText();
@@ -497,7 +497,7 @@ try{
  await page.locator('#service-own.not_configured').waitFor({timeout:30000});await settle(page);await page.screenshot({path:join(shots,'service-own-narrow.png')});
  await page.locator('#service-cancel').click();
  await page.setViewportSize({width:390,height:844});
- await page.locator('[data-view="settings"]').click();await usageBox.getByText('$0.0125').first().waitFor({timeout:30000});
+ await openPanelAdvanced(page,'settings');await usageBox.getByText('$0.0125').first().waitFor({timeout:30000});
  assert(!await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),'settings page overflows a phone-sized window');
  await usageBox.scrollIntoViewIfNeeded();await settle(page);await page.screenshot({path:join(shots,'session-usage-phone.png')});
  assert(problems.length===0,`browser errors: ${problems.join(' | ')}`);

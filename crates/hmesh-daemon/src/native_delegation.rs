@@ -79,6 +79,9 @@ pub(super) fn caller(
     let expected = hex::decode(expected).map_err(internal)?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     hmac::verify(&key, id.as_bytes(), &expected).map_err(|_| unauthorized())?;
+    if s.store.native_profile(id)?.detached {
+        return Err(unauthorized());
+    }
     Ok(Some(id))
 }
 
@@ -213,7 +216,9 @@ async fn profiles(
     for profile in s.store.native_profiles()? {
         let mut value = json!(profile);
         value["usage_scope"] = json!(s.store.native_usage_scope(profile.profile_id)?);
-        value["connection_state"] = json!(if online.contains(&profile.profile_id) {
+        value["connection_state"] = json!(if profile.detached {
+            "detached"
+        } else if online.contains(&profile.profile_id) {
             "online"
         } else if profile.registered_at.is_some() {
             "disconnected"
@@ -294,10 +299,13 @@ pub(super) fn provision(
         label,
         registered_at: None,
         last_connected_at: None,
+        mcp_verified_at: None,
         discoverable: false,
         scope: DelegationScope::Denied,
         local_generation: 0,
         cross_generation: 0,
+        detached: false,
+        detached_at: None,
     };
     let (secret, digest, path) = profile_credential(s, profile.profile_id)?;
     hmesh_security::write_private_new(&path, secret.as_bytes()).map_err(internal)?;
@@ -321,6 +329,20 @@ fn profile_credential(
     Ok((secret, digest, dir.join(id.to_string())))
 }
 
+pub(super) fn reactivate_profile(
+    s: &AppState,
+    profile: NativeProfile,
+) -> std::result::Result<NativeProfile, ApiError> {
+    if !profile.detached {
+        return Ok(profile);
+    }
+    let (secret, digest, path) = profile_credential(s, profile.profile_id)?;
+    atomic_write(&path, secret.as_bytes()).map_err(internal)?;
+    s.store
+        .reactivate_native_profile(profile.profile_id, &digest)
+        .map_err(Into::into)
+}
+
 async fn rotate_profile(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
@@ -335,7 +357,12 @@ async fn rotate_profile(
             "a local Agent configuration change is already in progress",
         )
     })?;
-    s.store.native_profile(id)?;
+    if s.store.native_profile(id)?.detached {
+        return Err(MeshError::input(
+            "reconnect the detached profile before rotating its credential",
+        )
+        .into());
+    }
     let (secret, digest, path) = profile_credential(&s, id)?;
     atomic_write(&path, secret.as_bytes()).map_err(internal)?;
     let profile = s.store.replace_native_profile_credential(id, &digest)?;
@@ -393,6 +420,8 @@ struct ConnectionUpdate {
     connection_id: Option<Uuid>,
     #[serde(default)]
     disconnected: bool,
+    #[serde(default)]
+    verification_only: bool,
 }
 
 async fn connect(
@@ -402,6 +431,9 @@ async fn connect(
     Json(update): Json<ConnectionUpdate>,
 ) -> ApiResult<Value> {
     let profile = caller(&s, &h, &c)?.ok_or_else(unauthorized)?;
+    if update.verification_only {
+        return Ok(Json(json!({"connection_leases": false})));
+    }
     let Some(id) = update.connection_id else {
         return Ok(Json(json!(s.store.note_native_connection(profile)?)));
     };
@@ -562,7 +594,7 @@ async fn receiver_settings(
     let (card, config) = s.store.agent(id)?;
     let local = s.card().node_id;
     let mut sources = vec![
-        json!({"node_id":local,"cards":s.store.native_profiles()?.into_iter().filter(|p| p.registered_at.is_some()).map(|p| json!({"profile_id":p.profile_id,"label":p.label})).collect::<Vec<_>>()}),
+        json!({"node_id":local,"cards":s.store.native_profiles()?.into_iter().filter(|p| !p.detached && p.registered_at.is_some()).map(|p| json!({"profile_id":p.profile_id,"label":p.label})).collect::<Vec<_>>()}),
     ];
     for peer in s
         .store
@@ -715,6 +747,7 @@ pub(super) fn cards(s: &AppState, peer: Uuid) -> Result<Vec<PresenceCard>> {
     Ok(s.store
         .native_profiles()?
         .into_iter()
+        .filter(|profile| !profile.detached)
         .filter_map(|profile| {
             let agent = profile.receiver_agent_id.unwrap_or(profile.profile_id);
             Some(PresenceCard {
@@ -778,7 +811,7 @@ struct Reply {
     waiting: Vec<StartCheck>,
 }
 
-fn reap(s: &AppState) -> Result<()> {
+pub(super) fn reap(s: &AppState) -> Result<()> {
     s.store.reap_native_tasks()?;
     sessions::reap_shared_pending(s);
     sessions::reap_native_pending(s);
@@ -1308,6 +1341,27 @@ mod tests {
                 }],
             )
             .unwrap();
+        a_store
+            .append_event(
+                local_receipt.task_id,
+                "result",
+                json!({"text":"Scoped result", "truncated":false}),
+            )
+            .unwrap();
+        assert_ne!(local_receipt.task_id, local.request_id);
+        let result_path = format!("/local/tasks/{}/result", local_receipt.task_id);
+        assert_eq!(
+            profile.get::<Value>(&result_path).await.unwrap()["final_text"],
+            "Scoped result"
+        );
+        assert_eq!(
+            second_profile
+                .get::<Value>(&result_path)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::TaskUnknown
+        );
         let delivery_path = format!("/local/requests/{}/artifacts", local.request_id);
         assert_eq!(
             profile.get::<Value>(&delivery_path).await.unwrap_err().code,

@@ -36,10 +36,16 @@ pub struct NativeProfile {
     pub label: String,
     pub registered_at: Option<i64>,
     pub last_connected_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_verified_at: Option<i64>,
     pub discoverable: bool,
     pub scope: DelegationScope,
     pub local_generation: i64,
     pub cross_generation: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

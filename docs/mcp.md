@@ -37,7 +37,7 @@ hmesh setup --full            # 完整安装：登记本机 Agent，可按项目
 
 Daemon 启动时载入之前的清单和配置档。用 `hmesh agent inventory` 查看上次结果，或用 `hmesh agent scan` 主动检查产品命令、当前用户配置中的 MCP 入口和 ACP 握手。Pi、DSH、OpenCode、Claude Code 和 Codex 会显示用户配置指向本节点、其他节点、停用或无法确认等状态。已配置的客户端仍需在其原生界面中载入该配置。扫描不读取或显示 Key，不启动模型请求。
 
-在允许接单的节点，MCP 指向本机、ACP 握手成功且有执行目录时，新 Agent 可登记为仅本机使用。默认查找节点目录内已有的 `project`，也可用 `hmesh agent scan --project <绝对路径>` 指定自动登记的新 Agent 所用目录。旧记录无法唯一匹配时，用 `hmesh agent bind-profile <配置档 ID> <Agent ID>` 确认绑定。重扫保留已有执行配置与授权，也会保留停用和退役状态。 [控制台入口](local-panel.md#本机接入扫描)
+在允许接单的节点，MCP 指向本机、ACP 握手成功且有执行目录时，新 Agent 可登记为仅本机使用。默认查找节点目录内已有的 `project`，也可用 `hmesh agent scan --project <绝对路径>` 指定自动登记的新 Agent 所用目录。旧记录无法唯一匹配时，用 `hmesh agent bind-profile <配置档 ID> <Agent ID>` 确认绑定。重扫保留已有执行配置与授权，也会保留停用和退役状态。 [控制台入口](local-panel.md#接入本机-agent)
 
 实际连接的原生配置档可以沿用同一身份登记 ACP。升级前已有的 MCP 和 ACP 记录可以保留各自 ID，并从原生配置档关联到原接单 Agent。开启接单会复检选定的 ACP 入口和项目目录，已有受管运行验证依然有效，除非执行配置已变化。
 

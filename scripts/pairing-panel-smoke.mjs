@@ -251,7 +251,19 @@ try{
   await page.screenshot({path:join(root,`trust-subnet-only-${options.colorScheme||'narrow'}.png`)});
   await page.close();
  }
+ stage='unpair-from-device-card';
+ const peerCard=pb.locator('.paired-card').filter({has:pb.getByRole('heading',{name:'pair-asks',exact:true})});
+ const unpair=peerCard.getByRole('button',{name:'解除配对',exact:true});
+ await unpair.click();
+ await pb.getByRole('heading',{name:'解除与 pair-asks 的配对？',exact:true}).waitFor();
+ await pb.locator('#confirm-cancel').click();
+ assert(trusted(b.mesh).includes(a.card.node_id)&&await peerCard.isVisible(),'Cancelling changed the pairing');
+ await unpair.click();
+ await pb.locator('#confirm-accept').click();
+ await peerCard.waitFor({state:'detached'});
+ assert(b.mesh.call(['peers','list']).some(peer=>peer.card.node_id===a.card.node_id&&peer.status==='revoked'),'Revoked peer history was lost');
+ assert(!b.mesh.call(['peers','agent-grants',a.card.node_id]).length&&!sees(a.mesh,'approves-agent'),'Unpairing left the Agent accessible');
  assert(!errors.length,'Browser errors: '+errors.join(' | '));
- console.log(JSON.stringify({passed:true,artifacts:root,model_calls:0,scope:'isolated mTLS nodes and headless browser',checks:['pairing-code-matches-cli','bad-code-explained','check-code-is-fingerprint-tail','no-trust-before-approval','request-counted-in-inbox','no-overflow','wrong-check-rejected','asking-side-finishes-itself','trusted-both-ways','agents-private-until-scoped-grant','no-internal-fields','direct-pairing-window','mcp-only-pairs-outbound','peer-address-shown','peer-address-refused-explained','peer-address-saved-to-daemon','peer-address-no-overflow','peer-address-cleared','peer-access-per-paired-computer','peer-access-survives-reload','mcp-only-peer-access-editable','network-untrusted-said','network-notice-no-overflow','network-trusted-from-panel','network-subnet-only-said-before','network-subnet-only-said-after','network-subnet-only-no-overflow']}));
+ console.log(JSON.stringify({passed:true,artifacts:root,model_calls:0,scope:'isolated mTLS nodes and headless browser',checks:['pairing-code-matches-cli','bad-code-explained','check-code-is-fingerprint-tail','no-trust-before-approval','request-counted-in-inbox','no-overflow','wrong-check-rejected','asking-side-finishes-itself','trusted-both-ways','agents-private-until-scoped-grant','no-internal-fields','direct-pairing-window','mcp-only-pairs-outbound','peer-address-shown','peer-address-refused-explained','peer-address-saved-to-daemon','peer-address-no-overflow','peer-address-cleared','peer-access-per-paired-computer','peer-access-survives-reload','mcp-only-peer-access-editable','network-untrusted-said','network-notice-no-overflow','network-trusted-from-panel','network-subnet-only-said-before','network-subnet-only-said-after','network-subnet-only-no-overflow','unpair-confirms-revokes-and-hides']}));
 }catch(e){console.error(stage+': '+e.message+' diagnostics='+root);process.exitCode=1;}
 finally{await browser?.close();for(const p of owned.reverse()){if(p.exitCode===null){p.kill();await Promise.race([once(p,'exit'),new Promise(r=>setTimeout(r,3000))]);}}}

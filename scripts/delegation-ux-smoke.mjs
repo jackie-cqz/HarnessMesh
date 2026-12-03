@@ -144,7 +144,7 @@ try {
   const runtime = await panelApi(page, '/runtime');
   assert(runtime.mode === 'full' && runtime.capabilities.task_workflow && runtime.capabilities.task_preflight && runtime.capabilities.development_workflows, 'Current daemon capabilities were not detected');
   assert(runtime.cli_version && Number.isInteger(runtime.cli_schema_version) && runtime.daemon.running, 'Runtime version information missing');
-  await page.locator('[data-view="settings"]').click();
+  await openPanelAdvanced(page,'settings');
   await page.locator('#runtime-summary').filter({ hasText: runtime.cli_version }).waitFor();
   pass(stage);
 
@@ -345,7 +345,7 @@ try {
   assert(await legacy.locator('#new-task').isDisabled() || await legacy.locator('#new-task').isHidden(), 'Legacy read-only mode exposed task creation');
   await openPanelTaskHistory(legacy);
   assert(await legacy.locator('#development-view').isHidden() && await legacy.locator('#create-pipeline').isHidden(), 'Legacy mode exposed unsupported development actions');
-  await legacy.locator('[data-view="settings"]').click();
+  await openPanelAdvanced(legacy,'settings');
   assert(await legacy.locator('#operations-view').isHidden() && await legacy.locator('#services-view').isVisible(), 'Legacy settings showed unsupported diagnostics or lost services');
   assert(await legacy.locator('#stop-panel').isEnabled(), 'Read-only mode disabled closing the owned panel');
   await legacy.setViewportSize({ width: 390, height: 844 });

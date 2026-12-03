@@ -3,7 +3,9 @@
 // row per piece of work (a "thread"), grouped by computer, then project.
 // What an agent reported is its own text: shown as text only, its links only
 // when they are plain web links.
-const progressState={board:null,error:null,loading:false,lastRefresh:0,filter:'all',focus:null};
+const progressState={board:null,error:null,loading:false,lastRefresh:0,filter:'all',focus:null,agent:null,sessionAgents:new Map()};
+const agentSidebar={collapsed:new Set(),entries:new Map(),signature:''};
+const sidebarNodeStatus={local:'本机',online:'在线',unreachable:'不可达',one_way:'仅发起',unknown:'等待同步'};
 const progressStates={working:['进行中','live'],waiting:['等你','warn'],blocked:['卡住','bad'],done:['完成','good'],closed:['已关闭','muted']};
 const progressFilters={all:'全部',attention:'需要你',working:'进行中',done:'已完成',closed:'已关闭'};
 // A report thread still "working" after this long has likely stopped.
@@ -13,6 +15,143 @@ const PROGRESS_INBOX_SECONDS=24*3600;
 
 function progressAvailable(){return state.runtime?.capabilities?.progress===true;}
 function recentRequestsAvailable(){return state.runtime?.daemon?.api_features?.includes('recent-requests-v1')===true;}
+function nativeReportProfile(thread){
+ return /^report:(?:native|observation):([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?=:|$)/i.exec(thread.thread_id)?.[1];
+}
+function openReportSource(thread){
+ return JSON.stringify([thread.client||'',thread.agent]);
+}
+function visibleAgentReport(thread,local){
+ return thread.source==='report'&&(local||!!thread.client||thread.title!=='共享进展');
+}
+function sidebarComputers(){
+ const local=data('node',{}).node;
+ if(!local)return [];
+ const board=progressState.board;
+ const peers=new Map((board?.peers||[]).map(peer=>[peer.node_id,peer.status]));
+ const directory=new Map(conv.nodes.map(node=>[node.node_id,node]));
+ const computers=[
+  {card:local,status:'local'},
+  ...data('peers').filter(peer=>peer.status==='trusted').map(({card,node_connectivity})=>{
+   const peerStatus=peers.get(card.node_id),remote=directory.get(card.node_id);
+   const status=node_connectivity==='outbound_only'||peerStatus==='one_way'?'one_way':
+    remote?.reachable||(!progressState.error&&peerStatus==='ok')?'online':
+    remote||peerStatus==='unreachable'?'unreachable':'unknown';
+   return {card,status};
+  })
+ ];
+ const reports=new Map();
+ for(const thread of board?.threads||[]){
+  if(!visibleAgentReport(thread,thread.node_id===local.node_id))continue;
+  if(!reports.has(thread.node_id))reports.set(thread.node_id,[]);
+  reports.get(thread.node_id).push(thread);
+ }
+ return computers.map(({card,status})=>{
+  const nodeId=card.node_id,node=directory.get(nodeId),isLocal=status==='local';
+  const managed=new Map((isLocal?data('agents'):node?.reachable?node.agents:[]).map(agent=>[agent.agent_id,agent]));
+  const entries=new Map();
+  const add=(id,entry)=>entries.set(id,{...entry,key:JSON.stringify([nodeId,id]),nodeId,nodeName:card.display_name,local:isLocal});
+  if(isLocal&&guidedOnboardingAvailable())for(const profile of guidedProfiles){
+   const receiver=managed.get(profile.receiver_agent_id||profile.profile_id);
+   if(profile.detached){if(receiver)managed.delete(receiver.agent_id);continue;}
+   if(!profile.registered_at&&!profile.mcp_verified_at&&!receiver)continue;
+   const name=profile.label===profile.harness?productName(profile.harness):profile.label;
+   add(profile.profile_id,{name:name||receiver?.name||productName(profile.harness),kind:profile.harness,agentId:receiver?.agent_id,profileId:profile.profile_id});
+   if(receiver)managed.delete(receiver.agent_id);
+  }
+  for(const [id,agent] of managed)add(id,{name:agent.name,kind:agentProduct(node,id,agent.harness).kind,agentId:id});
+  if(isLocal||(!progressState.error&&peers.get(nodeId)==='ok')){
+   for(const thread of reports.get(nodeId)||[]){
+    const profileId=nativeReportProfile(thread);
+    const reportSource=profileId?null:openReportSource(thread),id=profileId||reportSource;
+    const existing=entries.get(id);
+    if(profileId&&isLocal&&guidedOnboardingAvailable()&&!existing)continue;
+    if(!existing)add(id,{name:thread.agent,kind:thread.client,profileId,reportSource});
+    else if(profileId&&!existing.profileId)existing.profileId=profileId;
+   }
+  }
+  return {id:nodeId,name:card.display_name,status,agents:[...entries.values()].sort((a,b)=>a.name.localeCompare(b.name))};
+ });
+}
+function renderAgentSidebar(){
+ const section=$('#sidebar-agents'),list=$('#sidebar-agent-list');
+ const computers=$('#app').hidden?[]:sidebarComputers();
+ section.hidden=!computers.length;
+ agentSidebar.entries=new Map(computers.flatMap(node=>node.agents.map(agent=>[agent.key,agent])));
+ const selected=state.view==='progress'?progressState.agent:null;
+ const signature=JSON.stringify([computers,selected]);
+ if(signature===agentSidebar.signature)return;
+ agentSidebar.signature=signature;
+ const focused=document.activeElement?.dataset.sidebarKey;
+ list.replaceChildren(...computers.map(node=>{
+  const details=el('details','sidebar-computer');
+  details.open=!agentSidebar.collapsed.has(node.id);
+  details.addEventListener('toggle',()=>{
+   if(!details.isConnected)return;
+   if(details.open)agentSidebar.collapsed.delete(node.id);
+   else agentSidebar.collapsed.add(node.id);
+  });
+  const summary=el('summary','sidebar-computer-label'),status=el('span','sidebar-peer-status',sidebarNodeStatus[node.status]);
+  summary.dataset.sidebarKey=node.id;summary.dataset.node=node.id;status.dataset.status=node.status;
+  const name=el('span','sidebar-entry-label',node.name);name.title=node.name;
+  summary.append(icon('chevron-right','xs'),icon('monitor','sm'),name,status);
+  const agents=el('div','sidebar-agent-children');
+  for(const agent of node.agents){
+   const row=button('','sidebar-agent',()=>{
+    progressState.agent=agent.key;progressState.focus=null;showView('progress');
+   });
+   row.dataset.sidebarKey=agent.key;
+   if(agent.profileId)row.dataset.profileId=agent.profileId;
+   if(selected===agent.key)row.setAttribute('aria-current','true');
+   const label=el('span','sidebar-entry-label',agent.name);label.title=agent.name;
+   row.append(productIcon(agent.kind),label);agents.append(row);
+  }
+  if(!node.agents.length)agents.append(el('div','sidebar-agent-empty',node.status==='unreachable'?'暂时无法读取':'没有可见 Agent'));
+  details.append(summary,agents);return details;
+ }));
+ if(focused)[...list.querySelectorAll('[data-sidebar-key]')].find(node=>node.dataset.sidebarKey===focused)?.focus({preventScroll:true});
+}
+function showAllProgress(){
+ progressState.agent=null;showView('progress');
+}
+function reportsForAgent(board,agent){
+ const reports=[];
+ for(const thread of board?.threads||[]){
+  if(thread.node_id!==agent.nodeId||thread.stale)continue;
+  if(thread.source==='session'){
+   const report=thread.reported;
+   if(agent.local&&agent.agentId&&report&&progressState.sessionAgents.get(thread.session_id)===agent.agentId){
+    reports.push({...thread,source:'report',state:report.state,summary:report.summary,updated_at:report.at,reported:null});
+   }
+  }else if(visibleAgentReport(thread,agent.local)){
+   const profileId=nativeReportProfile(thread);
+   if(profileId?profileId===agent.profileId:openReportSource(thread)===agent.reportSource)reports.push(thread);
+  }
+ }
+ return reports.sort((a,b)=>b.updated_at-a.updated_at);
+}
+function renderAgentReports(box,refresh){
+ const agent=agentSidebar.entries.get(progressState.agent);
+ const toolbar=el('div','progress-toolbar agent-report-toolbar');
+ toolbar.append(button('返回全部进展','button secondary',showAllProgress),refresh);
+ const reports=el('section','agent-reports');reports.setAttribute('aria-label','Agent 上报');
+ const header=el('header','agent-report-heading');
+ const labels=el('div');labels.append(el('h2','',agent?.name||'Agent 上报'));
+ if(agent)labels.append(el('p','form-note',agent.nodeName+' · 上报进展'));
+ header.append(productIcon(agent?.kind),labels);reports.append(header);
+ const board=progressState.board;
+ const peerStatus=(board?.peers||[]).find(peer=>peer.node_id===agent?.nodeId)?.status;
+ const threads=agent&&(agent.local||peerStatus==='ok')?reportsForAgent(board,agent):[];
+ if(threads.length){
+  const rows=el('div','progress-list'),now=Date.now()/1000;
+  rows.append(...threads.map(thread=>progressRow(thread,board.node_id,now)));reports.append(rows);
+ }else{
+  const message=progressState.loading?'正在读取上报':!agent?'这个 Agent 当前不可见':
+   progressState.error||(!agent.local&&peerStatus!=='ok')?'暂时读不到这台电脑的上报':'暂无可查看的上报';
+  reports.append(empty(message,''));
+ }
+ box.replaceChildren(toolbar,reports);
+}
 function progressNeedsYou(t){
  const local=progressState.board?.node_id;
  return !t.stale&&(!local||t.node_id===local)&&t.state!=='closed'&&(['waiting','blocked'].includes(t.state)||['waiting','blocked'].includes(t.reported?.state));
@@ -167,6 +306,7 @@ function renderProgress(){
   toolbar.append(el('span'),actions);
   box.replaceChildren(toolbar,empty(state.runtime?'这台电脑的 HarnessMesh 还没有进展功能':'正在读取运行状态','更新并重启 daemon 后，这里会列出每个 Agent 在做什么。'));return;
  }
+ if(progressState.agent){renderAgentReports(box,refresh);return;}
  actions.append(refresh);
  const board=progressState.board;
  if(!board){
@@ -220,13 +360,21 @@ async function refreshProgress(force=false){
   }));
   progressState.board={...board,threads:[...board.threads.map(thread=>({...thread,observed_at:board.observed_at})),...stale]};
   progressState.error=null;
+  progressState.sessionAgents.clear();
+  const agent=agentSidebar.entries.get(progressState.agent);
+  if(agent?.local&&agent.agentId&&board.threads.some(thread=>thread.node_id===board.node_id&&thread.reported)){
+   try{
+    const sessions=unwrap((await api('/sessions/summary')).sessions);
+    progressState.sessionAgents=new Map((sessions.sessions||[]).map(session=>[session.session_id,session.agent_id]));
+   }catch{/* Native profile reports remain available if managed sessions cannot be read. */}
+  }
  }
  catch(error){
   progressState.error=error.code||'PROGRESS_UNAVAILABLE';
   const board=progressState.board;
   if(board)progressState.board={...board,threads:board.threads.filter(t=>t.node_id===board.node_id),omitted:0};
  }
- finally{progressState.loading=false;renderProgress();if(typeof renderInbox==='function')renderInbox();}
+ finally{progressState.loading=false;renderAgentSidebar();renderProgress();if(typeof renderInbox==='function')renderInbox();}
 }
 // Reports that wait for someone or cannot go on, for 工作待办. A session's
 // own thread is left out there: the session itself is listed already.
@@ -234,7 +382,7 @@ function progressInboxThreads(now=Date.now()/1000){
  const board=progressState.board;if(!board)return [];
  return (board.threads||[]).filter(t=>t.source==='report'&&['waiting','blocked'].includes(t.state)&&now-(t.updated_at||0)<=PROGRESS_INBOX_SECONDS);
 }
-function progressShow(thread){progressState.focus={thread:thread.thread_id,node:thread.node_id,until:Date.now()+6000,scrolled:false};progressState.filter='all';showView('progress');}
+function progressShow(thread){progressState.focus={thread:thread.thread_id,node:thread.node_id,until:Date.now()+6000,scrolled:false};progressState.filter='all';showAllProgress();}
 if(typeof window!=='undefined')setInterval(()=>{if(!document.hidden&&!state.stopped&&state.view==='progress')refreshProgress();},10000);
 
 const recentRequestKind={task:'任务',session:'会话轮次'};
