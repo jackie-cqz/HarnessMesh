@@ -202,7 +202,10 @@ try {
   }));
   assert(outcomes.filter(status=>status===0).length===1,'Concurrent confirmations from two running nodes did not select exactly one target');
   const connectedPi=JSON.parse(readFileSync(piFile,'utf8').slice(1)).mcpServers;
-  assert(connectedPi.harnessmesh.args[2]===proposals[outcomes.indexOf(0)][0].nodeDir&&connectedPi.existing.env.KEY==='fixture-secret','Concurrent installation overwrote the winning target or an existing server');
+  const winningNode=proposals[outcomes.indexOf(0)][0];
+  const configuredNode=new Mesh(binary,connectedPi.harnessmesh.args[2]);
+  assert(configuredNode.call(['node','show']).node_id===winningNode.call(['node','show']).node_id&&
+    connectedPi.existing.env.KEY==='fixture-secret','Concurrent installation overwrote the winning target or an existing server');
   console.log(JSON.stringify({passed:true,checks:['no-startup-scan','native-connection-registration','native-configured-target','invalid-config','configuration-secrets-omitted','private-registration','stable-rescan','owner-grants','explicit-binding','lifecycle-preserved-after-restart','outbound-only-preserved','native-install-pi-dsh-opencode-codex-claude','shared-native-acp-identity','initiator-upgrade-preserves-id-and-permissions','stale-native-preview','preserved-configuration','no-override-other-node','idempotent-native-retry','concurrent-native-confirmations'],real_model_calls:0}));
 } finally {
   for (const child of nodes.reverse()) {
