@@ -512,17 +512,22 @@ fn list_sessions(params: &Value) -> Value {
     }
     result
 }
-fn save(id: &str, session: &Session) {
-    let _ = std::fs::create_dir_all(state_dir());
+fn save(id: &str, session: &Session) -> anyhow::Result<()> {
+    let dir = state_dir();
+    std::fs::create_dir_all(&dir)?;
     let history: Vec<Value> = session
         .history
         .iter()
         .map(|(role, text)| json!([role, text]))
         .collect();
-    let _ = std::fs::write(
-        state_dir().join(format!("{id}.json")),
-        json!({"cwd":session.cwd,"history":history}).to_string(),
-    );
+    // The daemon can stop the fixture as soon as a prompt returns an error.
+    // Keep the previous session readable if a write is interrupted.
+    hmesh_security::atomic_write(
+        &dir.join(format!("{id}.json")),
+        json!({"cwd":session.cwd,"history":history})
+            .to_string()
+            .as_bytes(),
+    )
 }
 fn restore(id: &str) -> Option<Vec<(String, String)>> {
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -840,7 +845,7 @@ fn run_acp() -> anyhow::Result<()> {
                 say(&session, &text);
                 if let Some(s) = sessions.get_mut(&session) {
                     s.history.push(("agent".into(), text));
-                    save(&session, s);
+                    save(&session, s)?;
                 }
                 end_turn(&id);
                 continue;
@@ -878,7 +883,7 @@ fn run_acp() -> anyhow::Result<()> {
                 say(&pending.session, text);
                 if let Some(s) = sessions.get_mut(&pending.session) {
                     s.history.push(("agent".into(), text.into()));
-                    save(&pending.session, s);
+                    save(&pending.session, s)?;
                 }
                 end_turn(&pending.prompt_id);
             }
@@ -972,7 +977,7 @@ fn run_acp() -> anyhow::Result<()> {
                     history: vec![],
                     settings: Settings::default(),
                 };
-                save(&session_id, &session);
+                save(&session_id, &session)?;
                 let options = session.settings.options();
                 sessions.insert(session_id.clone(), session);
                 if let Some(delay) = flag("--commands-delay-ms").and_then(|v| v.parse::<u64>().ok())
@@ -1134,7 +1139,7 @@ fn run_acp() -> anyhow::Result<()> {
                         let process = std::env::current_dir().unwrap_or_default();
                         let text = format!("cwd={} process={}", cwd.display(), process.display());
                         reply(session, &text);
-                        save(&session_id, session);
+                        save(&session_id, session)?;
                         end_turn(&id);
                     }
                     "fixture:session-env" => {
@@ -1143,7 +1148,7 @@ fn run_acp() -> anyhow::Result<()> {
                             std::env::var("HMESH_SESSION_ID").unwrap_or_default()
                         );
                         reply(session, &text);
-                        save(&session_id, session);
+                        save(&session_id, session)?;
                         end_turn(&id);
                     }
                     "fixture:create" => {
@@ -1667,7 +1672,7 @@ fn run_acp() -> anyhow::Result<()> {
                     }
                 }
                 if let Some(session) = sessions.get(&session_id) {
-                    save(&session_id, session);
+                    save(&session_id, session)?;
                 }
             }
             _ if !id.is_null() => fail(
