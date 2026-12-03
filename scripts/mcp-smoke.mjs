@@ -805,7 +805,18 @@ try {
   const toFinish = { ...toCancel, request_id: randomUUID() };
   const deferredTurn = await waitForDirectory(toFinish);
   worker.mesh.call(['task', 'cancel', taskHolding.request_id]);
-  assert((await finished(worker, taskHolding.request_id)).status === 'CANCELLED', 'The fixture task did not stop');
+  const stoppedTask = await finished(worker, taskHolding.request_id);
+  if (stoppedTask.status === 'UNKNOWN' && process.platform !== 'win32') {
+    const lease = worker.mesh.call(['workspace', 'leases']).find(value => value.task_id === stoppedTask.task_id);
+    assert(lease?.needs_review && lease.attempt_id === stoppedTask.last_attempt_id, 'Unconfirmed teardown did not hold the original workspace for review');
+    // The daemon still checks the process group before accepting owner review.
+    const release = ['workspace', 'release', stoppedTask.task_id, '--attempt', lease.attempt_id, '--confirm-stopped'];
+    await until(() => {
+      try { return worker.mesh.call(release).released; } catch { return false; }
+    }, 15, 'The cancelled fixture process group did not stop');
+  } else {
+    assert(stoppedTask.status === 'CANCELLED', `The fixture task did not stop (${stoppedTask.status})`);
+  }
   orphanedFixturePid = undefined;
   const settledTurn = (await mcp.tool('mesh_wait', { request_id: toFinish.request_id, wait_seconds: 20 })).structuredContent;
   assert(settledTurn.status === 'completed' && settledTurn.turn_id === deferredTurn.turn_id && settledTurn.final_text, 'Queued session did not complete on the original turn');

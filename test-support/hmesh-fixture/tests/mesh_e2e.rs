@@ -1016,7 +1016,7 @@ async fn a_session_survives_a_daemon_restart_and_turns_can_be_cancelled() {
     let _: SessionRecord = owner
         .post(
             &format!("/local/sessions/{}/prompt", session.session_id),
-            &json!({"message":"fixture:wait"}),
+            &json!({"message":"fixture:wait-after-output"}),
         )
         .await
         .unwrap();
@@ -1028,6 +1028,14 @@ async fn a_session_survives_a_daemon_restart_and_turns_can_be_cancelled() {
         .await
         .unwrap_err();
     assert_eq!(busy.code, ErrorCode::TaskConflict);
+    until(&owner, session.session_id, |s, events| {
+        s.status.is_busy()
+            && events.iter().any(|event| {
+                event.kind == "agent_message_chunk"
+                    && event.payload["text"] == "partial reply before interruption"
+            })
+    })
+    .await;
     let _ = post(
         &owner,
         &format!("/local/sessions/{}/cancel", session.session_id),
