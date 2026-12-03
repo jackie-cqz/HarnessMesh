@@ -116,14 +116,18 @@ impl Fixture {
         (sender, job)
     }
     async fn terminal(&self, id: Uuid) -> TaskRecord {
+        let mut task = self.store.task(id).expect("task");
         for _ in 0..160 {
-            let task = self.store.task(id).expect("task");
             if task.status.is_terminal() {
                 return task;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+            task = self.store.task(id).expect("task");
         }
-        panic!("fixture task did not reach a terminal state");
+        panic!(
+            "fixture task {id} did not finish: {:?}, {:?}",
+            task.status, task.error
+        );
     }
 }
 #[tokio::test]
@@ -456,7 +460,7 @@ async fn deterministic_artifact_verification_is_separate_from_harness_success() 
 }
 
 #[tokio::test]
-async fn cancellation_reclaims_owned_child_processes_and_timeout_is_not_success() {
+async fn cancellation_reclaims_owned_child_processes() {
     let f = Fixture::new();
     let task = f.submit("fixture:child", 5);
     let (stop, job) = f.executor();
@@ -484,8 +488,38 @@ async fn cancellation_reclaims_owned_child_processes_and_timeout_is_not_success(
         before,
         std::fs::read(&heartbeat).expect("stopped heartbeat")
     );
+    let lease = f.store.workspace_lease(task.task_id).unwrap();
+    if terminal.status == TaskStatus::Unknown {
+        assert!(
+            lease
+                .expect("unconfirmed workspace must be held")
+                .needs_review
+        );
+    } else {
+        assert!(
+            lease.is_none(),
+            "confirmed cleanup must release the workspace"
+        );
+    }
+    stop.send(true).expect("stop");
+    job.await.expect("job");
+}
+
+#[tokio::test]
+async fn managed_run_deadline_is_not_success() {
+    // The cancellation fixture can require owner review of its workspace.
+    // Exercise the deadline with a separate, available workspace.
+    let f = Fixture::new();
     let timeout = f.submit("fixture:wait", 1);
-    assert_eq!(f.terminal(timeout.task_id).await.status, TaskStatus::Failed);
+    let (stop, job) = f.executor();
+    let task = f.terminal(timeout.task_id).await;
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert!(
+        task.error
+            .expect("deadline error")
+            .message
+            .contains("deadline")
+    );
     stop.send(true).expect("stop");
     job.await.expect("job");
 }
