@@ -4105,6 +4105,8 @@ async fn paired_computers_see_only_authorized_progress_and_strangers_do_not() {
     })
     .await;
     assert!(finished.detail.files.is_empty());
+    // The progress report can arrive while the executor is still closing the turn.
+    turn_done(&owner_b, on_b.session_id, 2).await;
     continuation["message"] = json!("fixture:wait");
     call(&mut mcp, "mesh_send", continuation).await;
     post(&owner_b, &approval).await;

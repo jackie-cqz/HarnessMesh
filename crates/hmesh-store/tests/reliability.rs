@@ -1,7 +1,7 @@
 use hmesh_core::*;
 use hmesh_store::{SnapshotEntry, Store};
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 fn request(project: &str, agent: Uuid) -> Envelope<TaskSubmit> {
     Envelope::new(
@@ -593,8 +593,21 @@ fn concurrent_claim_cancel_load_keeps_one_attempt_and_contiguous_history() {
             let limits = limits.clone();
             std::thread::spawn(move || {
                 let store = Store::open(&path).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(45);
                 loop {
-                    if let Some(task) = store.claim_next_with_limits(&limits).unwrap() {
+                    assert!(Instant::now() < deadline, "concurrent queue did not drain");
+                    let claimed = match store.claim_next_with_limits(&limits) {
+                        Err(error)
+                            if error.code == ErrorCode::Internal
+                                && error.message == "persistence: database is locked" =>
+                        {
+                            // The queue executor polls again after a transient claim error.
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        result => result.unwrap(),
+                    };
+                    if let Some(task) = claimed {
                         store
                             .transition(task.task_id, TaskStatus::Cancelling, None)
                             .unwrap();
@@ -611,7 +624,7 @@ fn concurrent_claim_cancel_load_keeps_one_attempt_and_contiguous_history() {
                     }
                     // Exercise concurrent claims at a bounded cadence, like the queue executor.
                     // Uninterrupted BEGIN IMMEDIATE polling can starve cancellation writers.
-                    std::thread::sleep(Duration::from_millis(25));
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             })
         })
