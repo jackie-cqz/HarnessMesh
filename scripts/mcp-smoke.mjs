@@ -295,11 +295,13 @@ try {
   worker.mesh.call(['peers', 'access', 'mcp-origin', 'confirm']);
   const beforeDisconnect = (await mcp.tool('mesh_send', { agent: target.ref, message: 'fixture:reply' })).structuredContent;
   assert(beforeDisconnect.status === 'pending_approval', 'Expected a session waiting for approval before disconnecting');
+  const lastConfirmed = (await mcp.tool('mesh_get_request', { request_id: draft.request_id })).structuredContent;
+  assert(lastConfirmed.observation === 'confirmed' && lastConfirmed.attempt_id === receipt.attempt_id, 'Pre-disconnect lookup did not confirm the original attempt');
   const workerExit = once(worker.child, 'exit');
   worker.mesh.call(['daemon', 'stop']);
   await workerExit;
   const offline = (await mcp.tool('mesh_get_request', { request_id: draft.request_id })).structuredContent;
-  assert(offline.observation === 'executor_unreachable' && offline.last_observed_at === receipt.last_observed_at && offline.attempt_id === receipt.attempt_id, 'Last confirmed result not retained when the worker went offline');
+  assert(offline.observation === 'executor_unreachable' && offline.last_observed_at === lastConfirmed.last_observed_at && offline.attempt_id === lastConfirmed.attempt_id, 'Last confirmed result not retained when the worker went offline');
   pass(stage);
 
   stage = 'mcp-recovers-session-and-receipt-on-reconnect';

@@ -131,7 +131,7 @@ fn daemon(dir: &Path) -> Daemon {
         .args(["daemon", "start"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -140,15 +140,21 @@ fn daemon(dir: &Path) -> Daemon {
     Daemon(command.spawn().expect("daemon process"))
 }
 async fn ready(dir: &Path) -> NodeCard {
-    for _ in 0..100 {
-        if let Ok(bytes) = std::fs::read(dir.join("daemon.json"))
-            && let Ok(card) = serde_json::from_slice::<NodeCard>(&bytes)
-        {
-            return card;
+    let card = dir.join("daemon.json");
+    // Startup fingerprints the debug binary and opens the database before it
+    // publishes the listener. Both are slower on cold hosted Windows runners.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(&card)
+                && let Ok(card) = serde_json::from_slice::<NodeCard>(&bytes)
+            {
+                return card;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("daemon did not publish its listener");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("daemon did not publish {}", card.display()))
 }
 
 async fn rejected_start(dir: &Path) {

@@ -250,7 +250,20 @@ pub(super) fn write_config(
     } else {
         None
     };
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
+    let mut temp = if cfg!(windows) && before.is_some() {
+        // Create a regular file because Windows uses std::fs::rename below,
+        // outside tempfile's attribute-resetting persist implementation.
+        tempfile::Builder::new().make_in(parent, |path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+        })
+    } else {
+        tempfile::NamedTempFile::new_in(parent)
+    }
+    .map_err(failed)?;
     temp.write_all(after.as_bytes()).map_err(failed)?;
     if let Some(file) = &existing {
         temp.as_file()
@@ -262,8 +275,12 @@ pub(super) fn write_config(
         return Err(changed());
     }
     if before.is_some() {
-        temp.persist(target)
-            .map_err(|_| MeshError::input("could not replace native configuration"))?;
+        // On Windows, std::fs::rename can replace an open target. Keep its
+        // lock active through the rename so another editor cannot write it.
+        fs::rename(temp.path(), target).map_err(|error| {
+            MeshError::input(format!("could not replace native configuration: {error}"))
+        })?;
+        temp.disable_cleanup(true);
     } else {
         temp.persist_noclobber(target).map_err(|error| {
             if error.error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -450,6 +467,29 @@ fn add_json(before: Option<&str>, keys: &[&str], entry: Value, jsonc: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_config_is_replaced_atomically_while_open() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let original = r#"{"mcpServers":{}}"#;
+        let updated = r#"{"mcpServers":{"harnessmesh":{"command":"hmesh"}}}"#;
+        fs::write(&path, original).unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        write_config(
+            &path,
+            &resolved_file(&path).unwrap(),
+            Some(original),
+            updated,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        let mut snapshot = String::new();
+        reader.read_to_string(&mut snapshot).unwrap();
+        assert_eq!(snapshot, original);
+    }
 
     #[test]
     fn opencode_v2_inserts_under_servers_with_existing_jsonc_intact() {
