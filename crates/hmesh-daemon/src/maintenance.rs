@@ -5,7 +5,8 @@ use std::{path::PathBuf, sync::OnceLock};
 use tokio::sync::{RwLock as AsyncRwLock, RwLockReadGuard};
 
 pub const FEATURE: &str = "node-maintenance-v1";
-const BUILD_LIMIT: u64 = 256 * 1024 * 1024;
+// Unstripped developer builds can exceed the limit used for release bundles.
+pub const EXECUTABLE_HASH_LIMIT: u64 = 1024 * 1024 * 1024;
 const BLOCKED: &str = "node is in maintenance; review its state before resuming execution";
 type Fence = Arc<AsyncRwLock<Option<NodeMaintenance>>>;
 
@@ -25,7 +26,7 @@ pub fn running_build() -> anyhow::Result<&'static Build> {
                 let loaded = FilePath::new("/proc/self/exe");
                 #[cfg(not(target_os = "linux"))]
                 let loaded = &executable;
-                let sha256 = hmesh_security::file_sha256(loaded, BUILD_LIMIT)?;
+                let sha256 = hmesh_security::file_sha256(loaded, EXECUTABLE_HASH_LIMIT)?;
                 anyhow::Ok(Build { executable, sha256 })
             })()
             .map_err(|error| format!("cannot identify the running build: {error}"))

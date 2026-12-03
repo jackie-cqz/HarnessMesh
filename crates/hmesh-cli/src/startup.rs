@@ -1,6 +1,7 @@
 //! Explicit owner-managed login registration. Plan/status never install or start anything.
 use crate::StartupCommand;
 use anyhow::{Context, Result, bail};
+use hmesh_daemon::maintenance::EXECUTABLE_HASH_LIMIT;
 use hmesh_security::{Instance, atomic_write, file_sha256};
 use serde_json::{Value, json};
 use std::{
@@ -117,7 +118,7 @@ pub fn execute(node: &Path, command: &StartupCommand) -> Result<Value> {
                     .and_then(|record| record["binary"].as_str()),
             )
             .map(|(expected, path)| {
-                file_sha256(Path::new(path), 256 * 1024 * 1024)
+                file_sha256(Path::new(path), EXECUTABLE_HASH_LIMIT)
                     .is_ok_and(|digest| digest == *expected)
             });
         return Ok(
