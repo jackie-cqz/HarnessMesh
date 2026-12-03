@@ -1,6 +1,7 @@
 use hmesh_core::*;
 use hmesh_store::{SnapshotEntry, Store};
 use serde_json::json;
+use std::time::Duration;
 use uuid::Uuid;
 fn request(project: &str, agent: Uuid) -> Envelope<TaskSubmit> {
     Envelope::new(
@@ -607,9 +608,10 @@ fn concurrent_claim_cancel_load_keeps_one_attempt_and_contiguous_history() {
                         .all(|t| t.status.is_terminal())
                     {
                         break;
-                    } else {
-                        std::thread::yield_now();
                     }
+                    // Exercise concurrent claims at a bounded cadence, like the queue executor.
+                    // Uninterrupted BEGIN IMMEDIATE polling can starve cancellation writers.
+                    std::thread::sleep(Duration::from_millis(25));
                 }
             })
         })
