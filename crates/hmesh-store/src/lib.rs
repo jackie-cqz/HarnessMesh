@@ -4,27 +4,50 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use uuid::Uuid;
 mod addresses;
+mod agent_access;
+mod agent_inventory;
 mod development;
+mod execution_ledger;
+mod input_patches;
+pub mod native_delegation;
+mod outbound_input_reviews;
 mod progress;
 mod projects;
+mod recent_requests;
 pub use progress::MAX_PROGRESS_THREADS;
 mod reliability;
+mod restore_review;
+mod session_turns;
 mod sessions;
+mod task_approvals;
+mod test_delivery;
+mod test_recipes;
+mod workspace_leases;
+pub mod write_grants;
+pub use agent_inventory::{InventoryBinding, InventoryRegistration};
+pub use execution_ledger::OutboundRequestKind;
+pub use outbound_input_reviews::InputReview;
 use reliability::scoped_admission;
-pub use reliability::{ArtifactSet, SnapshotEntry};
+pub use reliability::{ArtifactSet, SnapshotEntry, SnapshotRecord};
+pub use restore_review::RestoreReview;
+pub use session_turns::{SessionTurnOutcome, TurnRequestAdmission};
+pub use workspace_leases::{SessionWorkspaceLease, WorkspaceLease, WorkspaceWait};
 
 #[derive(Clone)]
 pub struct Store {
     connection: Arc<Mutex<Connection>>,
+    unrecorded_test_failures: Arc<Mutex<HashMap<Uuid, test_recipe::TestDelivery>>>,
+    artifact_retention_seconds: u32,
 }
 /// The database schema this build creates and reads (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 30;
 /// Event kind of a message sent while a session's earlier history is not
 /// loaded yet. Stored at once; shown as a `user_message` after the history
 /// (see `Store::release_queued_messages`).
@@ -63,6 +86,17 @@ fn status(s: TaskStatus) -> Result<String> {
     encode(&s).map(|s| s.trim_matches('"').to_owned())
 }
 
+fn task_progress(status: TaskStatus) -> u8 {
+    match status {
+        TaskStatus::Created => 0,
+        TaskStatus::PendingApproval => 1,
+        TaskStatus::Queued => 2,
+        TaskStatus::Running | TaskStatus::WaitingInput => 3,
+        TaskStatus::Cancelling => 4,
+        _ => 5,
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut conn = Connection::open(path).map_err(internal)?;
@@ -99,14 +133,39 @@ impl Store {
                 include_str!("../migrations/011_peer_addresses.sql"),
                 include_str!("../migrations/012_peer_finding.sql"),
                 include_str!("../migrations/013_progress.sql"),
+                include_str!("../migrations/014_input_patches.sql"),
+                include_str!("../migrations/015_workspace_leases.sql"),
+                include_str!("../migrations/016_session_turns.sql"),
+                include_str!("../migrations/017_execution_ledger.sql"),
+                include_str!("../migrations/018_restore_review.sql"),
+                include_str!("../migrations/019_test_recipes.sql"),
+                include_str!("../migrations/020_agent_access.sql"),
+                include_str!("../migrations/021_recent_requests.sql"),
+                include_str!("../migrations/022_task_approvals.sql"),
+                include_str!("../migrations/023_test_delivery.sql"),
+                include_str!("../migrations/024_agent_inventory.sql"),
+                include_str!("../migrations/025_session_workspace_leases.sql"),
+                include_str!("../migrations/026_outbound_input_reviews.sql"),
+                include_str!("../migrations/027_write_grants.sql"),
+                include_str!("../migrations/028_native_delegation.sql"),
+                include_str!("../migrations/029_evidence_retention.sql"),
+                include_str!("../migrations/030_native_children.sql"),
             ];
             for migration in migrations.iter().skip(version as usize) {
                 tx.execute_batch(migration).map_err(internal)?;
+            }
+            if version < 23 {
+                reliability::backfill_snapshot_identities(&tx)?;
+            }
+            if version > 0 && version < 25 {
+                workspace_leases::backfill_session_workspaces(&tx)?;
             }
             tx.commit().map_err(internal)?;
         }
         Ok(Self {
             connection: Arc::new(Mutex::new(conn)),
+            unrecorded_test_failures: Arc::default(),
+            artifact_retention_seconds: DEFAULT_ARTIFACT_RETENTION_SECONDS,
         })
     }
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -281,6 +340,32 @@ impl Store {
     pub fn revoke_peer(&self, node_id: Uuid) -> Result<()> {
         self.transaction(|tx| {
             tx.execute(
+                "DELETE FROM outbound_input_reviews WHERE target_node_id=?1",
+                [node_id.to_string()],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "DELETE FROM agent_access WHERE peer_id=?1",
+                [node_id.to_string()],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "DELETE FROM native_receiver_grants WHERE node_id=?1",
+                [node_id.to_string()],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "DELETE FROM native_discovery WHERE peer_id=?1",
+                [node_id.to_string()],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE native_delegations SET revoked=1,permitted=0,nonce=NULL
+                WHERE sender=?1 OR executor=?1",
+                [node_id.to_string()],
+            )
+            .map_err(internal)?;
+            tx.execute(
                 "UPDATE trusted_peers SET status='revoked' WHERE peer_node_id=?1",
                 [node_id.to_string()],
             )
@@ -443,34 +528,7 @@ impl Store {
     }
     pub fn register_agent(&self, card: &AgentCard, config: &AgentConfig) -> Result<()> {
         config.validate()?;
-        self.transaction(|tx| {
-            let mut q = tx
-                .prepare("SELECT config_json FROM agents WHERE project_id=?1")
-                .map_err(internal)?;
-            for existing in q
-                .query_map([&config.agent.project_id], |r| r.get::<_, String>(0))
-                .map_err(internal)?
-            {
-                let existing: AgentConfig = decode(&existing.map_err(internal)?)?;
-                if existing.project.root != config.project.root {
-                    return Err(MeshError::input(
-                        "project_id is already bound to a different root",
-                    ));
-                }
-            }
-            tx.execute(
-                "INSERT INTO agents VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    card.agent_id.to_string(),
-                    card.name,
-                    config.agent.project_id,
-                    encode(card)?,
-                    encode(config)?
-                ],
-            )
-            .map_err(internal)?;
-            Ok(())
-        })
+        self.transaction(|tx| register_agent_in(tx, card, config))
     }
     pub fn replace_agent(&self, card: &AgentCard, config: &AgentConfig) -> Result<()> {
         config.validate()?;
@@ -631,7 +689,8 @@ impl Store {
             let next = match task.status {
                 TaskStatus::PendingApproval | TaskStatus::Queued => TaskStatus::Cancelled,
                 TaskStatus::Running | TaskStatus::WaitingInput => TaskStatus::Cancelling,
-                TaskStatus::Cancelling | TaskStatus::Cancelled => return Ok(task),
+                TaskStatus::Cancelling => return Ok(task),
+                terminal if terminal.is_terminal() => return Ok(task),
                 _ => {
                     return Err(MeshError::new(
                         ErrorCode::TaskConflict,
@@ -648,16 +707,28 @@ impl Store {
         envelope: &Envelope<TaskSubmit>,
     ) -> Result<Envelope<TaskSubmit>> {
         self.transaction(|tx| {
+            if let Some(origin) = envelope.origin_authorization {
+                native_delegation::bind_in(tx, envelope.sender_node_id, peer,
+                    hmesh_core::native_delegation::RequestBinding {
+                        kind: hmesh_core::native_delegation::DelegationKind::Task,
+                        request_id: envelope.request_id, origin,
+                    }, None, true)?;
+            } else {
+                native_delegation::require_legacy_in(tx, envelope.sender_node_id,
+                    hmesh_core::native_delegation::DelegationKind::Task, envelope.request_id)?;
+            }
             let old: Option<(String, String)> = tx.query_row("SELECT peer_id,envelope_json FROM outbound_tasks WHERE request_id=?1 OR task_id=?2", params![envelope.request_id.to_string(), envelope.payload.task_id.to_string()], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(internal)?;
             if let Some((old_peer, old)) = old {
                 let old: Envelope<TaskSubmit> = decode(&old)?;
-                if old_peer != peer.to_string() || old.request_id != envelope.request_id || encode(&old.payload)? != encode(&envelope.payload)? {
+                if old_peer != peer.to_string() || old.request_id != envelope.request_id || old.origin_authorization != envelope.origin_authorization || encode(&old.payload)? != encode(&envelope.payload)? {
                     return Err(MeshError::new(ErrorCode::TaskConflict, "outbound id reused with a different peer or payload"));
                 }
                 return Ok(old);
             }
             let local: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id=?1)", [envelope.payload.task_id.to_string()], |r| r.get(0)).map_err(internal)?;
             if local { return Err(MeshError::new(ErrorCode::TaskConflict, "task id already identifies a local execution")); }
+            outbound_input_reviews::require_in(tx, peer, envelope)?;
+            input_patches::pin_in(tx, envelope.sender_node_id, peer, &envelope.payload)?;
             tx.execute("INSERT INTO outbound_tasks(task_id,peer_id,request_id,envelope_json) VALUES(?1,?2,?3,?4)", params![envelope.payload.task_id.to_string(), peer.to_string(), envelope.request_id.to_string(), encode(envelope)?]).map_err(internal)?;
             Ok(envelope.clone())
         })
@@ -696,27 +767,55 @@ impl Store {
                 .transpose()
         })
     }
-    pub fn cache_outbound(&self, task: &TaskRecord) -> Result<()> {
-        self.read(|c| {
-            c.execute(
+    /// False when an older response or a restored snapshot conflicts with
+    /// what the origin already confirmed. Never overwrite the saved evidence.
+    pub fn cache_outbound(&self, task: &TaskRecord) -> Result<bool> {
+        self.transaction(|tx| {
+            let id = task.task_id.to_string();
+            let previous: Option<String> = tx.query_row(
+                "SELECT last_record_json FROM outbound_tasks WHERE task_id=?1 AND last_record_json IS NOT NULL",
+                [&id], |r| r.get(0),
+            ).optional().map_err(internal)?;
+            if let Some(previous) = previous {
+                let previous: TaskRecord = decode(&previous)?;
+                let incoming_progress = task_progress(task.status);
+                let saved_progress = task_progress(previous.status);
+                if incoming_progress < saved_progress
+                    || (previous.last_attempt_id.is_some() && previous.last_attempt_id != task.last_attempt_id)
+                    || (previous.status.is_terminal() && previous.status != task.status)
+                    || (incoming_progress == saved_progress && task.updated_at < previous.updated_at)
+                {
+                    return Ok(false);
+                }
+            }
+            tx.execute(
                 "UPDATE outbound_tasks SET last_record_json=?1,last_observed_at=?3 WHERE task_id=?2",
-                params![encode(task)?, task.task_id.to_string(), now()],
+                params![encode(task)?, id, now()],
             )
             .map_err(internal)?;
-            Ok(())
+            Ok(true)
         })
     }
     pub fn cached_outbound_task(&self, id: Uuid) -> Result<Option<TaskRecord>> {
+        self.cached_outbound_observation(id)
+            .map(|observation| observation.map(|(task, _)| task))
+    }
+    pub fn cached_outbound_observation(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(TaskRecord, Option<i64>)>> {
         self.read(|c| {
-            let record: Option<Option<String>> = c
+            let record: Option<(String, Option<i64>)> = c
                 .query_row(
-                    "SELECT last_record_json FROM outbound_tasks WHERE task_id=?1",
+                    "SELECT last_record_json,last_observed_at FROM outbound_tasks WHERE task_id=?1 AND last_record_json IS NOT NULL",
                     [id.to_string()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(internal)?;
-            record.flatten().map(|text| decode(&text)).transpose()
+            record
+                .map(|(text, observed)| Ok((decode(&text)?, observed)))
+                .transpose()
         })
     }
     pub fn outbound_tasks(&self) -> Result<Vec<Value>> {
@@ -746,14 +845,50 @@ impl Store {
         approval: bool,
         limits: &RuntimeOptions,
     ) -> Result<TaskRecord> {
+        self.admit_with_write_grant(target, envelope, approval, limits, None)
+    }
+
+    pub fn admit_with_write_grant(
+        &self,
+        target: Uuid,
+        envelope: &Envelope<TaskSubmit>,
+        approval: bool,
+        limits: &RuntimeOptions,
+        epoch: Option<i64>,
+    ) -> Result<TaskRecord> {
         envelope.payload.validate()?;
         self.transaction(|tx| {
             let payload = encode(&envelope.payload)?;
             let duplicate: Option<(String,String)> = tx.query_row("SELECT task_id,payload_json FROM request_dedup WHERE sender_node_id=?1 AND request_id=?2", params![envelope.sender_node_id.to_string(), envelope.request_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(internal)?;
+            if duplicate.is_some() && envelope.origin_authorization.is_some()
+                && !native_delegation::is_bound_in(tx,envelope.sender_node_id,
+                    hmesh_core::native_delegation::DelegationKind::Task,envelope.request_id)? {
+                return Err(MeshError::new(ErrorCode::TaskConflict,"legacy request cannot be rebound to a native Agent profile"));
+            }
+            if let Some(origin) = envelope.origin_authorization {
+                native_delegation::require_receiver_in(tx,envelope.sender_node_id,origin.profile_id,
+                    envelope.payload.target_agent_id,&envelope.payload.project_id,hmesh_core::native_delegation::DelegationKind::Task)?;
+                native_delegation::bind_in(tx, envelope.sender_node_id, target,
+                    hmesh_core::native_delegation::RequestBinding {
+                        kind: hmesh_core::native_delegation::DelegationKind::Task,
+                        request_id: envelope.request_id, origin,
+                    }, Some(envelope.payload.task_id), envelope.sender_node_id == target)?;
+            } else {
+                native_delegation::require_legacy_in(tx, envelope.sender_node_id,
+                    hmesh_core::native_delegation::DelegationKind::Task, envelope.request_id)?;
+            }
             if let Some((id, old)) = duplicate {
                 if old != payload { return Err(MeshError::new(ErrorCode::TaskConflict, "request_id reused with different payload")); }
                 return task_in(tx, Uuid::parse_str(&id).map_err(internal)?);
             }
+            if !approval && (envelope.payload.input_patch.is_some() || envelope.payload.replaces_request_id.is_some()) {
+                return Err(MeshError::input("Git input and linked replacements require local approval"));
+            }
+            task_approvals::validate_replacement_in(tx, target, envelope.sender_node_id, envelope.request_id, &envelope.payload)?;
+            if let Some(binding) = hmesh_core::input_patch::PatchBinding::for_task(&envelope.payload) {
+                write_grants::bind_input(tx, envelope.sender_node_id, target, &binding, None)?;
+            }
+            input_patches::pin_in(tx, envelope.sender_node_id, target, &envelope.payload)?;
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM retired_agents WHERE agent_id=?1)",[envelope.payload.target_agent_id.to_string()],|r|r.get::<_,bool>(0)).map_err(internal)? { return Err(MeshError::new(ErrorCode::AgentUnavailable,"Agent is retired")); }
             let count: i64 = tx.query_row("SELECT COUNT(*) FROM tasks WHERE status IN ('PENDING_APPROVAL','QUEUED','RUNNING','CANCELLING','WAITING_INPUT')", [], |r| r.get(0)).map_err(internal)?;
             if count >= limits.max_queue_depth as i64 { return Err(MeshError::new(ErrorCode::RateLimited, "local task queue is full")); }
@@ -763,6 +898,7 @@ impl Store {
                 status: if approval { TaskStatus::PendingApproval } else { TaskStatus::Queued }, created_at: now(), updated_at: now(),
                 last_attempt_id: None, request: envelope.payload.clone(), error: None };
             tx.execute("INSERT INTO tasks VALUES(?1,?2,?3,?4)", params![task.task_id.to_string(), status(task.status)?, task.created_at, encode(&task)?]).map_err(|_| MeshError::new(ErrorCode::TaskConflict, "task_id already exists"))?;
+            write_grants::bind_task(tx, &task, epoch)?;
             tx.execute("INSERT INTO request_dedup VALUES(?1,?2,?3,?4)", params![envelope.sender_node_id.to_string(), envelope.request_id.to_string(), task.task_id.to_string(), payload]).map_err(internal)?;
             append_in(tx, &task, "status", json!({"status": task.status}))?;
             audit_in(tx, Some(envelope.sender_node_id), "task.submit", &task.task_id.to_string(), if approval { "pending_approval" } else { "accepted" }, envelope.trace_id)?;
@@ -776,6 +912,16 @@ impl Store {
             c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0))
                 .map(|n| n as usize)
                 .map_err(internal)
+        })
+    }
+    pub fn active_task_count(&self) -> Result<usize> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE status IN ('RUNNING','CANCELLING','WAITING_INPUT')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(internal)
         })
     }
     pub fn tasks(&self) -> Result<Vec<TaskRecord>> {
@@ -834,7 +980,11 @@ impl Store {
             let mut q = tx.prepare("SELECT record_json FROM tasks WHERE status IN ('RUNNING','CANCELLING','WAITING_INPUT')").map_err(internal)?;
             let tasks: Vec<String> = q.query_map([], |r| r.get(0)).map_err(internal)?.collect::<std::result::Result<_,_>>().map_err(internal)?;
             for text in &tasks {
-                let task = decode(text)?;
+                let task: TaskRecord = decode(text)?;
+                if task.last_attempt_id.is_some() && let Some(target) = workspace_leases::target_in(tx, &task)? {
+                    // Attempts admitted by an older schema can still have live children.
+                    workspace_leases::reserve_in(tx, &task, &target)?;
+                }
                 transition_in(tx, task, TaskStatus::Unknown, Some(MeshError::new(ErrorCode::TaskUnknown, "daemon restarted; external side effects are unproven; automatic retry disabled")))?;
             }
             Ok(tasks.len())
@@ -911,6 +1061,33 @@ impl Store {
         })
     }
     pub fn approve_pending(&self, id: Uuid, ttl: u64) -> Result<TaskRecord> {
+        self.approve_pending_with_configuration(id, ttl, None)
+    }
+    pub fn approve_pending_with_configuration(
+        &self,
+        id: Uuid,
+        ttl: u64,
+        configuration_sha256: Option<&str>,
+    ) -> Result<TaskRecord> {
+        self.approve_pending_in(id, ttl, configuration_sha256, None)
+    }
+
+    pub fn approve_pending_with_binding(
+        &self,
+        id: Uuid,
+        ttl: u64,
+        binding: &task_approval::ApprovalBinding,
+    ) -> Result<TaskRecord> {
+        self.approve_pending_in(id, ttl, Some(&binding.configuration_sha256), Some(binding))
+    }
+
+    fn approve_pending_in(
+        &self,
+        id: Uuid,
+        ttl: u64,
+        configuration_sha256: Option<&str>,
+        binding: Option<&task_approval::ApprovalBinding>,
+    ) -> Result<TaskRecord> {
         if !(1..=604800).contains(&ttl) {
             return Err(MeshError::input("invalid approval TTL"));
         }
@@ -922,6 +1099,24 @@ impl Store {
                     "only pending tasks may be approved",
                 ));
             }
+            if native_delegation::revoked_in(
+                tx,
+                hmesh_core::native_delegation::DelegationKind::Task,
+                id,
+            )? {
+                return transition_in(
+                    tx,
+                    task,
+                    TaskStatus::Expired,
+                    Some(MeshError::new(
+                        ErrorCode::PermissionDenied,
+                        "origin Agent's delegation authorization was withdrawn",
+                    )),
+                );
+            }
+            if write_grants::task_revoked(tx, &task)? {
+                return write_grants::expire_task(tx, task);
+            }
             if now().saturating_sub(task.created_at) >= ttl as i64 {
                 return transition_in(
                     tx,
@@ -932,6 +1127,15 @@ impl Store {
                         "pending approval expired",
                     )),
                 );
+            }
+            input_patches::approve_in(tx, &task, configuration_sha256)?;
+            test_recipes::approve_in(tx, &task, configuration_sha256)?;
+            if let Some(binding) = binding {
+                tx.execute(
+                    "INSERT INTO task_approvals(task_id,binding_json) VALUES (?1,?2)",
+                    params![id.to_string(), encode(binding)?],
+                )
+                .map_err(internal)?;
             }
             transition_in(tx, task, TaskStatus::Queued, None)
         })
@@ -1008,6 +1212,34 @@ impl Store {
         })
     }
 }
+fn register_agent_in(conn: &Connection, card: &AgentCard, config: &AgentConfig) -> Result<()> {
+    let mut query = conn
+        .prepare("SELECT config_json FROM agents WHERE project_id=?1")
+        .map_err(internal)?;
+    for existing in query
+        .query_map([&config.agent.project_id], |r| r.get::<_, String>(0))
+        .map_err(internal)?
+    {
+        let existing: AgentConfig = decode(&existing.map_err(internal)?)?;
+        if existing.project.root != config.project.root {
+            return Err(MeshError::input(
+                "project_id is already bound to a different root",
+            ));
+        }
+    }
+    conn.execute(
+        "INSERT INTO agents VALUES(?1,?2,?3,?4,?5)",
+        params![
+            card.agent_id.to_string(),
+            card.name,
+            config.agent.project_id,
+            encode(card)?,
+            encode(config)?
+        ],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
 fn task_in(conn: &Connection, id: Uuid) -> Result<TaskRecord> {
     let text: Option<String> = conn
         .query_row(
@@ -1052,6 +1284,7 @@ fn transition_in(
             ],
         )
         .map_err(internal)?;
+        workspace_leases::finish_in(tx, &task)?;
     }
     occupancy_in(tx, task.agent_id)?;
     append_in(

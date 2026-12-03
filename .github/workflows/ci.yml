@@ -34,6 +34,8 @@ jobs:
         run: node scripts/development-smoke.mjs
       - name: MCP discovery, dispatch, peer access and final replies without models
         run: node scripts/mcp-smoke.mjs
+      - name: Startup Agent inventory and private registration without models
+        run: node scripts/agent-inventory-smoke.mjs
       - name: Two-node automated acceptance without models
         run: node scripts/acceptance/local-smoke.mjs
       - name: Bounded repair orchestration with explicit test double

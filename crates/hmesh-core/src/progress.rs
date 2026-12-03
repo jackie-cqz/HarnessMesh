@@ -12,6 +12,28 @@ use uuid::Uuid;
 /// Set on every agent process HarnessMesh runs, naming the session it runs:
 /// `hmesh report` there speaks for that session.
 pub const SESSION_ENV: &str = "HMESH_SESSION_ID";
+/// A Daemon-issued MCP credential for the ACP process, or a marker denying
+/// MCP access for a managed execution without a session.
+pub const MANAGED_MCP_ENV: &str = "HMESH_MANAGED_MCP";
+pub const MANAGED_MCP_SCHEME: &str = "managed-session:";
+
+/// Sharing an independent report is an owner decision for a specific peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportShare {
+    pub peer: Uuid,
+    pub thread: String,
+    #[serde(default)]
+    pub content: bool,
+}
+
+pub fn valid_thread_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_PROGRESS_KEY_BYTES
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
 
 /// Characters of a summary kept per thread.
 pub const MAX_PROGRESS_SUMMARY_CHARS: usize = 400;
@@ -85,6 +107,9 @@ pub struct ProgressDetail {
     /// Turns the session has had.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turns: Option<u64>,
+    /// Last round's reported ACP usage, projected under a separate grant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

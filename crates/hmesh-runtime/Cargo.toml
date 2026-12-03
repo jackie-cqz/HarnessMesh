@@ -12,6 +12,7 @@ hmesh-core = { path = "../hmesh-core" }
 hmesh-store = { path = "../hmesh-store" }
 hmesh-security = { path = "../hmesh-security" }
 hmesh-adapters = { path = "../hmesh-adapters" }
+jsonc-parser = { version = "=0.34.0", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -20,6 +21,7 @@ toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 url.workspace = true
+yaml-rust2 = { version = "=0.13.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

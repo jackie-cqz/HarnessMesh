@@ -112,6 +112,7 @@ try {
   const pairing = origin.mesh.call(['pair', 'request', '--peer', worker.card.endpoint, '--expect-fingerprint', worker.card.fingerprint]);
   worker.mesh.call(['pair', 'approve', pairing.request_id, '--expect-fingerprint', origin.card.fingerprint]);
   origin.mesh.call(['pair', 'approve', pairing.request_id, '--expect-fingerprint', worker.card.fingerprint]);
+  worker.mesh.call(['peers', 'agent-access', origin.card.node_id, '--agent', agent.agent_id, '--project', 'ux-project', 'use']);
   const policy = join(root, 'worker-policy.toml');
   writeFileSync(policy, ['[default]', 'action="deny"', '[peers]', 'default="confirm"', '[[grant]]', `peer="${origin.card.node_id}"`, `agent="${agent.agent_id}"`, 'project="ux-project"', 'actions=["agent.read","task.submit"]', 'require_approval=true', ''].join('\n'));
   worker.mesh.call(['policy', '--file', policy]);

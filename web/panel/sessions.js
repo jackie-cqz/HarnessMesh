@@ -3,6 +3,8 @@
 const sessionLabels={pending_approval:'等待批准',idle:'空闲',running:'进行中',waiting_permission:'等待授权',closed:'已关闭'};
 const sessionTone={pending_approval:'warn',idle:'good',running:'live',waiting_permission:'warn',closed:''};
 const conv={list:null,nodes:[],selected:null,cursor:0,events:[],record:null,remote:false,generation:0,busy:false,listLoading:false,target:null,open:new Map(),heroConfig:{},heroProject:null,settingBusy:false};
+const conversationDrafts=new Map();
+const sendShortcut='发送（Enter） · Shift + Enter 换行';
 
 // Daemon notes are English; show them in the panel's language (null hides them).
 const sessionNotes=[
@@ -64,7 +66,12 @@ function allSessions(){
 }
 function originText(s){
   const me=localNodeId();
-  if(s.origin?.kind==='agent')return `由 ${s.origin.label||nodeLabel(s.origin.node_id)} 调用`;
+  if(s.origin?.kind==='agent'){
+    const caller=s.origin.chain?.at(-1);
+    const name=caller&&conv.nodes.find(node=>node.node_id===caller.node_id)?.agents.find(agent=>agent.agent_id===caller.agent_id)?.name;
+    const origin=s.origin.label||(name?`${shortNode(caller.node_id)} / ${name}`:nodeLabel(s.origin.node_id));
+    return `由 ${origin} 调用`;
+  }
   if(s.origin?.node_id===me)return '你打开的';
   return `由 ${nodeLabel(s.origin?.node_id)} 打开`;
 }
@@ -200,7 +207,7 @@ function sessionReady(node,agent){
 function readyAgents(){return conv.nodes.flatMap(node=>node.agents.filter(agent=>sessionReady(node,agent)).map(agent=>({node,agent})));}
 // An explicit project sets the draft directory; null clears an earlier choice.
 function startNew(nodeId,agentId,project){
-  resetSessionCommands();
+  switchConversationDraft(null);
   if(!nodeId&&$('#hero-input').value.trimStart().startsWith('/'))$('#hero-input').value='';
   $('#hero-error').hidden=true;
   $('#hero-command-status').hidden=true;
@@ -253,7 +260,9 @@ function renderHero(){
     ?'Pi 的工具调用会直接执行，不在 HarnessMesh 里请求审批；本机装了 pi-mcp-adapter 时，会话里可以调用其他 Agent。'
     :'发出后 Agent 会调用模型；它要动文件或执行命令时，会在这里问你。';
   renderSettings(box,target?.agent.config_options,values,!available||!canWrite(),(id,value)=>{conv.heroConfig[id]=value;renderHero();},JSON.stringify([conv.target,target?.agent.config_options,values,available,canWrite()]));
-  $('#hero-send').disabled=!available||!!project?.missing||!canWrite()||openingHero?.target===conv.target;
+  const send=$('#hero-send');
+  send.disabled=!available||!!project?.missing||!canWrite()||openingHero?.target===conv.target;
+  send.title=sendShortcut;
 }
 let openingHero=null;
 async function submitNew(event,discover=false){
@@ -332,8 +341,19 @@ async function changeSetting(id,value){
 }
 
 // ---- Conversation ----
-function selectSession(s){
+function switchConversationDraft(next){
   resetSessionCommands();
+  if(next===conv.selected)return;
+  const input=$('#composer-input');
+  if(conv.selected){
+    if(input.value)conversationDrafts.set(conv.selected,input.value);
+    else conversationDrafts.delete(conv.selected);
+  }
+  input.value=conversationDrafts.get(next)||'';
+  conversationDrafts.delete(next);
+}
+function selectSession(s){
+  switchConversationDraft(s.session_id);
   conv.selected=s.session_id;conv.remote=!!s._remote;conv.record=s;conv.cursor=0;conv.events=[];conv.generation++;conv.open.clear();
   renderSessionList();renderConversation();follow(conv.generation);
 }
@@ -345,7 +365,7 @@ async function follow(generation){
       const inboxEpoch=typeof inboxObservationToken==='function'?inboxObservationToken():null;
       const page=unwrap(await api(`/sessions/${conv.selected}/events?after=${conv.cursor}&wait=${document.hidden?0:10}`));
       if(generation!==conv.generation)return;
-      failures=0;$('#conversation-note').hidden=true;conv.record={...conv.record,...page.session};conv.cursor=page.next;syncListRow(conv.record);
+      failures=0;$('#conversation-note').hidden=true;conv.record={...conv.record,...page.session,_accessRevoked:false};conv.cursor=page.next;syncListRow(conv.record);
       if(typeof noteInboxSession==='function')noteInboxSession(conv.record,Date.now()/1000,inboxEpoch);
       if(page.events.length)conv.events.push(...page.events);
       if(page.events.some(e=>e.kind==='commands_updated'||e.kind==='config_changed'))refreshOpenCommands();
@@ -353,6 +373,13 @@ async function follow(generation){
       if(document.hidden)await new Promise(r=>setTimeout(r,3000));
     }catch(e){
       if(generation!==conv.generation)return;
+      if(conv.remote&&['PERMISSION_DENIED','UNAUTHENTICATED','TASK_UNKNOWN'].includes(e.code)){
+        const {session_id,node_id,agent_id,agent_name,project_id,turns,updated_at}=conv.record;
+        conv.record={session_id,node_id,agent_id,agent_name,project_id,turns,updated_at,status:'closed',_accessRevoked:true};
+        conv.events=[];conv.cursor=0;conv.open.clear();conv.generation++;
+        syncListRow(conv.record);renderConversation();
+        return;
+      }
       failures++;$('#conversation-note').textContent=`读取会话失败：${connectionProblem(e.message)}`;$('#conversation-note').hidden=false;
       await new Promise(r=>setTimeout(r,Math.min(15000,1500*failures)));
     }
@@ -427,18 +454,35 @@ function userSpec(e){
 }
 function leaf(key,node){return{key,sig:node.textContent,make:()=>node};}
 function renderHeader(s){
-  if(!s){const crumb=el('div','crumb');crumb.append(icon('square-pen','sm'),el('strong','','新会话'));$('#conversation-header').replaceChildren(crumb);return;}
-  const crumb=el('div','crumb');crumb.append(el('span','',shortNode(s.node_id)),icon('chevron-right','sm'),el('strong','',s.agent_name));
-  const title=markOf(s.session_id)?.title||s.title;
-  if(title){crumb.append(icon('chevron-right','sm'),el('span','',title));}
-  const actions=el('div','chat-actions');actions.append(sessionBadge(s.status));
+  const header=$('#conversation-header');
+  if(!s){
+    const placeholder=el('div','chat-header-placeholder');
+    placeholder.append(icon('square-pen','sm'),el('span','','新会话'));
+    header.replaceChildren(placeholder);
+    return;
+  }
+  const product=sessionProduct(s), computer=shortNode(s.node_id);
+  const identity=el('div','chat-identity');
+  const agent=el('span','chat-agent-name',s.agent_name);
+  agent.title=product.label+' · '+s.agent_name;
+  const host=el('span','chat-host-name',computer);
+  host.title=nodeLabel(s.node_id);
+  identity.append(productIcon(product.kind),agent,icon('monitor','xs'),host,sessionBadge(s.status));
+  const title=markOf(s.session_id)?.title||s.title||'新会话';
+  const heading=el('h1','chat-title',title);
+  heading.title=title;
+  const summary=el('div','chat-heading');
+  summary.append(identity,heading);
+
+  const actions=el('div','chat-actions');
   if(hasProjectWork()&&canWrite()&&s.origin?.node_id===localNodeId()&&s.status!=='pending_approval'){
     actions.append(button('作为任务执行','button secondary',()=>startTaskFromSession(s)));
   }
 
   if(s.status==='pending_approval'&&!conv.remote&&canWrite())actions.append(button('拒绝','ghost',()=>sessionAction('reject')),button('批准','button',()=>sessionAction('approve')));
   if(s.status!=='closed'&&canWrite())actions.append(button('关闭会话','ghost',async()=>{if(await confirmAction('关闭这个会话？',`${s.agent_name}\n关闭后会停掉它的 Agent 进程，不能再继续对话。`))sessionAction('close');}));
-  $('#conversation-header').replaceChildren(crumb,actions);
+  header.replaceChildren(summary);
+  if(actions.childElementCount)header.append(actions);
 }
 function renderConversation(){
   const s=conv.record;
@@ -448,7 +492,8 @@ function renderConversation(){
   renderHeader(s);
   renderSessionWork();
   if(!s){renderHero();return;}
-  $('#conversation-note').hidden=true;
+  $('#conversation-note').hidden=!s._accessRevoked;
+  if(s._accessRevoked)$('#conversation-note').textContent='执行电脑已收回该会话的访问权限。';
   const stream=$('#conversation-stream'),atBottom=stream.scrollHeight-stream.scrollTop-stream.clientHeight<80;
   const meta=el('div','chat-meta');meta.id='conversation-meta';
   meta.append(el('span','',originText({...s,_remote:conv.remote})),el('span','',approverText({...s,_remote:conv.remote})),el('span','',`第 ${s.turns||0} 轮`));
@@ -483,6 +528,7 @@ function renderConversation(){
   }));
   const busy=s.status==='running'||s.status==='waiting_permission',send=$('#composer-send'),input=$('#composer-input');
   send.replaceChildren(icon(busy?'square':'send'));send.classList.toggle('stop',busy);send.setAttribute('aria-label',busy?'停止本轮':'发送');
+  send.title=busy?'停止本轮':sendShortcut;
   send.disabled=!canWrite()||conv.busy||conv.settingBusy||!(busy||s.status==='idle');
   input.disabled=s.status==='closed'||!canWrite();
   input.placeholder=s.status==='closed'?'会话已关闭':s.status==='pending_approval'?'等对方电脑批准后才能继续':busy?`${s.agent_name} 正在处理，可以先写下一条`:`回复 ${s.agent_name}，或输入 / 查看命令…`;
@@ -519,8 +565,9 @@ async function sendMessage(event){
   conv.busy=true;renderConversation();
   try {
     const record=unwrap(await api(`/sessions/${id}/prompt`,{method:'POST',body:JSON.stringify({message})}));
+    if(id===conv.selected&&input.value===draft)input.value='';
+    if(conversationDrafts.get(id)===draft)conversationDrafts.delete(id);
     if(generation===conv.generation&&id===conv.selected){
-      if(input.value===draft)input.value='';
       conv.record={...conv.record,...record};
     }
   }
@@ -822,11 +869,28 @@ $('#hero-input').addEventListener('input',e=>{
     if($('#hero-error').hidden)submitNew(null,true);
   }else{$('#hero-error').hidden=true;$('#hero-command-status').hidden=true;}
 });
-$('#hero-input').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey))submitNew(e);});
+const composerComposition=new WeakMap();
+for(const input of [$('#hero-input'),$('#composer-input')]){
+  input.addEventListener('compositionstart',()=>composerComposition.set(input,Infinity));
+  // Some browsers deliver the candidate-confirming Enter after compositionend.
+  input.addEventListener('compositionend',()=>composerComposition.set(input,performance.now()+12));
+}
+function composerIsComposing(event){
+  return event.isComposing||event.keyCode===229||composerComposition.get(event.target)>performance.now();
+}
+function composerSendKey(event){
+  if(event.key!=='Enter'||event.defaultPrevented||event.shiftKey||event.altKey||(event.ctrlKey&&event.metaKey)||composerIsComposing(event))return false;
+  event.preventDefault();
+  return !event.repeat;
+}
+$('#hero-input').addEventListener('keydown',event=>{
+  if(composerSendKey(event)&&!$('#hero-send').disabled)submitNew(event);
+});
 $('#composer').addEventListener('submit',sendMessage);
-$('#composer-input').addEventListener('keydown',e=>{
-  if(e.key!=='Enter'||!(e.metaKey||e.ctrlKey))return;
-  if(conv.record?.status==='idle')sendMessage(e);
-  else toast('这一轮还在执行，结束后再发送；内容可以先写在这里');
+// The slash menu handles its keys on the textarea before they bubble here.
+$('#composer').addEventListener('keydown',event=>{
+  if(event.target.id!=='composer-input'||!composerSendKey(event))return;
+  if(conv.record?.status==='idle'&&!$('#composer-send').disabled)sendMessage(event);
+  else if(['running','waiting_permission'].includes(conv.record?.status))toast('这一轮还在执行，结束后再发送；内容可以先写在这里');
 });
 setInterval(()=>{if(!document.hidden)loadSessions();},10000);

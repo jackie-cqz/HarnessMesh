@@ -64,13 +64,13 @@ function renderProjectTargets() {
       status.append(el('span', `badge ${agent.task_ready ? 'good' : 'warn'}`, agent.task_ready ? '可执行' : '暂不可派发'));
       status.append(el('span', 'muted', `${agent.verified ? '已验证' : '未验证'} · ${agent.requires_approval ? '需执行端批准' : '按执行端策略启动'}`));
       const select = button('选用', 'button secondary', async () => {
-        if (composerBusy || pendingDraft || composerDraft.source_session_id) return;
+        if (composerBusy || pendingDraft || composerTargetLocked()) return;
         $('#compose-peer').value = node.node_id;
         await loadComposerAgents(node.node_id, agent.agent_id, selected);
         $('#compose-discovery').open = false;
         $('#compose-goal').focus();
       });
-      select.disabled = !agent.task_ready || !!pendingDraft || !!composerDraft?.source_session_id;
+      select.disabled = !agent.task_ready || !!pendingDraft || composerTargetLocked();
       row.append(name, status, select);
       for (const check of (agent.checks || []).filter(item => !item.passed && item.action)) {
         row.append(el('p', 'form-note target-diagnostic', projectDiagnostic(check)));
@@ -122,6 +122,17 @@ function renderGitComparison() {
     meta([['发起端', describeGit(origin)], ['执行端', describeGit(executor)]]),
     el('p', mismatch ? 'alert' : 'form-note', mismatch ? '两端提交不同。请选择使用执行端当前检出，或在独立目录检出指定提交。' : '检查执行条件会读取执行端版本。指定提交须已存在于执行端。')
   );
+  if ($('#git-mode').value === 'current' && projectWork.currentCommit && executor?.commit && executor.commit !== projectWork.currentCommit) {
+    box.append(el('p', 'form-note', `草稿已绑定 ${projectWork.currentCommit}`));
+    const refresh = button('使用刚检查到的执行端提交', 'button secondary', () => {
+      if (composerBusy || pendingDraft) return;
+      projectWork.currentCommit = executor.commit;
+      renderGitComparison();
+      invalidateComposerPreflight();
+    });
+    refresh.disabled = !!pendingDraft;
+    box.append(refresh);
+  }
   $('#git-commit-label').hidden = $('#git-mode').value !== 'pinned';
 }
 
@@ -129,13 +140,13 @@ function resetProjectWork(draft) {
   ++projectWork.originGeneration;
   projectWork.origin = draft?.origin_git || null;
   projectWork.executor = null;
-  projectWork.currentCommit = null;
+  projectWork.currentCommit = draft?.git_version?.expected_commit || null;
   const enabled = hasProjectWork();
-  $('#compose-discovery').hidden = !enabled || !!draft?.source_session_id || !!pendingDraft;
+  $('#compose-discovery').hidden = !enabled || composerTargetLocked() || !!pendingDraft;
   $('#compose-contract').hidden = !enabled;
   $('#compose-git').hidden = !enabled;
-  $('#compose-session').hidden = !draft?.source_session_id;
-  $('#compose-session').textContent = draft?.source_session_id ? `来自会话 ${short(draft.source_session_id)} · 沿用会话的项目和执行端` : '';
+  $('#compose-session').hidden = !composerTargetLocked();
+  $('#compose-session').textContent = draft?.replaces_request_id ? `原请求 ${draft.replaces_request_id} · 新请求需由执行端重新审批` : draft?.source_session_id ? `来自会话 ${short(draft.source_session_id)} · 沿用会话的项目和执行端` : '';
   $('#git-mode').value = draft?.git_version?.mode || '';
   $('#git-commit').value = draft?.git_version?.commit || '';
   $('#contract-artifact').value = draft?.acceptance_contract?.artifact || '';
@@ -143,11 +154,12 @@ function resetProjectWork(draft) {
   $('#compose-contract').open = !!draft?.acceptance_contract;
   for (const id of ['git-mode', 'git-commit', 'contract-artifact', 'contract-expected']) $('#' + id).disabled = !!pendingDraft;
   renderGitComparison();
-  projectWork.directoryRead = enabled && !pendingDraft ? loadProjectDirectory() : null;
+  projectWork.originRead = null;
+  projectWork.directoryRead = enabled && !pendingDraft && !draft?.replaces_request_id ? loadProjectDirectory() : null;
 }
 
 function changedProjectTarget() {
-  if (!hasProjectWork()) return;
+  if (!hasProjectWork() || composerDraft?.replaces_request_id) return;
   projectWork.executor = null;
   projectWork.currentCommit = null;
   if (!pendingDraft) {
@@ -176,7 +188,10 @@ function readCollaborationDraft() {
   if (projectWork.origin?.commit && (target?.supported || target?.local || composerDraft.source_session_id || $('#git-mode').value)) fields.origin_git = projectWork.origin;
   const mode = $('#git-mode').value;
   if (mode === 'pinned') fields.git_version = { mode, commit: $('#git-commit').value.trim() };
-  if (mode === 'current' && projectWork.currentCommit) fields.git_version = { mode, expected_commit: projectWork.currentCommit };
+  if (mode === 'current' && projectWork.currentCommit) {
+    fields.git_version = { mode, expected_commit: projectWork.currentCommit };
+    if (composerDraft.git_version?.require_clean) fields.git_version.require_clean = true;
+  }
   const artifact = $('#contract-artifact').value.trim();
   const expected = $('#contract-expected').value.trim();
   if (artifact || expected) {
@@ -216,7 +231,8 @@ function renderSessionWork() {
 
 $('#discover-project').addEventListener('change', renderProjectTargets);
 $('#git-mode').addEventListener('change', () => {
-  projectWork.currentCommit = $('#git-mode').value === 'current' ? projectWork.executor?.commit || null : null;
+  const prior = composerDraft.replaces_request_id ? composerDraft.git_version : null;
+  projectWork.currentCommit = $('#git-mode').value === 'current' ? projectWork.executor?.commit || prior?.expected_commit || prior?.commit || null : null;
   if ($('#git-mode').value === 'pinned' && !$('#git-commit').value && projectWork.origin) $('#git-commit').value = projectWork.origin.commit;
   renderGitComparison();
 });

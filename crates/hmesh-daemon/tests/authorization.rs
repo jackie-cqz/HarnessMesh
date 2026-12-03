@@ -131,6 +131,55 @@ async fn project_grants_sender_identity_ownership_and_approval_are_enforced_over
     let peer = Client::new(&a, &endpoint, &b.card.fingerprint, false, false).expect("peer");
     let other = Client::new(&c, &endpoint, &b.card.fingerprint, false, false).expect("other");
     let owner = Client::new(&b, &endpoint, &b.card.fingerprint, false, true).expect("owner");
+    use hmesh_core::native_delegation::{BEARER_SCHEME, NativeProfile, PROFILE_DIRECTORY};
+    let native_profile: NativeProfile = owner
+        .post(
+            "/local/native/profiles",
+            &json!({"harness":"pi","label":"Native fixture"}),
+        )
+        .await
+        .unwrap();
+    let profile = native_profile.profile_id;
+    let secret =
+        std::fs::read_to_string(b.dir.join(PROFILE_DIRECTORY).join(profile.to_string())).unwrap();
+    let native = Client::local_scoped(
+        &b,
+        &endpoint,
+        &b.card.fingerprint,
+        &format!("{BEARER_SCHEME}{profile}:{}", secret.trim()),
+    )
+    .unwrap();
+    let progress = json!({"state":"working","summary":"fixture","thread":"same-key",
+        "agent":"spoofed label","client":"spoofed client"});
+    assert_eq!(
+        native
+            .post::<_, Value>("/local/progress", &progress)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unauthenticated
+    );
+    let _: NativeProfile = native
+        .post("/local/native/connect", &json!({}))
+        .await
+        .unwrap();
+    let mut override_progress = progress.clone();
+    override_progress["folder"] = json!(project);
+    assert_eq!(
+        native
+            .post::<_, Value>("/local/progress", &override_progress)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let thread: Value = native.post("/local/progress", &progress).await.unwrap();
+    assert_eq!(
+        thread["thread_id"],
+        format!("report:native:{profile}:same-key")
+    );
+    assert_eq!(thread["agent"], "Native fixture");
+    assert_eq!(thread["client"], "pi");
     // Owner-only reference preview must deny peers before reading any local reference.
     let mut onboarding =
         json!({"agent_id":Uuid::new_v4(),"peer_id":a.card.node_id,"config":config.clone()});
@@ -178,13 +227,109 @@ async fn project_grants_sender_identity_ownership_and_approval_are_enforced_over
         TaskSubmit::new(id, "demo", "must not execute"),
     );
     assert!(!envelope.payload.requires_approval);
-    // Pairing is the trust boundary: a paired peer sees the registry with no grant.
-    assert_eq!(
-        peer.get::<Vec<AgentCard>>("/hmesh/v1/agents")
+    // Pairing alone does not expose a newly registered Agent.
+    assert!(
+        peer.get::<Vec<Value>>("/hmesh/v1/agents")
             .await
-            .expect("registry")
-            .len(),
-        1
+            .unwrap()
+            .is_empty()
+    );
+    let access = format!("/local/peers/{}/agent-access", a.card.node_id);
+    let discover = json!({"agent_id":id,"project_id":"demo","mode":"discover"});
+    assert_eq!(
+        peer.post::<_, Value>(&access, &discover)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let legacy_open = json!({"session_id":Uuid::new_v4(),"agent_id":id,"kind":"human",
+        "chain":[],"message":null,"config":{}});
+    assert_eq!(
+        peer.post::<_, Value>("/hmesh/v1/sessions", &legacy_open)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let _: AgentAccess = owner.post(&access, &discover).await.unwrap();
+    let visible: Vec<AgentCard> = peer.get("/hmesh/v1/agents").await.expect("registry");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].availability, "discover_only");
+    assert!(visible[0].probe.version.is_none());
+    let preflight = Envelope::new(a.card.node_id, "task.preflight", envelope.payload.clone());
+    assert_eq!(
+        peer.post::<_, Value>("/hmesh/v1/tasks/preflight", &preflight)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        peer.post::<_, Value>("/hmesh/v1/tasks", &envelope)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let start = json!({"request_id":Uuid::new_v4(),"node_id":b.card.node_id,"target":{"operation":"open","agent_id":id},"message":"must not execute"});
+    assert_eq!(
+        peer.post::<_, Value>("/hmesh/v1/session-requests", &start)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let mut allowed = discover;
+    allowed["mode"] = json!("use");
+    let _: AgentAccess = owner.post(&access, &allowed).await.unwrap();
+    let separate = temp.path().join("other-project");
+    std::fs::create_dir(&separate).unwrap();
+    let extra = store
+        .add_project(&hmesh_core::projects::Project {
+            project_id: "extra".into(),
+            name: "Extra".into(),
+            path: separate,
+            source: hmesh_core::projects::ProjectSource::Added,
+            pinned: false,
+            hidden: false,
+            shared: true,
+            position: 0,
+            created_at: now(),
+            agent_ids: vec![],
+        })
+        .unwrap();
+    let extra_grant = json!({"agent_id":id,"project_id":extra.project_id,"mode":"use"});
+    let _: AgentAccess = owner.post(&access, &extra_grant).await.unwrap();
+    let other_access = format!("/local/peers/{}/agent-access", c.card.node_id);
+    let _: AgentAccess = owner.post(&other_access, &allowed).await.unwrap();
+    store
+        .update_project(&extra.project_id, |project| project.hidden = true)
+        .unwrap();
+    let review: Vec<Value> = owner.get(&access).await.unwrap();
+    let ineffective = review
+        .iter()
+        .find(|entry| entry["project_id"] == extra.project_id)
+        .unwrap();
+    assert_eq!(ineffective["source"], "owner");
+    assert_eq!(ineffective["mode"], "use");
+    assert_eq!(ineffective["effective"], false);
+    assert_eq!(ineffective["reason"], "project_unavailable");
+    assert!(ineffective.get("project_root").is_none());
+    assert_eq!(
+        other
+            .get::<Vec<AgentCard>>("/hmesh/v1/agents")
+            .await
+            .unwrap()[0]
+            .project_ids,
+        ["demo"]
+    );
+    assert!(
+        store
+            .audits()
+            .unwrap()
+            .iter()
+            .any(|row| row["action"] == "agent.access" && row["decision"] == "discover -> use")
     );
     // Its card says which agent it is: no note needed.
     assert!(
@@ -261,7 +406,7 @@ async fn project_grants_sender_identity_ownership_and_approval_are_enforced_over
             .await
             .expect_err("project")
             .code,
-        ErrorCode::ProjectNotFound
+        ErrorCode::PermissionDenied
     );
     let mut injected = serde_json::to_value(&envelope).expect("json");
     injected["payload"]["cwd"] = json!("C:/unregistered");
@@ -402,8 +547,8 @@ async fn project_grants_sender_identity_ownership_and_approval_are_enforced_over
     );
     let artifact_path = format!("/hmesh/v1/tasks/{}/artifacts", finished.task_id);
     let verify_path = format!("/hmesh/v1/tasks/{}/verify", finished.task_id);
-    let allowed: Value = peer.get(&artifact_path).await.unwrap();
-    assert_eq!(allowed["artifacts"], json!(["out/health.json"]));
+    let artifacts: Value = peer.get(&artifact_path).await.unwrap();
+    assert_eq!(artifacts["artifacts"], json!([]));
     let check = json!({"artifact":"out/health.json","expected":{"status":"ok"}});
     assert_eq!(
         other.get::<Value>(&artifact_path).await.unwrap_err().code,
@@ -427,6 +572,47 @@ async fn project_grants_sender_identity_ownership_and_approval_are_enforced_over
         .code,
         ErrorCode::InvalidInput
     );
+    assert_eq!(
+        peer.post::<_, Value>(&verify_path, &check)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let history_path = format!("/hmesh/v1/tasks/{}/verification", finished.task_id);
+    let events_path = format!("/hmesh/v1/tasks/{}/events", finished.task_id);
+    let marker = "fixture-owner-only-expected-value";
+    let _: Value = owner
+        .post(
+            &format!("/local/tasks/{}/verify", finished.task_id),
+            &json!({"artifact":"out/health.json","expected":{"owner_predicate":marker}}),
+        )
+        .await
+        .unwrap();
+    store
+        .append_event(
+            finished.task_id,
+            "run",
+            json!({"type":"tool_output","text":marker}),
+        )
+        .unwrap();
+    assert!(
+        peer.get::<Vec<Value>>(&history_path)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut published: Policy =
+        toml::from_str(&std::fs::read_to_string(b.dir.join("policy.toml")).unwrap()).unwrap();
+    published.artifact_exports.push(ArtifactExport {
+        peer: a.card.node_id,
+        agent: id,
+        project: "demo".into(),
+        paths: vec!["out/health.json".into()],
+    });
+    let _: Policy = owner.post("/local/policy", &published).await.unwrap();
+    let artifacts: Value = peer.get(&artifact_path).await.unwrap();
+    assert_eq!(artifacts["artifacts"], json!(["out/health.json"]));
     let verified: Value = peer.post(&verify_path, &check).await.unwrap();
     assert_eq!(verified["passed"], true);
     assert_eq!(verified["task_id"], finished.task_id.to_string());
@@ -441,11 +627,167 @@ async fn project_grants_sender_identity_ownership_and_approval_are_enforced_over
         .await
         .unwrap();
     assert_eq!(failed["passed"], false);
+    assert!(
+        !peer
+            .get::<Value>(&history_path)
+            .await
+            .unwrap()
+            .to_string()
+            .contains(marker)
+    );
+    assert!(
+        peer.get::<Value>(&history_path)
+            .await
+            .unwrap()
+            .to_string()
+            .contains("original-configuration")
+    );
+    assert!(
+        !peer
+            .get::<Value>(&events_path)
+            .await
+            .unwrap()
+            .to_string()
+            .contains(marker)
+    );
+    published.artifact_exports.clear();
+    let _: Policy = owner.post("/local/policy", &published).await.unwrap();
+    assert!(
+        peer.get::<Vec<Value>>(&history_path)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let scoped_events = peer.get::<Value>(&events_path).await.unwrap();
+    assert!(
+        !scoped_events.to_string().contains(marker)
+            && !scoped_events.to_string().contains("original-configuration")
+    );
+    assert!(
+        scoped_events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["payload"]["disclosure"] == "restricted")
+    );
+    assert!(
+        owner
+            .get::<Value>(&format!("/local/tasks/{}/verification", finished.task_id))
+            .await
+            .unwrap()
+            .to_string()
+            .contains(marker)
+    );
+    assert!(
+        owner
+            .get::<Value>(&format!("/local/tasks/{}/events", finished.task_id))
+            .await
+            .unwrap()
+            .to_string()
+            .contains(marker)
+    );
     assert_eq!(
         store.task(finished.task_id).unwrap().status,
         TaskStatus::Succeeded
     );
     assert_eq!(store.attempt_count(finished.task_id).unwrap(), 1);
+
+    let mut contracted = TaskSubmit::new(id, "demo", "synthetic frozen artifact");
+    contracted.expected_artifacts = Some(vec!["out/health.json".into()]);
+    contracted.acceptance_contract = Some(TaskAcceptanceContract {
+        artifact: "out/health.json".into(),
+        expected: json!({"status":"ok"}),
+    });
+    let frozen = store
+        .admit(
+            b.card.node_id,
+            &Envelope::new(a.card.node_id, "task.submit", contracted),
+            false,
+            20,
+        )
+        .unwrap();
+    let frozen_attempt = store
+        .claim_next()
+        .unwrap()
+        .unwrap()
+        .last_attempt_id
+        .unwrap();
+    store
+        .complete_with_artifacts(
+            frozen.task_id,
+            frozen_attempt,
+            "private-snapshot-configuration",
+            &[hmesh_store::SnapshotEntry {
+                name: "out/health.json".into(),
+                bytes: Some(br#"{"status":"ok"}"#.to_vec()),
+                error: None,
+            }],
+        )
+        .unwrap();
+    let frozen_base = format!("/hmesh/v1/tasks/{}", frozen.task_id);
+    let frozen_route = format!("{frozen_base}/verify-contract");
+    let _: Value = owner
+        .post(&format!("/local/tasks/{}/verify", frozen.task_id), &check)
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.post::<_, Value>(&frozen_route, &json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert!(
+        peer.get::<Vec<Value>>(&format!("{frozen_base}/verification"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let verdict: Value = peer
+        .get(&format!("{frozen_base}/acceptance"))
+        .await
+        .unwrap();
+    assert_eq!(verdict["state"], "restricted");
+    published.acceptance_exports.push(AcceptanceExport {
+        peer: a.card.node_id,
+        task: frozen.task_id,
+    });
+    let _: Policy = owner.post("/local/policy", &published).await.unwrap();
+    let frozen_result: Value = peer.post(&frozen_route, &json!({})).await.unwrap();
+    assert_eq!(frozen_result["passed"], true);
+    assert_eq!(frozen_result["disclosure"], "summary");
+    for key in ["artifact", "assertions", "expected", "configuration_sha256"] {
+        assert!(
+            frozen_result.get(key).is_none(),
+            "restricted frozen field {key}"
+        );
+    }
+    let frozen_history: Vec<Value> = peer
+        .get(&format!("{frozen_base}/verification"))
+        .await
+        .unwrap();
+    assert_eq!(frozen_history, vec![frozen_result.clone(), frozen_result]);
+    let verdict: Value = peer
+        .get(&format!("{frozen_base}/acceptance"))
+        .await
+        .unwrap();
+    assert_eq!(verdict["state"], "passed");
+    assert_eq!(verdict["attempt_id"], frozen_attempt.to_string());
+    published.acceptance_exports.clear();
+    let _: Policy = owner.post("/local/policy", &published).await.unwrap();
+    let events: Vec<TaskEvent> = peer.get(&format!("{frozen_base}/events")).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "verification")
+            .all(|event| event.payload["disclosure"] == "restricted")
+    );
+    assert!(
+        peer.get::<Vec<Value>>(&format!("{frozen_base}/verification"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let request_id = Uuid::new_v4();
     let mut local = TaskSubmit::new(id, "demo", "local owner request");
     local.task_id = request_id;
@@ -496,7 +838,32 @@ async fn project_grants_sender_identity_ownership_and_approval_are_enforced_over
         .await
         .expect("auto access");
     assert_eq!(auto.status, TaskStatus::Queued);
-    // Revoking the pairing is the one switch that removes every peer capability.
+    let pending: Value = peer.post("/hmesh/v1/sessions", &legacy_open).await.unwrap();
+    let session_id = pending["session_id"].as_str().unwrap();
+    allowed["mode"] = json!("private");
+    let _: AgentAccess = owner.post(&access, &allowed).await.unwrap();
+    let hidden = peer
+        .get::<Value>(&format!("/hmesh/v1/sessions/{session_id}/events"))
+        .await
+        .unwrap_err();
+    let missing = peer
+        .get::<Value>(&format!("/hmesh/v1/sessions/{}/events", Uuid::new_v4()))
+        .await
+        .unwrap_err();
+    assert_eq!(hidden.code, ErrorCode::PermissionDenied);
+    assert_eq!(hidden.code, missing.code);
+    assert_eq!(hidden.message, missing.message);
+    assert!(
+        peer.get::<Vec<Value>>("/hmesh/v1/agents")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(peer.get::<Value>(&artifact_path).await.is_err());
+    assert!(peer.get::<Value>("/hmesh/v1/node").await.is_ok());
+    allowed["mode"] = json!("use");
+    let _: AgentAccess = owner.post(&access, &allowed).await.unwrap();
+    // Re-pairing preserves the identity and starts with an empty Agent scope.
     store.revoke_peer(a.card.node_id).expect("revoke trust");
     assert!(peer.get::<Value>("/hmesh/v1/node").await.is_err());
     assert!(peer.get::<Value>("/hmesh/v1/agents").await.is_err());
@@ -508,6 +875,13 @@ async fn project_grants_sender_identity_ownership_and_approval_are_enforced_over
         peer.post::<_, Value>("/hmesh/v1/tasks", &envelope)
             .await
             .is_err()
+    );
+    store.trust_peer(&a.card).unwrap();
+    assert!(
+        peer.get::<Vec<Value>>("/hmesh/v1/agents")
+            .await
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(std::fs::read_dir(&project).expect("project").count(), 1);
     assert_eq!(

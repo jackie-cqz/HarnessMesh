@@ -1,4 +1,5 @@
 //! Local, deterministic repositories only; no harness process or network.
+use hmesh_core::input_patch::PatchBinding;
 use hmesh_core::{AgentConfig, Envelope, GitVersionRequirement, TaskRecord, TaskSubmit};
 use hmesh_runtime::{git_version, workspace};
 use hmesh_store::Store;
@@ -27,6 +28,14 @@ fn git(root: &Path, args: &[&str]) -> String {
         .arg("user.email=fixture@example.invalid")
         .arg("-c")
         .arg("commit.gpgsign=false")
+        .arg("-c")
+        .arg("core.hooksPath=.git/hmesh-disabled-hooks")
+        .arg("-c")
+        .arg("filter.lfs.process=")
+        .arg("-c")
+        .arg("filter.lfs.clean=")
+        .arg("-c")
+        .arg("filter.lfs.required=false")
         .args(args)
         .output()
         .unwrap();
@@ -79,6 +88,188 @@ fn legacy_non_git_project_stays_shared_and_optional_observation_does_not_fail() 
     let prepared = workspace::prepare(&store, &task, &config, &temp.path().join("run")).unwrap();
     assert_eq!(prepared.project.root, config.project.root);
     assert!(store.workspace(task.task_id).unwrap().is_none());
+}
+
+#[test]
+fn pinned_version_requires_declared_checkout_content_without_running_filters() {
+    let (_temp, mut config, first) = setup();
+    let root = &config.project.root;
+    config.project.required_checkout_paths = vec!["file.txt".into()];
+    let initial = GitVersionRequirement::Pinned { commit: first };
+    assert!(git_version::enforce(&config, &initial).is_ok());
+    fs::write(root.join(".gitattributes"), "file.txt filter=custom\n").unwrap();
+    git(root, &["add", ".gitattributes"]);
+    git(root, &["commit", "-m", "add required checkout filter"]);
+    let filtered = GitVersionRequirement::Pinned {
+        commit: git(root, &["rev-parse", "HEAD"]),
+    };
+    let failure = git_version::enforce(&config, &filtered).unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("GIT_CHECKOUT_FILTER_UNSUPPORTED")
+    );
+
+    fs::write(root.join(".gitattributes"), "file.txt filter=lfs\n").unwrap();
+    fs::write(
+        root.join("file.txt"),
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 2048\n",
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "store a large file pointer"]);
+    let lfs = GitVersionRequirement::Pinned {
+        commit: git(root, &["rev-parse", "HEAD"]),
+    };
+    let failure = git_version::enforce(&config, &lfs).unwrap_err();
+    assert!(failure.to_string().contains("GIT_LFS_CONTENT_UNAVAILABLE"));
+
+    let submodule_commit = git(root, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{submodule_commit},vendor"),
+        ],
+    );
+    git(root, &["commit", "-m", "store a submodule reference"]);
+    config.project.required_checkout_paths = vec!["vendor".into()];
+    let linked = GitVersionRequirement::Pinned {
+        commit: git(root, &["rev-parse", "HEAD"]),
+    };
+    let failure = git_version::enforce(&config, &linked).unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("GIT_SUBMODULE_CONTENT_UNAVAILABLE")
+    );
+}
+
+#[test]
+fn input_preview_rejects_staged_renames_and_accepts_tracked_deletion() {
+    let (_temp, source, _) = setup();
+    let root = &source.project.root;
+    git(root, &["mv", "file.txt", "renamed.txt"]);
+    assert!(hmesh_runtime::input_patch::preview(&source, vec!["file.txt".into()]).is_err());
+    git(root, &["reset", "--hard", "HEAD"]);
+    fs::remove_file(root.join("file.txt")).unwrap();
+    let (patch, bytes) =
+        hmesh_runtime::input_patch::preview(&source, vec!["file.txt".into()]).unwrap();
+    assert_eq!(patch.paths, ["file.txt"]);
+    assert!(String::from_utf8_lossy(&bytes).contains("deleted file mode"));
+}
+
+#[test]
+fn approved_input_applies_to_detached_base_without_touching_either_original() {
+    let (temp, source, first) = setup();
+    let target_root = temp.path().join("receiver");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            source.project.root.to_str().unwrap(),
+            target_root.to_str().unwrap(),
+        ],
+    );
+    fs::write(source.project.root.join("file.txt"), "base\nstill base\n").unwrap();
+    git(&source.project.root, &["commit", "-am", "base A"]);
+    let base = git(&source.project.root, &["rev-parse", "HEAD"]);
+    fs::write(source.project.root.join("file.txt"), "staged\nstill base\n").unwrap();
+    git(&source.project.root, &["add", "file.txt"]);
+    fs::write(source.project.root.join("file.txt"), "staged\nfinal é\n").unwrap();
+    fs::write(source.project.root.join("private.txt"), "do not include\n").unwrap();
+    let before = git(&source.project.root, &["status", "--porcelain"]);
+    let index_before = git(&source.project.root, &["show", ":file.txt"]);
+    let (patch, bytes) =
+        hmesh_runtime::input_patch::preview(&source, vec!["file.txt".into()]).unwrap();
+    assert_eq!(patch.base_commit, base);
+    assert!(!String::from_utf8_lossy(&bytes).contains("private.txt"));
+    assert!(hmesh_runtime::input_patch::preview(&source, vec!["private.txt".into()]).is_err());
+    assert!(hmesh_runtime::input_patch::check_bytes(&patch, b"wrong bytes").is_err());
+    let target = config(&target_root);
+    let store = Store::open(&temp.path().join("receiver.sqlite3")).unwrap();
+    let mut request = TaskSubmit::new(Uuid::new_v4(), "fixture", "local patch fixture");
+    request.requires_approval = true;
+    request.git_version = Some(GitVersionRequirement::Pinned {
+        commit: base.clone(),
+    });
+    request.input_patch = Some(patch.clone());
+    let binding = PatchBinding {
+        task_id: request.task_id,
+        agent_id: request.target_agent_id,
+        project_id: request.project_id.clone(),
+        patch,
+    };
+    let sender = Uuid::new_v4();
+    let receiver = Uuid::new_v4();
+    let envelope = Envelope::new(sender, "task.submit", request);
+    let expected = envelope.payload.git_version.as_ref();
+    assert_eq!(
+        git_version::inspect(&target, expected).pinned_available,
+        Some(false)
+    );
+    git(&target_root, &["fetch", "origin", "main"]);
+    assert_eq!(
+        git_version::inspect(&target, expected).pinned_available,
+        Some(true)
+    );
+    let split = bytes.len() / 2;
+    assert_eq!(
+        store
+            .stage_input_patch(sender, receiver, &binding, 0, &bytes[..split])
+            .unwrap(),
+        split
+    );
+    assert!(store.admit(receiver, &envelope, true, 32).is_err());
+    assert_eq!(
+        store
+            .stage_input_patch(sender, receiver, &binding, split, &bytes[split..])
+            .unwrap(),
+        bytes.len()
+    );
+    assert_eq!(
+        store
+            .stage_input_patch(sender, receiver, &binding, 0, &bytes[..split])
+            .unwrap(),
+        bytes.len()
+    );
+    assert!(
+        store
+            .stage_input_patch(sender, receiver, &binding, 0, b"corrupt")
+            .is_err()
+    );
+    assert!(store.admit(receiver, &envelope, false, 32).is_err());
+    let task = store.admit(receiver, &envelope, true, 32).unwrap();
+    assert!(store.claim_next().unwrap().is_none());
+    let digest = hmesh_security::sha256_hex(&serde_json::to_vec(&target).unwrap());
+    store
+        .approve_pending_with_configuration(task.task_id, 600, Some(&digest))
+        .unwrap();
+    let task = store.claim_next().unwrap().unwrap();
+    let prepared = workspace::prepare(&store, &task, &target, &temp.path().join("run")).unwrap();
+    workspace::enforce_prepared(&store, &task, &prepared).unwrap();
+    assert_eq!(git(&prepared.project.root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(
+        fs::read_to_string(prepared.project.root.join("file.txt")).unwrap(),
+        "staged\nfinal é\n"
+    );
+    assert_eq!(git(&target_root, &["rev-parse", "HEAD"]), first);
+    assert_eq!(git(&target_root, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(&source.project.root, &["status", "--porcelain"]),
+        before
+    );
+    assert_eq!(
+        git(&source.project.root, &["show", ":file.txt"]),
+        index_before
+    );
+    fs::write(prepared.project.root.join("file.txt"), "different\n").unwrap();
+    assert!(workspace::enforce_prepared(&store, &task, &prepared).is_err());
 }
 
 #[test]
@@ -226,6 +417,46 @@ fn unavailable_pinned_commit_fails_without_worktree_or_implicit_fetch() {
     assert!(workspace::prepare(&store, &task, &config, &run).is_err());
     assert!(!run.join("workspace").exists());
     assert!(!config.project.root.join(".git/FETCH_HEAD").exists());
+}
+
+#[test]
+fn pinned_worktree_uses_the_original_commit_tree() {
+    let (temp, config, pinned) = setup();
+    let root = &config.project.root;
+    fs::write(root.join("file.txt"), "current branch content\n").unwrap();
+    git(root, &["commit", "-am", "current branch"]);
+    let current = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["replace", &pinned, &current]);
+
+    let requested = GitVersionRequirement::Pinned {
+        commit: pinned.clone(),
+    };
+    let store = Store::open(&temp.path().join("state.sqlite3")).unwrap();
+    let task = task(&store, Some(requested.clone()));
+    assert_eq!(
+        git_version::enforce(&config, &requested)
+            .unwrap()
+            .pinned_available,
+        Some(true)
+    );
+
+    let isolated = workspace::prepare(&store, &task, &config, &temp.path().join("run")).unwrap();
+    let evidence = store.workspace(task.task_id).unwrap().unwrap();
+    assert_eq!(evidence["actual_git"]["commit"], pinned);
+    assert_eq!(
+        fs::read_to_string(isolated.project.root.join("file.txt"))
+            .unwrap()
+            .trim_end(),
+        "first"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("file.txt"))
+            .unwrap()
+            .trim_end(),
+        "current branch content"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), current);
+    assert_eq!(git(root, &["replace", "--list"]), pinned);
 }
 
 #[test]

@@ -98,13 +98,19 @@ try{
  register(a,'reviewer','shop-app',shop,['--state-dir',join(root,'reviewer-state'),'--no-list']);
  const pairing=a.mesh.call(['pair','request','--peer',b.card.endpoint,'--expect-fingerprint',b.card.fingerprint]);
  b.mesh.call(['pair','approve',pairing.request_id,'--expect-fingerprint',a.card.fingerprint]);a.mesh.call(['pair','approve',pairing.request_id,'--expect-fingerprint',b.card.fingerprint]);
+ a.mesh.call(['peers','agent-access',b.card.node_id,'--agent',helper.agent_id,'--project','shop-app','use']);
  const urlA=await panel(a,{...process.env,HMESH_FOLDER_PICKER:pickerScript}),urlB=await panel(b,noPicker);
  browser=await chromium.launch({headless:true,...(process.env.HMESH_CHROME?{executablePath:process.env.HMESH_CHROME}:{})});
- const problems=[];let allowRefusal=false,refusals=0;
+ const problems=[];let allowRefusal=false,refusals=0,revokedSession;
  async function open(url,name){
   const page=await browser.newPage({viewport:{width:1440,height:960}});
   page.on('pageerror',e=>problems.push(`${name}: ${e.message}`));
-  page.on('console',m=>{if(m.type()!=='error')return;if(allowRefusal&&/status of 502/.test(m.text()))refusals++;else problems.push(`${name}: ${m.text()}`);});
+  page.on('console',m=>{
+   if(m.type()!=='error')return;
+   if(allowRefusal&&/status of 502/.test(m.text())){refusals++;return;}
+   if(name==='mac-b'&&revokedSession&&m.location().url.includes(`/api/sessions/${revokedSession}/events`)&&/status of 502/.test(m.text()))return;
+   problems.push(`${name}: ${new URL(m.location().url||page.url()).pathname}: ${m.text()}`);
+  });
   await page.goto(url);await page.locator('#local-name').filter({hasText:name}).waitFor({state:'attached'});
   return page;
  }
@@ -350,6 +356,8 @@ try{
  assert((await projectNames(page)).join('|')==='shop-app|网站|blog','removing a project changed the others');
 
  stage='a paired computer opens a session in the shared project';
+ const sharedProject=await page.evaluate(async()=>unwrap(await api('/projects')).find(project=>project.name==='网站').project_id);
+ a.mesh.call(['peers','agent-access',b.card.node_id,'--agent',helper.agent_id,'--project',sharedProject,'use']);
  const pageB=await open(urlB,'mac-b');
  // mac-b's panel has no stand-in for the folder dialog. On Linux without a
  // desktop session it finds none, so only the path box is offered; macOS
@@ -372,6 +380,7 @@ try{
  await noInternals(pageB,'paired computer new session');
  await pageB.locator('#hero-input').fill('fixture:cwd');await pageB.locator('#hero-send').click();
  await stream(pageB).getByText(`cwd=${site} `).waitFor({timeout:30000});
+ const sharedSession=await pageB.evaluate(()=>conv.record);
  await noInternals(pageB,'paired computer session');
  // The owner sees it in the shared project; the paired computer never sees the folder.
  await until(async()=>{await page.evaluate(()=>loadSessions());return (await rowsIn(projectBlock(page,'网站')).filter({hasText:'fixture:cwd'}).count())===2;},30,'the paired computer\'s session is not listed in the shared project');
@@ -391,6 +400,7 @@ try{
  };
  await pageB.route('**/api/sessions',offlinePeer);
  await until(async()=>{await pageB.evaluate(()=>loadSessions());return await pickerB.isDisabled();},15,'offline project picker is still active');
+ revokedSession=sharedSession.session_id;
  await projectMenu(page,'网站');await share.click();
  await page.waitForFunction(()=>proj.list.some(p=>p.name==='网站'&&!p.shared));
  await pageB.unroute('**/api/sessions',offlinePeer);
@@ -404,6 +414,7 @@ try{
  pageB.on('request',req=>{if(req.method()==='POST'&&new URL(req.url()).pathname==='/api/sessions')attempts.push(req.postDataJSON());});
  assert(await pageB.locator('#hero-send').isDisabled()&&await pageB.locator('#hero-input').inputValue()==='fixture:cwd','draft was cleared or enabled for the wrong directory');
  await pageB.locator('#hero-note').filter({hasText:'重新选择工作目录'}).waitFor();
+ await pageB.locator('#hero-input').press('Enter');
  await pageB.locator('#hero-input').press('Control+Enter');
  await pageB.locator('#hero-input').fill('/');
  await pageB.locator('#new-session').click();
@@ -412,6 +423,9 @@ try{
  await pickerB.selectOption({label:'Agent 自己的目录'});
  await pageB.locator('#hero-input').fill('fixture:cwd');await pageB.locator('#hero-send').click();
  await stream(pageB).getByText(`cwd=${shop} `).waitFor({timeout:30000});
+ await pageB.evaluate(session=>selectSession({...session,_remote:true}),sharedSession);
+ await pageB.locator('#conversation-note').filter({hasText:'执行电脑已收回该会话的访问权限'}).waitFor();
+ assert(!await stream(pageB).getByText(`cwd=${site} `).count(),'revoked conversation kept its previous reply');
  assert(attempts.length===1&&!attempts[0].project_id,'explicit fallback did not open exactly one session in the agent directory');
 
  stage='older daemons keep the flat list';

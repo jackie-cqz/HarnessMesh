@@ -73,6 +73,13 @@ impl TaskTemplate {
             .verification
             .as_ref()
             .map(|check| vec![check.artifact.clone()]);
+        task.acceptance_contract =
+            self.verification
+                .as_ref()
+                .map(|check| crate::TaskAcceptanceContract {
+                    artifact: check.artifact.clone(),
+                    expected: check.expected.clone(),
+                });
         task.validate()?;
         Ok(task)
     }

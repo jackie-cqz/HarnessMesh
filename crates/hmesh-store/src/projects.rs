@@ -47,7 +47,57 @@ fn path_text(path: &Path) -> Result<String> {
         .ok_or_else(|| MeshError::input("the folder path is not valid UTF-8"))
 }
 
+pub(super) fn session_default_in(c: &rusqlite::Connection, agent: Uuid) -> Result<String> {
+    c.query_row(
+        "SELECT coalesce(json_extract(config_json,'$.agent.session_default_project'),project_id) FROM agents WHERE agent_id=?1",
+        [agent.to_string()],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(internal)?
+    .ok_or_else(|| MeshError::new(ErrorCode::AgentUnavailable, "agent not registered"))
+}
+
 impl Store {
+    pub fn set_session_default_project(&self, agent: Uuid, id: Option<&str>) -> Result<String> {
+        if let Some(id) = id {
+            hmesh_core::projects::validate_project_id(id)?;
+        }
+        self.transaction(|tx| {
+            let (raw, retired): (String, bool) = tx.query_row(
+                "SELECT config_json,EXISTS(SELECT 1 FROM retired_agents r WHERE r.agent_id=a.agent_id) FROM agents a WHERE a.agent_id=?1",
+                [agent.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(internal)?.ok_or_else(|| MeshError::new(ErrorCode::AgentUnavailable, "agent not registered"))?;
+            if retired {
+                return Err(MeshError::new(ErrorCode::AgentUnavailable, "restore retired Agent before updating"));
+            }
+            let mut config: AgentConfig = super::decode(&raw)?;
+            let before = config.agent.session_project_id().to_owned();
+            let override_id = id.filter(|id| *id != config.agent.project_id);
+            if let Some(id) = override_id {
+                let found: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE project_id=?1 AND hidden=0)",
+                    [id],
+                    |row| row.get(0),
+                ).map_err(internal)?;
+                if !found {
+                    return Err(not_found());
+                }
+            }
+            config.agent.session_default_project = override_id.map(str::to_owned);
+            let after = config.agent.session_project_id().to_owned();
+            if before != after {
+                tx.execute(
+                    "UPDATE agents SET config_json=?2 WHERE agent_id=?1",
+                    params![agent.to_string(), super::encode(&config)?],
+                ).map_err(internal)?;
+                super::audit_in(tx, None, "agent.session_default", &agent.to_string(), &format!("{before} -> {after}"), Uuid::new_v4())?;
+            }
+            Ok(after)
+        })
+    }
+
     /// Every project, in list order.
     pub fn projects(&self) -> Result<Vec<Project>> {
         self.read(|c| {
@@ -214,6 +264,12 @@ impl Store {
                     "an agent's registered directory can be hidden but not removed",
                 )),
                 Some(_) => {
+                    tx.execute(
+                        "DELETE FROM agent_access WHERE project_id=?1 AND agent_id NOT IN
+                        (SELECT agent_id FROM agents WHERE project_id=?1)",
+                        [id],
+                    )
+                    .map_err(internal)?;
                     tx.execute("DELETE FROM projects WHERE project_id=?1", [id])
                         .map_err(internal)?;
                     Ok(())

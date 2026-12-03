@@ -40,17 +40,35 @@ CLI `task send --artifact RELATIVE_PATH` 可重复指定路径；有契约时先
 
 ## 路由
 
+`GET /hmesh/v1/capabilities` 向当前受信的 mTLS 节点声明所支持的操作契约。响应包含执行节点 ID 和独立版本化的 `features`，配对名片继续沿用原格式。发起端在发送持久会话请求、共享会话续接、Git 版本约束或输入 patch 前核对对应能力。分范围进展、快照下载和验收核验也按各自的能力选择路由。执行端仍逐请求检查授权。
+
+缺少声明的旧节点可以继续使用已有普通任务路由。普通任务的预检省略旧节点不支持的观察字段。已确认的任务后来在执行端找不到时，查询返回 `result_unconfirmed` 并保留最后确认状态，恢复操作保留原 ID 供人工核对。
+
+声明 `execution-ledger-v1` 的节点提供当前 `execution_ledger`。发起端先持久化绑定，再将 `expected_ledger` 随任务提交、输入 patch 或会话轮次发送。执行端拒绝与当前账本不符的写操作。旧节点仍可接收普通任务。已经尝试发送却没有可信账本绑定时，恢复只查询原回执，回执缺失返回待核对。
+
+`receipt-ledger-observation-v1` 提供 GET `/hmesh/v1/tasks/{id}/observation` 和 GET `/hmesh/v1/session-requests/{id}/observation`。响应在同一次经认证的读取中返回 `execution_ledger` 与 `state`。`found` 携带原回执，沿用对应的任务或轮次读取权限。`missing` 表示这个执行账本下查无对应记录。发起端只有在该响应的账本与原请求相符时才可根据缺失重送，并把同一个账本放进重送的 `expected_ledger`。能力查询仍用于首次发送，不能证明另一次查询中查无记录。旧版缺少合并查询时沿用只读接口读取已有回执；查无记录的旧请求进入待核对。
+
+声明 `test-recipes-v1` 的节点支持按固定配方执行测试。`GET /hmesh/v1/test-recipes` 只返回当前 peer 获准使用的配方卡。任务可带 `test_recipe`，绑定配方 ID、修订、目标 Agent、项目、pinned commit 和本机审批。执行端在尝试结束时原子封存测试证据与终态。失败时仅按当前工件授权交付保留路径 `out/hmesh-test-evidence.json`，普通项目文件继续沿用成功快照规则。 [配置与调用](mcp.md#固定测试配方)
+
+声明 `test-delivery-observation-v1` 的节点提供 GET `/hmesh/v1/tasks/{id}/test-delivery`。需要原任务读取权和当前的固定测试证据读取权。响应绑定 `attempt_id`，含 `process_exit`、封存 `state` 和失败观测时间。schema 23 在工件事务之前独立持久化已观察的退出，并保留快照的大小和 SHA-256。封存提交前发生错误时重试保存失败记录，保持原执行和快照事务的一次性。迁移会从仍存续的旧快照正文补齐清单摘要。已提前清理正文的旧记录保留未知摘要。
+
+声明 `agent-project-access-v1` 的节点按配对电脑、Agent 和项目校验发现权与使用权。只有 owner 能 GET/POST `/local/peers/{id}/agent-access`。设置请求包含 `agent_id`、`project_id` 和 `mode`，模式为 `private`、`discover` 或 `use`。查询包括有效性、来源和失效原因，不返回目录路径。schema 20 迁移显式保留当时的已配对范围。普通任务的现有 wire 字段仍可用于旧节点。
+
+本机状态声明 `recent-requests-v1` 时，owner GET `/local/recent-requests` 可按 `kind`、`node_id`、`since`、`limit` 和 `cursor` 分页读取本机留存的发出请求。返回 `requests` 和 `next_cursor`，内容为请求身份、时间和已确认的状态。schema 21 为发出会话请求记录本机留存及确认时间。旧会话缺少时间戳时保留未知。列表查询不联系对端。打开某条记录后分别使用原任务或原轮次的 GET 回执接口，按执行端当前授权读取。
+
+`task-approval-replacement-v1` 的执行端在审批时记录执行配置摘要和模型服务配置引用。schema 22 要求升级前已批准且仍排队的请求重新审批。审批到期或确认配置、授权、版本变化致使未启动时，owner 与仍获准访问的原始发起方可用 GET `/hmesh/v1/tasks/{id}/approval-stop` 读取 `{reason,attempt_id,observed_at}`，缺少证据时返回 `null`。发起端在当前回执确认后显示此证据。支持该能力的节点可接收 `TaskSubmit.replaces_request_id`，绑定同一发起方、执行电脑、Agent 和项目的旧请求。新请求必须进入执行端本机审批，仍使用各自请求 ID 去重。省略该字段时保持原有 wire 格式。
+
 | 边界 | 路由 | 授权 |
 |---|---|---|
 | 配对引导 | GET `/hmesh/v1/hello`, GET `/hmesh/v1/pair/challenge`, POST `/hmesh/v1/pair/requests` | 匿名 TLS 客户端可请求；仍须验证目标证书 pin，受速率限制 |
 | 节点/Agent | GET `/hmesh/v1/node`, GET `/hmesh/v1/agents` | 当前信任的 mTLS 身份；Agent 列表受项目/Agent grant 过滤 |
 | Agent 类型说明 | GET `/hmesh/v1/agents/kinds` | 当前配对的 mTLS 身份。返回 `[{agent_id,kind,label}]`，补充 Agent 卡片上的类型。例如 Hermes 的卡片写 `harness: "acp"`，类型说明写 `kind: "hermes"` 和 `label: "Hermes Agent"`。调用方允许类型说明中包含未知字段。老版本返回 404 时，调用方沿用卡片上的类型。 |
-| 共享项目 | GET `/hmesh/v1/projects` | 当前配对的 mTLS 身份；只返回 owner 标为共享且没有隐藏的项目 `{project_id,name}`，不含路径；隐藏只是不再列出，取消共享才会拒绝。老版本返回 404，调用方当作没有共享项目；面板和 MCP 只会选对方列出的共享项目，所以只对新版本电脑带 `project_id`；直接调用 owner API 给老版本电脑带了它，老版本会因为不认识字段而拒绝 |
-| 入站提交 | POST `/hmesh/v1/tasks` | 当前信任、项目/Agent 的 task.submit grant、可运行验证和本机审批 |
-| 执行条件预检 | POST `/hmesh/v1/tasks/preflight` | 当前可信 mTLS 身份；须有当前项目/Agent 的 agent.read 或 task.submit grant，只有 agent.read 不代表可提交任务 |
-| 任务读取 | GET `/hmesh/v1/tasks/{id}`, `/events?after=N`, `/verification` | 原始发起 Node 或执行端 owner |
+| 共享项目 | GET `/hmesh/v1/projects` | 当前配对的 mTLS 身份；返回仍共享且调用者有权发现的项目 `{project_id,name}`，路径留在执行端。老版本返回 404 时调用方当作没有共享项目 |
+| 入站提交 | POST `/hmesh/v1/tasks` | 当前信任、项目与 Agent 的使用权、可运行验证和本机审批 |
+| 执行条件预检 | POST `/hmesh/v1/tasks/preflight` | 当前可信 mTLS 身份及对应项目与 Agent 的使用权 |
+| 任务读取 | GET `/hmesh/v1/tasks/{id}`, `/events?after=N`, `/verification` | 仍获准使用对应范围的原始发起 Node，或执行端 owner |
 | 原任务预检 | GET `/hmesh/v1/tasks/{id}/preflight` | 任务读取权限及当前项目/Agent 授权检查 |
-| 工件核验 | GET `/hmesh/v1/tasks/{id}/artifacts`, POST `/hmesh/v1/tasks/{id}/verify` | 原始发起 Node，当前信任、task.submit grant 和执行端 artifact_paths；owner 使用本机 API |
+| 工件核验 | GET `/hmesh/v1/tasks/{id}/artifacts`, POST `/hmesh/v1/tasks/{id}/verify` | 原始发起 Node，当前信任、项目与 Agent 的使用权及执行端 artifact_paths；下载正文另查 export grant |
 | 任务取消 | POST `/hmesh/v1/tasks/{id}/cancel` | 同上；必须证实停止才确认取消 |
 | 服务卡 | GET `/hmesh/v1/services`, `/{id}` | 当前信任的 mTLS 身份及服务 owner 的精确 peer 白名单 |
 | HTTP 服务调用 | POST `/hmesh/v1/services/{id}/http` | 同上，调用前及释放缓冲响应前重查租约/授权 |
@@ -68,6 +86,12 @@ owner POST `/local/tasks/preflight` 接受 `{peer_id,request_id,task}`，由本�
 配置摘要和时间属于本次观察，不锁定之后的整份 Agent 配置。带契约的任务在提交、批准和执行时重新检查工件声明；执行器另外核对本次 attempt 实际捕获的执行配置，再使用该配置采集完成快照。权限或声明不再满足契约时会阻止继续执行，之后增加路径不能给旧快照补造文件。
 
 能力通过 owner status 的 `api_features` 中 `task-preflight-v1` 声明。新版原发起端和执行端才能完成跨机预检；旧远端缺接口或暂不可达时报告 `ready=false` / 预检不可用，不能视为通过。此可选协议扩展保持数据库 schema 8，没有新增 migration；旧版无字段任务的序列化不变。
+
+### Git 输入传输
+
+`task-git-input-v1` 使用认证后的 `POST /hmesh/v1/input-patches/chunk`，每次发送 `binding`、`expected_ledger`、以字节计的 `offset` 和不超过 64 KiB 原始内容的 `data_base64`。绑定包含任务、Agent、项目及基础提交、相对路径、总大小和完整 SHA-256。执行端逐段校验配对身份、目标使用权、输入接收授权和账本。按连续偏移持久化，允许内容和绑定相同的已收段重试。全部校验后才可用原请求创建待审批任务。
+
+`POST /hmesh/v1/input-patches/cursor` 只接收 `binding` 和 `expected_ledger`，返回已存偏移 `next_offset` 和 `prefix_sha256`。与上传使用同样的授权检查。发起端比对相同长度的本机冻结内容后继续传输。支持输入但缺少该路由的旧节点仍可从零重送相同分段。schema 26 在发起端记录 owner 已审阅的准确绑定。预览 ID 和本机原路径留在发起端，旧暂存记录不充当 owner 的传输确认。 [Git 交接操作](mcp.md#交接未提交的-git-改动)
 
 ### 面板版本与交接
 

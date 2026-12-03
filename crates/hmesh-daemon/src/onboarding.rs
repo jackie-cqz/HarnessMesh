@@ -60,8 +60,14 @@ fn inspect(s: &AppState, body: &mut OnboardingRequest) -> std::result::Result<Va
         )
         .map_err(internal)?,
     );
+    let access_command = body.peer_id.map(|peer| {
+        format!(
+            "hmesh peers agent-access {peer} --agent {} --project {} use",
+            body.agent_id, body.config.agent.project_id
+        )
+    });
     Ok(
-        json!({"agent_id":body.agent_id,"name":body.config.agent.name,"project_id":body.config.agent.project_id,"project_root":body.config.project.root,"workspace_mode":body.config.project.workspace_mode,"harness":body.config.agent.harness,"launch_args":body.config.launch_args(),"model":body.config.adapter.model,"references":references,"configuration_sha256":digest,"policy_preview":toml::to_string_pretty(&policy).map_err(internal)?,"policy_applied":false,"model_called":false}),
+        json!({"agent_id":body.agent_id,"name":body.config.agent.name,"project_id":body.config.agent.project_id,"project_root":body.config.project.root,"workspace_mode":body.config.project.workspace_mode,"harness":body.config.agent.harness,"launch_args":body.config.launch_args(),"model":body.config.adapter.model,"references":references,"configuration_sha256":digest,"policy_preview":toml::to_string_pretty(&policy).map_err(internal)?,"agent_access_command":access_command,"policy_applied":false,"model_called":false}),
     )
 }
 pub async fn preview(

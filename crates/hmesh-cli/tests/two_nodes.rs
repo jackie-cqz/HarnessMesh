@@ -164,6 +164,851 @@ async fn rejected_start(dir: &Path) {
 }
 
 #[tokio::test]
+async fn native_mcp_only_source_previews_an_explicit_local_project() {
+    use hmesh_core::{
+        native_delegation::{DelegationScope, NativeProfile},
+        projects::{Project, ProjectSource},
+    };
+    use hmesh_store::Store;
+    use uuid::Uuid;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("source-node");
+    cli(&dir, &["init", "--name", "source-node", "--port", "0"]);
+    let instance = Instance::load(&dir).unwrap();
+    let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+    let profile = NativeProfile {
+        profile_id: Uuid::new_v4(),
+        harness: HarnessKind::Pi,
+        label: "Pi".into(),
+        registered_at: None,
+        last_connected_at: None,
+        discoverable: false,
+        scope: DelegationScope::Local,
+        local_generation: 1,
+        cross_generation: 1,
+    };
+    store
+        .add_native_profile(&profile, "test-only credential digest")
+        .unwrap();
+    store.note_native_connection(profile.profile_id).unwrap();
+
+    let make_repo = |name: &str, marker: &str| -> String {
+        let path = root.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        let git = |args: &[&str]| -> String {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&path)
+                .args([
+                    "-c",
+                    "user.name=Mesh fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=.git/hmesh-disabled-hooks",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().into()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(path.join("example.txt"), format!("base {marker}\n")).unwrap();
+        git(&["add", "example.txt"]);
+        git(&["commit", "-m", "base"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        std::fs::write(path.join("example.txt"), format!("change {marker}\n")).unwrap();
+        store
+            .add_project(&Project {
+                project_id: name.into(),
+                name: name.into(),
+                path: path.canonicalize().unwrap(),
+                source: ProjectSource::Added,
+                pinned: false,
+                hidden: false,
+                shared: false,
+                position: 0,
+                created_at: now(),
+                agent_ids: vec![],
+            })
+            .unwrap();
+        head
+    };
+    make_repo("default", "unselected marker");
+    let expected = make_repo("selected", "selected marker");
+    let _daemon = daemon(&dir);
+    ready(&dir).await;
+    let reply = cli(
+        &dir,
+        &[
+            "workspace",
+            "input",
+            &Uuid::new_v4().to_string(),
+            "--agent",
+            &profile.profile_id.to_string(),
+            "--peer",
+            &instance.card.node_id.to_string(),
+            "--target-agent",
+            &Uuid::new_v4().to_string(),
+            "--project",
+            "executor-demo",
+            "--source-project",
+            "selected",
+            "--path",
+            "example.txt",
+        ],
+    );
+    assert_eq!(reply["source_project_id"], "selected");
+    assert_eq!(reply["input_patch"]["base_commit"], expected);
+    let diff = reply["diff"].as_str().unwrap();
+    assert!(diff.contains("+change selected marker") && !diff.contains("unselected marker"));
+}
+
+#[tokio::test]
+async fn restored_executor_does_not_replay_requests_with_lost_acknowledgements() {
+    use axum::{Json, extract::Request, http::StatusCode, middleware, response::IntoResponse};
+    use hmesh_core::sessions::{SessionTurnRequest, SessionTurnTarget};
+    use hmesh_daemon::{AppState, RemoteTask, router};
+    use hmesh_store::{OutboundRequestKind, Store};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::{net::TcpListener, sync::watch};
+    use uuid::Uuid;
+
+    async fn node(path: &Path) -> (Arc<Instance>, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = NodeConfig::default();
+        config.node.listen_port = listener.local_addr().unwrap().port();
+        let instance = Instance::init(path, config).unwrap();
+        (Arc::new(instance), listener)
+    }
+    fn approve_restore(dir: &Path, origin: Uuid) {
+        let review = cli(dir, &["backup", "review"]);
+        cli(
+            dir,
+            &[
+                "backup",
+                "resume",
+                "--review-id",
+                review["restore_review"]["review_id"].as_str().unwrap(),
+                "--policy",
+                dir.join("policy.toml").to_str().unwrap(),
+                "--keep-peer",
+                &origin.to_string(),
+            ],
+        );
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (a, a_listener) = node(&root.path().join("origin")).await;
+    let (b, b_listener) = node(&root.path().join("executor")).await;
+    let executor_addr = b_listener.local_addr().unwrap();
+    let a_store = Store::open(&a.dir.join("state.sqlite3")).unwrap();
+    let b_store = Store::open(&b.dir.join("state.sqlite3")).unwrap();
+    a_store.trust_peer(&b.card).unwrap();
+    b_store.trust_peer(&a.card).unwrap();
+    let policy = Policy {
+        peers: PeerAccessPolicy {
+            default: PeerAccess::Confirm,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    std::fs::write(
+        b.dir.join(&b.config.security.policy_file),
+        toml::to_string(&policy).unwrap(),
+    )
+    .unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let agent_id = Uuid::new_v4();
+    let config = serde_json::from_value(json!({
+        "agent":{"name":"receipt-fixture","harness":"pi","project_id":"demo","mode":"managed"},
+        "project":{"root":project,"allowed_tools":["read"],"require_remote_task_approval":true},
+        "adapter":{"executable":std::env::current_exe().unwrap(),"provider":"fixture","model":"fixture"}
+    })).unwrap();
+    let card = serde_json::from_value(json!({
+        "agent_id":agent_id,"node_id":b.card.node_id,"name":"receipt-fixture","harness":"pi","project_ids":["demo"],"availability":"idle","capabilities":[],
+        "probe":{"installed":true,"version":"fixture","version_supported":true,"protocol_probe":"fixture","authentication":"fixture","managed_run":"passed","streaming":"fixture","cancel":"not_checked","session_resume":"unsupported","unavailable_reason":null}
+    })).unwrap();
+    b_store.register_agent(&card, &config).unwrap();
+    let grant = AgentAccess {
+        peer_id: a.card.node_id,
+        agent_id,
+        project_id: "demo".into(),
+        mode: AgentAccessMode::Use,
+    };
+    b_store.set_agent_access(&grant).unwrap();
+    let original_ledger = b_store.execution_ledger().unwrap();
+    let backup = root.path().join("backup");
+    cli(
+        &b.dir,
+        &["backup", "create", "--out", backup.to_str().unwrap()],
+    );
+
+    let serve = |instance: Arc<Instance>,
+                 store: Store,
+                 listener,
+                 drop_ack: bool,
+                 stale_ledger: Option<Uuid>| {
+        let (stop, receiver) = watch::channel(false);
+        let received = Arc::new(AtomicUsize::new(0));
+        let observed = received.clone();
+        let app = router(AppState::load(instance.clone(), store.clone(), stop.clone()).unwrap())
+            .layer(middleware::from_fn(move |request: Request, next: middleware::Next| {
+                let received = received.clone();
+                async move {
+                    let admit = request.method() == "POST" &&
+                        matches!(request.uri().path(), "/hmesh/v1/tasks" | "/hmesh/v1/session-requests");
+                    let advertise = request.uri().path() == "/hmesh/v1/capabilities";
+                    if admit {
+                        received.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let response = next.run(request).await;
+                    if let Some(ledger) = stale_ledger.filter(|_| advertise && response.status().is_success()) {
+                        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                        let mut capabilities: Value = serde_json::from_slice(&bytes).unwrap();
+                        capabilities["execution_ledger"] = json!(ledger);
+                        return Json(capabilities).into_response();
+                    }
+                    if admit && response.status().is_success() && drop_ack {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                            "error":MeshError::new(ErrorCode::PeerUnreachable, "fixture lost the acknowledgement")
+                        }))).into_response();
+                    }
+                    response
+                }
+            }));
+        let server = tokio::spawn(hmesh_transport::serve(
+            listener,
+            app,
+            Arc::new(move || instance.server_config(&store.peers()?)),
+            receiver,
+        ));
+        (stop, server, observed)
+    };
+    let (a_stop, a_server, _) = serve(a.clone(), a_store.clone(), a_listener, false, None);
+    let (b_stop, b_server, _) = serve(b.clone(), b_store.clone(), b_listener, true, None);
+    let origin = Client::new(&a, &a.card.endpoint, &a.card.fingerprint, false, true).unwrap();
+    let mut task = RemoteTask {
+        request_id: Uuid::new_v4(),
+        peer_id: b.card.node_id,
+        task: TaskSubmit::new(agent_id, "demo", "lost task receipt"),
+    };
+    let mut turn = SessionTurnRequest {
+        request_id: Uuid::new_v4(),
+        node_id: b.card.node_id,
+        target: SessionTurnTarget::Open {
+            agent_id,
+            project_id: None,
+        },
+        message: "lost turn receipt".into(),
+        expected_ledger: None,
+        origin_authorization: None,
+    };
+    let task_id = task.task.task_id;
+    let turn_id = turn.request_id;
+    assert_eq!(
+        origin
+            .post::<_, TaskRecord>("/local/tasks/submit", &task)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PeerUnreachable
+    );
+    let observation: Value = origin.post("/local/session-requests", &turn).await.unwrap();
+    assert_eq!(observation["observation"], "executor_unreachable");
+    assert_eq!(
+        b_store.task(task_id).unwrap().status,
+        TaskStatus::PendingApproval
+    );
+    assert!(
+        b_store
+            .session_turn_receipt(a.card.node_id, turn_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(a_store.cached_outbound_task(task_id).unwrap().is_none());
+    assert!(
+        a_store
+            .outbound_session_request(turn_id)
+            .unwrap()
+            .unwrap()
+            .1
+            .is_none()
+    );
+    for (kind, id) in [
+        (OutboundRequestKind::Task, task.request_id),
+        (OutboundRequestKind::Session, turn_id),
+    ] {
+        assert!(
+            a_store
+                .outbound_ledger_matches(kind, id, b.card.node_id, Some(original_ledger))
+                .unwrap()
+        );
+        assert!(
+            !a_store
+                .outbound_ledger_matches(kind, id, b.card.node_id, None)
+                .unwrap()
+        );
+    }
+
+    b_stop.send(true).unwrap();
+    b_server.await.unwrap().unwrap();
+    drop(b_store);
+    std::fs::rename(&b.dir, root.path().join("pre-restore")).unwrap();
+    cli(
+        &b.dir,
+        &["backup", "restore", "--from", backup.to_str().unwrap()],
+    );
+    let task_path = format!("/local/requests/{}", task.request_id);
+    let turn_path = format!("/local/session-requests/{turn_id}");
+    {
+        let restored = Arc::new(Instance::load(&b.dir).unwrap());
+        let b_store = Store::open(&b.dir.join("state.sqlite3")).unwrap();
+        let listener = TcpListener::bind(executor_addr).await.unwrap();
+        let (b_stop, b_server, sent) = serve(restored, b_store, listener, false, None);
+        for path in [&task_path, &turn_path] {
+            let status: Value = origin.get(path).await.unwrap();
+            assert_eq!(status["observation"], "result_unconfirmed");
+        }
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        b_stop.send(true).unwrap();
+        b_server.await.unwrap().unwrap();
+    }
+    approve_restore(&b.dir, a.card.node_id);
+    let restored = Arc::new(Instance::load(&b.dir).unwrap());
+    assert_eq!(restored.card.node_id, b.card.node_id);
+    assert_eq!(restored.card.fingerprint, b.card.fingerprint);
+    let b_store = Store::open(&b.dir.join("state.sqlite3")).unwrap();
+    assert_ne!(b_store.execution_ledger().unwrap(), original_ledger);
+    b_store.set_agent_access(&grant).unwrap();
+    let listener = TcpListener::bind(executor_addr).await.unwrap();
+    let (b_stop, b_server, sent) = serve(
+        restored.clone(),
+        b_store.clone(),
+        listener,
+        false,
+        Some(original_ledger),
+    );
+    let executor = Client::new(&a, &b.card.endpoint, &b.card.fingerprint, false, false).unwrap();
+    let advertised: Value = executor.get("/hmesh/v1/capabilities").await.unwrap();
+    assert_eq!(advertised["execution_ledger"], json!(original_ledger));
+    let (_, mut stale_task) = a_store.outbound_request(task.request_id).unwrap();
+    stale_task.expected_ledger = Some(original_ledger);
+    let mut stale_turn = turn.clone();
+    stale_turn.expected_ledger = Some(original_ledger);
+    assert_eq!(
+        executor
+            .post::<_, Value>("/hmesh/v1/tasks", &stale_task)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::TaskConflict
+    );
+    assert_eq!(
+        executor
+            .post::<_, Value>("/hmesh/v1/session-requests", &stale_turn)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::TaskConflict
+    );
+    for path in [&task_path, &turn_path] {
+        let status: Value = origin.get(path).await.unwrap();
+        assert_eq!(status["observation"], "result_unconfirmed");
+    }
+    let explicit_writes = sent.load(Ordering::Relaxed);
+    assert_eq!(
+        origin
+            .post::<_, TaskRecord>(&format!("{task_path}/recover"), &json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::TaskConflict
+    );
+    let status: Value = origin.post("/local/session-requests", &turn).await.unwrap();
+    assert_eq!(status["observation"], "result_unconfirmed");
+    assert_eq!(
+        origin
+            .post::<_, TaskRecord>("/local/tasks/submit", &task)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::TaskConflict
+    );
+    assert_eq!(
+        sent.load(Ordering::Relaxed),
+        explicit_writes,
+        "abandoned requests bypassed the coherent observation"
+    );
+    assert_eq!(
+        b_store.task(task_id).unwrap_err().code,
+        ErrorCode::TaskUnknown
+    );
+    assert!(
+        b_store
+            .session_turn_receipt(a.card.node_id, turn_id)
+            .unwrap()
+            .is_none()
+    );
+
+    b_stop.send(true).unwrap();
+    b_server.await.unwrap().unwrap();
+    let listener = TcpListener::bind(executor_addr).await.unwrap();
+    let (b_stop, b_server, sent) = serve(restored, b_store.clone(), listener, false, None);
+
+    task.request_id = Uuid::new_v4();
+    task.task.task_id = Uuid::new_v4();
+    turn.request_id = Uuid::new_v4();
+    let mut envelope = Envelope::new(a.card.node_id, "task.submit", task.task.clone());
+    envelope.request_id = task.request_id;
+    a_store
+        .remember_outbound(b.card.node_id, &envelope)
+        .unwrap();
+    a_store.remember_session_request(&turn).unwrap();
+    let restored_ledger = b_store.execution_ledger().unwrap();
+    for (kind, id) in [
+        (OutboundRequestKind::Task, task.request_id),
+        (OutboundRequestKind::Session, turn.request_id),
+    ] {
+        assert!(
+            a_store
+                .reserve_first_dispatch(kind, id, b.card.node_id, Some(restored_ledger))
+                .unwrap()
+        );
+    }
+    let task_path = format!("/local/requests/{}", task.request_id);
+    let task_observation: Value = origin.get(&task_path).await.unwrap();
+    assert_eq!(task_observation["observation"], "not_found_at_executor");
+    let session_observation: Value = origin
+        .get(&format!("/local/session-requests/{}", turn.request_id))
+        .await
+        .unwrap();
+    assert_eq!(session_observation["observation"], "not_received");
+    let admitted: TaskRecord = origin
+        .post(&format!("{task_path}/recover"), &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(admitted.status, TaskStatus::PendingApproval);
+    let status: Value = origin.post("/local/session-requests", &turn).await.unwrap();
+    assert_eq!(status["observation"], "confirmed");
+    let same: Value = origin.post("/local/session-requests", &turn).await.unwrap();
+    assert_eq!(same["turn_id"], status["turn_id"]);
+    let same: TaskRecord = origin.post("/local/tasks/submit", &task).await.unwrap();
+    assert_eq!(same.task_id, admitted.task_id);
+    assert_eq!(sent.load(Ordering::Relaxed), 2);
+    b_stop.send(true).unwrap();
+    b_server.await.unwrap().unwrap();
+    drop(b_store);
+
+    // A different ledger can still provide a surviving receipt from its backup.
+    let with_receipts = root.path().join("with-receipts");
+    cli(
+        &b.dir,
+        &["backup", "create", "--out", with_receipts.to_str().unwrap()],
+    );
+    std::fs::rename(&b.dir, root.path().join("before-receipt-restore")).unwrap();
+    cli(
+        &b.dir,
+        &[
+            "backup",
+            "restore",
+            "--from",
+            with_receipts.to_str().unwrap(),
+        ],
+    );
+    approve_restore(&b.dir, a.card.node_id);
+    let restored = Arc::new(Instance::load(&b.dir).unwrap());
+    let b_store = Store::open(&b.dir.join("state.sqlite3")).unwrap();
+    assert_ne!(b_store.execution_ledger().unwrap(), restored_ledger);
+    b_store.set_agent_access(&grant).unwrap();
+    let listener = TcpListener::bind(executor_addr).await.unwrap();
+    let (b_stop, b_server, sent) = serve(restored, b_store, listener, false, None);
+    let same: Value = origin.get(&task_path).await.unwrap();
+    assert_eq!(same["task_id"], json!(admitted.task_id));
+    assert_eq!(same["observation"], "confirmed");
+    let same: Value = origin
+        .get(&format!("/local/session-requests/{}", turn.request_id))
+        .await
+        .unwrap();
+    assert_eq!(same["observation"], "confirmed");
+    assert_eq!(same["turn_id"], status["turn_id"]);
+    assert_eq!(sent.load(Ordering::Relaxed), 0);
+    b_stop.send(true).unwrap();
+    a_stop.send(true).unwrap();
+    b_server.await.unwrap().unwrap();
+    a_server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn restored_node_requires_review_and_leaves_saved_work_inactive() {
+    use hmesh_core::{
+        development::{PlannedTask, TaskTemplate, WorkflowRun, WorkflowSpec, WorkflowStage},
+        projects::{Project, ProjectSource},
+        sessions::{
+            SessionRecord, SessionStatus, SessionTurnRequest, SessionTurnStatus, SessionTurnTarget,
+        },
+    };
+    use hmesh_store::Store;
+    use uuid::Uuid;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("executor");
+    cli(&dir, &["init", "--name", "restore-test", "--port", "0"]);
+    let b = Instance::load(&dir).unwrap();
+    let a_dir = root.path().join("retained");
+    cli(&a_dir, &["init", "--name", "retained", "--port", "0"]);
+    let a = Instance::load(&a_dir).unwrap();
+    let _origin = daemon(&a_dir);
+    let a_card = ready(&a_dir).await;
+    let c = Instance::init(&root.path().join("revoked"), NodeConfig::default()).unwrap();
+    let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+    for peer in [&a_card, &c.card] {
+        store.trust_peer(peer).unwrap();
+    }
+    let sender = a.card.node_id;
+    let target = b.card.node_id;
+    let agent = Uuid::new_v4();
+    let config: AgentConfig = serde_json::from_value(json!({
+        "agent":{"name":"fixture","harness":"acp","project_id":"fixture"},
+        "project":{"root":std::fs::canonicalize(root.path()).unwrap(),"allowed_tools":["read"]},
+        "adapter":{"executable":root.path().join("deliberately-missing-fixture")}
+    }))
+    .unwrap();
+    let card: AgentCard = serde_json::from_value(json!({
+        "agent_id":agent,"node_id":target,"name":"fixture","harness":"acp","project_ids":["fixture"],"availability":"idle","capabilities":[],
+        "probe":{"installed":true,"version":"fixture","version_supported":true,"protocol_probe":"fixture","authentication":"fixture","managed_run":"passed","streaming":"fixture","cancel":"fixture","session_resume":"fixture","unavailable_reason":null}
+    })).unwrap();
+    store.register_agent(&card, &config).unwrap();
+    let agent_grant = AgentAccess {
+        peer_id: sender,
+        agent_id: agent,
+        project_id: "fixture".into(),
+        mode: AgentAccessMode::Use,
+    };
+    store.set_agent_access(&agent_grant).unwrap();
+    let queue_request = Envelope::new(
+        sender,
+        "task.submit",
+        TaskSubmit::new(agent, "fixture", "saved queue"),
+    );
+    let queued = store.admit(target, &queue_request, false, 20).unwrap();
+    let pending = Uuid::new_v4();
+    let conversation = Uuid::new_v4();
+    let turn = Uuid::new_v4();
+    let session: SessionRecord = serde_json::from_value(json!({
+        "node_id":target,"agent_id":agent,"agent_name":"fixture","project_id":"fixture",
+        "session_id":conversation,"status":"idle","title":"Saved conversation","turns":1,
+        "origin":{"node_id":target,"root_node_id":target,"kind":"human","chain":[]},
+        "approver":"local","created_at":now(),"updated_at":now(),
+        "cwd":std::fs::canonicalize(root.path()).unwrap()
+    }))
+    .unwrap();
+    store.create_session(&session).unwrap();
+    store
+        .append_session_event(
+            conversation,
+            "assistant_message",
+            &json!({"text":"private snapshot marker"}),
+        )
+        .unwrap();
+    let mut pending_session = session.clone();
+    pending_session.session_id = pending;
+    pending_session.origin.node_id = sender;
+    pending_session.origin.root_node_id = sender;
+    pending_session.cwd = None;
+    pending_session.status = SessionStatus::PendingApproval;
+    pending_session.pending_message = Some("saved approval".into());
+    pending_session.active_turn_id = Some(Uuid::new_v4());
+    store
+        .admit_session_turn(&pending_session, true, sender, turn, "fixture digest", &[])
+        .unwrap();
+    store
+        .add_project(&Project {
+            project_id: "fixture".into(),
+            name: "fixture".into(),
+            path: std::fs::canonicalize(root.path()).unwrap(),
+            source: ProjectSource::Agent,
+            pinned: false,
+            hidden: false,
+            shared: true,
+            position: 0,
+            created_at: now(),
+            agent_ids: vec![],
+        })
+        .unwrap();
+    let spec: WorkflowSpec = WorkflowSpec {
+        id: Uuid::new_v4(),
+        name: "Saved workflow".into(),
+        max_total_timeout_seconds: 900,
+        stages: vec![WorkflowStage {
+            name: "first".into(),
+            goal: "saved work".into(),
+            repair: None,
+            max_repairs: 0,
+            template: TaskTemplate {
+                id: Uuid::new_v4(),
+                revision: 1,
+                name: "Fixture".into(),
+                peer_id: target,
+                agent_id: agent,
+                project_id: "fixture".into(),
+                goal: "fixture".into(),
+                limits: RunLimits::default(),
+                expected_tools: None,
+                verification: None,
+            },
+        }],
+    };
+    let planned = PlannedTask {
+        request_id: Uuid::new_v4(),
+        peer_id: target,
+        task: spec.stages[0]
+            .template
+            .task(Uuid::new_v4(), "saved work")
+            .unwrap(),
+    };
+    let workflow = spec.id;
+    let planned_id = planned.request_id;
+    store
+        .managed_create(
+            "workflow",
+            workflow,
+            &WorkflowRun {
+                spec,
+                state: "running".into(),
+                stage: 0,
+                repair_index: 0,
+                plans: vec![vec![planned]],
+                reports: vec![],
+                last_error: None,
+                updated_at: now(),
+                revision: 0,
+            },
+        )
+        .unwrap();
+    let policy: Policy = serde_json::from_value(json!({"session_shares":[{
+        "peer":sender,"session":conversation,"access":{"list":true,"read_history":true}
+    }]}))
+    .unwrap();
+    std::fs::write(dir.join("policy.toml"), toml::to_string(&policy).unwrap()).unwrap();
+    let reviewed_policy = root.path().join("reviewed.toml");
+    std::fs::write(
+        &reviewed_policy,
+        toml::to_string(&Policy::default()).unwrap(),
+    )
+    .unwrap();
+    let backup = root.path().join("backup");
+    cli(
+        &dir,
+        &["backup", "create", "--out", backup.to_str().unwrap()],
+    );
+    let session_path = format!("/hmesh/v1/session-directory/{conversation}/events");
+    let peer_client = |peer: &Instance, card: &NodeCard| {
+        Client::new(peer, &card.endpoint, &card.fingerprint, false, false).unwrap()
+    };
+
+    let mut before = daemon(&dir);
+    let card = ready(&dir).await;
+    // Ordinary startup still claims saved work. The fixture has no Agent to run.
+    for _ in 0..100 {
+        if store.task(queued.task_id).unwrap().status.is_terminal() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(store.attempt_count(queued.task_id).unwrap(), 1);
+    let latest_task = store.task(queued.task_id).unwrap();
+    assert_eq!(latest_task.status, TaskStatus::Failed);
+    let a_store = Store::open(&a_dir.join("state.sqlite3")).unwrap();
+    a_store.trust_peer(&card).unwrap();
+    a_store.remember_outbound(target, &queue_request).unwrap();
+    a_store
+        .remember_session_request(&SessionTurnRequest {
+            request_id: turn,
+            node_id: target,
+            target: SessionTurnTarget::Open {
+                agent_id: agent,
+                project_id: None,
+            },
+            message: "saved approval".into(),
+            expected_ledger: None,
+            origin_authorization: None,
+        })
+        .unwrap();
+    let old_owner = hmesh_daemon::local_client(&b).unwrap();
+    let _: SessionRecord = old_owner
+        .post(&format!("/local/sessions/{pending}/reject"), &json!({}))
+        .await
+        .unwrap();
+    let origin = hmesh_daemon::local_client(&a).unwrap();
+    let task_receipt = format!("/local/requests/{}", queue_request.request_id);
+    let turn_receipt = format!("/local/session-requests/{turn}");
+    let latest_task_receipt: Value = origin.get(&task_receipt).await.unwrap();
+    let latest_turn_receipt: Value = origin.get(&turn_receipt).await.unwrap();
+    assert_eq!(latest_task_receipt["status"], "FAILED");
+    assert_eq!(latest_turn_receipt["status"], "rejected");
+    assert!(
+        peer_client(&a, &card)
+            .get::<Value>(&session_path)
+            .await
+            .is_ok()
+    );
+    assert!(
+        peer_client(&c, &card)
+            .get::<Value>("/hmesh/v1/node")
+            .await
+            .is_ok()
+    );
+    cli(&dir, &["pair", "revoke", &c.card.node_id.to_string()]);
+    cli(
+        &dir,
+        &["policy", "--file", reviewed_policy.to_str().unwrap()],
+    );
+    assert!(
+        peer_client(&a, &card)
+            .get::<Value>(&session_path)
+            .await
+            .is_err()
+    );
+    cli(&dir, &["daemon", "stop"]);
+    assert!(before.0.wait().unwrap().success());
+    drop(store);
+    std::fs::rename(&dir, root.path().join("original")).unwrap();
+    cli(
+        &dir,
+        &["backup", "restore", "--from", backup.to_str().unwrap()],
+    );
+    let review = cli(&dir, &["backup", "review"]);
+    let review = &review["restore_review"];
+    assert_eq!(review["tasks_to_reconcile"], 1);
+    assert_eq!(review["sessions_to_reconcile"], 1);
+    assert_eq!(review["workflows_to_reconcile"], 1);
+    assert_eq!(review["previously_shared_projects"], json!(["fixture"]));
+    let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+    let mut reviewing = daemon(&dir);
+    let card = ready(&dir).await;
+    assert_eq!(
+        cli(&dir, &["daemon", "status"])["network"],
+        "restore_review"
+    );
+    assert!(
+        peer_client(&a, &card)
+            .get::<Value>(&session_path)
+            .await
+            .is_err()
+    );
+    let submit = Envelope::new(
+        c.card.node_id,
+        "task.submit",
+        TaskSubmit::new(agent, "fixture", "blocked task"),
+    );
+    assert!(
+        peer_client(&c, &card)
+            .post::<_, Value>("/hmesh/v1/tasks", &submit)
+            .await
+            .is_err()
+    );
+    let retained = a.card.node_id.to_string();
+    let resume = [
+        "backup",
+        "resume",
+        "--review-id",
+        review["review_id"].as_str().unwrap(),
+        "--policy",
+        reviewed_policy.to_str().unwrap(),
+        "--keep-peer",
+        &retained,
+    ];
+    assert!(cli_fails(&dir, &resume).contains("stop the local restore review Daemon"));
+    cli(&dir, &["daemon", "stop"]);
+    assert!(reviewing.0.wait().unwrap().success());
+    cli(&dir, &resume);
+
+    let _after = daemon(&dir);
+    let card = ready(&dir).await;
+    assert_eq!(card.fingerprint, b.card.fingerprint);
+    assert!(
+        peer_client(&a, &card)
+            .get::<Vec<Value>>("/hmesh/v1/agents")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store.set_agent_access(&agent_grant).unwrap();
+    a_store.trust_peer(&card).unwrap();
+    let task_observation: Value = origin.get(&task_receipt).await.unwrap();
+    assert_eq!(task_observation["observation"], "result_unconfirmed");
+    assert_eq!(task_observation["status"], "FAILED");
+    assert_eq!(
+        task_observation["attempt_id"],
+        json!(latest_task.last_attempt_id)
+    );
+    assert_eq!(
+        task_observation["last_observed_at"],
+        latest_task_receipt["last_observed_at"]
+    );
+    assert_eq!(
+        task_observation["executor_observation"]["status"],
+        "UNKNOWN"
+    );
+    let turn_observation: Value = origin.get(&turn_receipt).await.unwrap();
+    assert_eq!(turn_observation["observation"], "result_unconfirmed");
+    assert_eq!(turn_observation["last_confirmed"]["status"], "rejected");
+    assert_eq!(
+        turn_observation["executor_observation"]["status"],
+        "interrupted"
+    );
+    assert!(
+        peer_client(&a, &card)
+            .get::<Value>("/hmesh/v1/node")
+            .await
+            .is_ok()
+    );
+    assert!(
+        peer_client(&a, &card)
+            .get::<Value>(&session_path)
+            .await
+            .is_err()
+    );
+    assert!(
+        peer_client(&c, &card)
+            .post::<_, Value>("/hmesh/v1/tasks", &submit)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.task(queued.task_id).unwrap().status,
+        TaskStatus::Unknown
+    );
+    assert_eq!(store.attempt_count(queued.task_id).unwrap(), 0);
+    assert!(store.outbound_request(planned_id).is_err());
+    let workflow: WorkflowRun = store.managed_get("workflow", workflow).unwrap();
+    assert_eq!(workflow.state, "result_unconfirmed");
+    assert!(store.session(pending).unwrap().pending_message.is_none());
+    assert_eq!(
+        store
+            .session_turn_receipt(sender, turn)
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionTurnStatus::Interrupted
+    );
+    assert!(store.projects().unwrap().iter().all(|p| !p.shared));
+}
+
+#[tokio::test]
 async fn two_daemon_processes_pair_bidirectionally_and_revoke_without_owner_leakage() {
     let root = tempfile::tempdir().expect("tempdir");
     let a_dir = root.path().join("node a");

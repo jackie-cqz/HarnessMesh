@@ -6,6 +6,7 @@
 // join 工作待办. Light, dark and narrow layouts are checked for overflow and
 // kept as screenshots. No model is called.
 import {spawn,spawnSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import {mkdtempSync,mkdirSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -58,11 +59,14 @@ try{
  pair(studio,laptop);pair(studio,spare);
  stage='reports';
  const shop=folder('work/shop'),api=folder('work/api'),docs=folder('work/docs');
- report(studio,shop,['--from','claude-code'],JSON.stringify({hook_event_name:'UserPromptSubmit',session_id:'c1',cwd:shop,prompt:'Fix the checkout total',source:'user'}));
- report(studio,shop,['--from','claude-code'],JSON.stringify({hook_event_name:'Stop',session_id:'c1',cwd:shop,stop_hook_active:false,last_assistant_message:'## Fixed\n\nThe total now **includes** tax.'}));
+ report(studio,shop,['--from','claude-code','--include-content'],JSON.stringify({hook_event_name:'UserPromptSubmit',session_id:'c1',cwd:shop,prompt:'Fix the checkout total',source:'user'}));
+ report(studio,shop,['--from','claude-code','--include-content'],JSON.stringify({hook_event_name:'Stop',session_id:'c1',cwd:shop,stop_hook_active:false,last_assistant_message:'## Fixed\n\nThe total now **includes** tax.'}));
  const markup='<img src=x onerror="window.__progressInjected=1">';
  report(studio,docs,['--state','waiting','--client','codex','--agent','Codex','--title','Release notes','--summary',`Which version goes first? ${markup}`]);
- report(laptop,api,['--state','blocked','--client','claude-code','--agent','Claude Code','--title','Deploy the API','--summary','The staging database refuses the connection.','--link','CI=https://ci.example.com/run/7']);
+ report(laptop,api,['--thread','deploy-api','--state','blocked','--client','claude-code','--agent','Claude Code','--title','Deploy the API','--summary','The staging database refuses the connection.','--link','CI=https://ci.example.com/run/7']);
+ const laptopPolicy=join(root,'laptop-progress.toml');
+ writeFileSync(laptopPolicy,`[[report_shares]]\npeer = "${studio.card.node_id}"\nthread = "report:deploy-api"\ncontent = true\n`);
+ laptop.mesh.call(['policy','--file',laptopPolicy]);
  spare.mesh.call(['daemon','stop']);await until(()=>{try{spare.mesh.call(['daemon','status']);return null;}catch{return true;}});
  const ready=await panel(studio);
  browser=await chromium.launch({headless:true,...(process.env.HMESH_CHROME?{executablePath:process.env.HMESH_CHROME}:{})});
@@ -160,6 +164,31 @@ try{
  for(const word of ['{"','undefined','null','thread_id','report:','session:','NaN']){assert(!text.includes(word),`Internal text on the page: ${word}`);}
  assert(!problems.length,'Browser errors: '+problems.join(' | '));
  checks.push('no-internal-fields');
+ stage='receipt shows shared workspace wait';
+ const holder=studio.mesh.call(['session','open','--agent',helper.agent_id,'--message','fixture:wait-after-output']);
+ await until(()=>studio.mesh.call(['workspace','leases']).some(lease=>lease.session_id===holder.session_id&&lease.runtime_pid),15,'Workspace holder did not start');
+ const waitingId=randomUUID();
+ studio.mesh.call(['task','send',helper.agent_id,'--peer',studio.card.node_id,'--project','demo','--request-id',waitingId,'--prompt','fixture:reply']);
+ await page.getByRole('button',{name:'最近委派',exact:true}).click();
+ const requests=page.locator('#recent-requests-dialog');
+ await requests.locator('.entity-card').filter({hasText:waitingId}).getByRole('button',{name:'查看原回执'}).click();
+ await requests.getByText('等待共享工作目录',{exact:true}).waitFor();
+ await requests.getByText('目录占用开始',{exact:true}).waitFor();
+ studio.mesh.call(['session','cancel',holder.session_id]);
+ await until(()=>studio.mesh.call(['task','show',waitingId]).status==='SUCCEEDED',20,'Released task did not complete');
+ checks.push('workspace-wait-receipt');
+ stage='receipt shows verified input transfer';
+ // The transport regression covers the real cursor and resume. Exercise both
+ // presentation states without losing network responses inside the browser.
+ await page.route(url=>url.pathname===`/api/recent-requests/${waitingId}`,async route=>{
+  await route.fulfill({json:{data:{observation:'not_found_at_executor',input_transfer:{received_bytes:64,size_bytes:128}}}});
+ });
+ await requests.getByRole('button',{name:'返回列表'}).click();
+ await requests.locator('.entity-card').filter({hasText:waitingId}).getByRole('button',{name:'查看原回执'}).click();
+ await requests.getByText('执行端尚未受理任务',{exact:true}).waitFor();
+ await requests.getByText('64 / 128 字节已核对',{exact:true}).waitFor();
+ checks.push('input-transfer-receipt');
+ assert(!problems.length,'Browser errors: '+problems.join(' | '));
  console.log(JSON.stringify({passed:true,artifacts:shots,model_calls:0,scope:'three isolated loopback nodes, synthetic hook events and a headless browser',checks}));
 }catch(e){console.error(stage+': '+e.message+' diagnostics='+root);process.exitCode=1;}
 finally{await browser?.close();for(const p of owned.reverse()){if(p.exitCode===null){p.kill();await Promise.race([once(p,'exit'),new Promise(r=>setTimeout(r,3000))]);}}}

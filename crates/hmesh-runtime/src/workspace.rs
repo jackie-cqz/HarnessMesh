@@ -1,10 +1,51 @@
 //! Opt-in Git worktrees. Applying a reviewed patch is an offline owner operation.
 use crate::git_version::{self, executable, git, state, text};
 use anyhow::{Context, Result, bail};
-use hmesh_core::{AgentConfig, GitVersionRequirement, TaskRecord};
+use hmesh_core::{AgentConfig, GitVersionRequirement, TaskRecord, input_patch::PatchBinding};
 use hmesh_store::Store;
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
+
+fn mutate_worktrees<T>(
+    executable: &Path,
+    root: &Path,
+    scratch: &Path,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    // A checkout made with git worktree may have its own root but shares Git
+    // metadata. Keep the lock scoped to the shared repository, not execution.
+    let common = text(git(
+        executable,
+        root,
+        &["rev-parse", "--git-common-dir"],
+        scratch,
+    )?)?;
+    let key = fs::canonicalize(root.join(common))?;
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let lock = {
+        let mut locks = LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| anyhow::anyhow!("worktree coordinator poisoned"))?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(Mutex::new(()));
+            locks.insert(key, Arc::downgrade(&lock));
+            lock
+        }
+    };
+    let _guard = lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("repository worktree coordinator poisoned"))?;
+    operation()
+}
 pub fn prepare(
     store: &Store,
     task: &TaskRecord,
@@ -41,21 +82,39 @@ pub fn prepare(
     let path = crate::prepare::native_path(&run.join("workspace"));
     let mut record = json!({"task_id":task.task_id,"attempt_id":task.last_attempt_id,"root":original,"path":path,"git":executable,"base_commit":base,"state":"creating","requested_git_version":requested});
     store.workspace_put(task.task_id, &record)?;
-    git(
-        &executable,
-        &original,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            path.to_str().context("workspace path is not UTF-8")?,
-            &base,
-        ],
-        run,
-    )?;
+    mutate_worktrees(&executable, &original, run, || {
+        git(
+            &executable,
+            &original,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                path.to_str().context("workspace path is not UTF-8")?,
+                &base,
+            ],
+            run,
+        )
+    })?;
     let actual = state(&executable, &path, run)?;
     if actual.commit != base || actual.dirty || actual.branch.is_some() {
         bail!("isolated worktree did not match the requested detached clean commit");
+    }
+    if let Some(patch) = &task.request.input_patch {
+        let digest = hmesh_security::sha256_hex(&serde_json::to_vec(config)?);
+        if store.approved_input_configuration(task)? != digest {
+            bail!("Git input worktree configuration differs from local approval");
+        }
+        let binding = PatchBinding {
+            task_id: task.task_id,
+            agent_id: task.agent_id,
+            project_id: task.project_id.clone(),
+            patch: patch.clone(),
+        };
+        let bytes = store.frozen_input_patch(task.origin_node_id, task.target_node_id, &binding)?;
+        crate::input_patch::apply(&executable, &path, patch, &bytes, run)?;
+        record["input_patch_sha256"] = json!(patch.sha256);
+        record["patch_includes_input"] = json!(true);
     }
     record["actual_git"] = serde_json::to_value(actual)?;
     record["state"] = json!("running");
@@ -118,9 +177,23 @@ pub fn enforce_prepared(store: &Store, task: &TaskRecord, config: &AgentConfig) 
         .current
         .context("missing execution Git observation")?;
     if let GitVersionRequirement::Pinned { commit } = requested
-        && (!actual.commit.eq_ignore_ascii_case(commit) || actual.dirty || actual.branch.is_some())
+        && (!actual.commit.eq_ignore_ascii_case(commit)
+            || actual.branch.is_some()
+            || (actual.dirty && task.request.input_patch.is_none()))
     {
         bail!("prepared worktree differs from the pinned clean detached commit");
+    }
+    if let Some(patch) = &task.request.input_patch {
+        let scratch = tempfile::tempdir()?;
+        crate::input_patch::check_applied(
+            &executable(config)?,
+            &config.project.root,
+            patch,
+            scratch.path(),
+        )?;
+    }
+    if matches!(requested, GitVersionRequirement::Pinned { .. }) {
+        git_version::verify_checkout(config)?;
     }
     let mut record = store
         .workspace(task.task_id)?
@@ -146,6 +219,9 @@ pub fn apply(store: &Store, id: uuid::Uuid, expected: &str, scratch: &Path) -> R
         bail!("unfinished execution records require recovery before applying a patch");
     }
     let task = store.task(id)?;
+    if task.request.input_patch.is_some() {
+        bail!("this output diff includes imported changes and is only available for review");
+    }
     if task.status != hmesh_core::TaskStatus::Succeeded {
         bail!("only successful tasks can be applied");
     }
@@ -160,6 +236,7 @@ pub fn apply(store: &Store, id: uuid::Uuid, expected: &str, scratch: &Path) -> R
         bail!("patch integrity check failed");
     }
     let root = Path::new(record["root"].as_str().context("invalid project")?);
+    store.require_unoccupied_workspace(root)?;
     let executable = Path::new(record["git"].as_str().context("invalid Git")?);
     if text(git(executable, root, &["rev-parse", "HEAD"], scratch)?)?
         != record["base_commit"].as_str().context("missing base")?
@@ -204,9 +281,28 @@ pub fn apply(store: &Store, id: uuid::Uuid, expected: &str, scratch: &Path) -> R
     Ok(json!({"task_id":id,"state":"applied","patch_sha256":expected,"committed":false}))
 }
 pub fn prune(store: &Store, id: uuid::Uuid, expected: &str, node: &Path) -> Result<Value> {
+    prune_worktree(store, id, expected, node, false)
+}
+
+pub fn discard_input(store: &Store, id: uuid::Uuid, expected: &str, node: &Path) -> Result<Value> {
+    prune_worktree(store, id, expected, node, true)
+}
+
+fn prune_worktree(
+    store: &Store,
+    id: uuid::Uuid,
+    expected: &str,
+    node: &Path,
+    discard_input: bool,
+) -> Result<Value> {
     let task = store.task(id)?;
     if task.status != hmesh_core::TaskStatus::Succeeded {
-        bail!("only successful, already-applied worktrees may be pruned");
+        bail!("only worktrees with a confirmed successful attempt may be pruned");
+    }
+    if discard_input != task.request.input_patch.is_some() {
+        bail!(
+            "use prune for reviewed and applied worktrees, or discard-input for a reviewed imported worktree"
+        );
     }
     let flows: Vec<hmesh_core::development::WorkflowRun> = store.managed_list("workflow")?;
     if flows.iter().any(|f| {
@@ -216,8 +312,9 @@ pub fn prune(store: &Store, id: uuid::Uuid, expected: &str, node: &Path) -> Resu
         bail!("worktree is referenced by an unfinished workflow");
     }
     let mut record = store.workspace(id)?.context("no worktree")?;
-    if record["state"] != "applied" || record["patch_sha256"] != expected {
-        bail!("prune requires the exact already-applied patch hash");
+    let expected_state = if discard_input { "review" } else { "applied" };
+    if record["state"] != expected_state || record["patch_sha256"] != expected {
+        bail!("worktree state or patch hash differs from the owner-reviewed cleanup request");
     }
     let attempt = task.last_attempt_id.context("missing attempt")?;
     let run = node.join("runs").join(attempt.to_string());
@@ -288,17 +385,20 @@ pub fn prune(store: &Store, id: uuid::Uuid, expected: &str, node: &Path) -> Resu
         bail!("worktree changed after review; it was preserved");
     }
     let root = Path::new(record["root"].as_str().context("invalid root")?);
-    git(
-        executable,
-        root,
-        &[
-            "worktree",
-            "remove",
-            "--force",
-            path.to_str().context("invalid worktree path")?,
-        ],
-        &scratch,
-    )?;
+    store.require_unoccupied_workspace(root)?;
+    mutate_worktrees(executable, root, &scratch, || {
+        git(
+            executable,
+            root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                path.to_str().context("invalid worktree path")?,
+            ],
+            &scratch,
+        )
+    })?;
     record["state"] = json!("pruned");
     store.workspace_put(id, &record)?;
     store.audit(

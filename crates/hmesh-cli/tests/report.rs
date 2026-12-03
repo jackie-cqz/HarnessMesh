@@ -116,12 +116,39 @@ async fn hooks_report_each_turn_and_never_get_in_the_agents_way() {
     .await
     .unwrap();
 
+    // A hook with its default settings records the state without storing text.
+    let private = hmesh(
+        &dir,
+        &shop,
+        &["report", "--from", "claude-code"],
+        &json!({"hook_event_name":"UserPromptSubmit","cwd":shop_text,
+            "prompt":"fixture-private-native-prompt","source":"user"})
+        .to_string(),
+        &[],
+    )
+    .await;
+    assert_eq!((private.code, private.stdout.as_str()), (0, ""));
+    let seen = board(&instance).await;
+    let claude = thread(&seen, "claude-code");
+    assert_eq!(claude[0].state, ProgressState::Working);
+    assert_eq!(claude[0].summary, "正在处理");
+    let saved = hmesh_store::Store::open(&dir.join("state.sqlite3"))
+        .unwrap()
+        .progress_thread(&claude[0].thread_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&saved)
+            .unwrap()
+            .contains("fixture-private-native-prompt")
+    );
+
     // Claude Code: a turn starts, then ends. Nothing reaches stdout, which
     // Claude Code would add to the conversation.
     let start = hmesh(
         &dir,
         &shop,
-        &["report", "--from", "claude-code"],
+        &["report", "--from", "claude-code", "--include-content"],
         &json!({"hook_event_name":"UserPromptSubmit","session_id":"c1","cwd":shop_text,"prompt":"Fix the checkout total\nit is off by one","source":"user"}).to_string(),
         &[],
     )
@@ -145,7 +172,7 @@ async fn hooks_report_each_turn_and_never_get_in_the_agents_way() {
     let done = hmesh(
         &dir,
         &shop,
-        &["report", "--from", "claude-code"],
+        &["report", "--from", "claude-code", "--include-content"],
         &json!({"hook_event_name":"Stop","session_id":"c1","cwd":shop_text,"stop_hook_active":false,
             "last_assistant_message":"## Fixed\n\nThe total now **includes** tax.\n\n```js\nx\n```"}).to_string(),
         &[],
@@ -189,7 +216,7 @@ async fn hooks_report_each_turn_and_never_get_in_the_agents_way() {
     let failed = hmesh(
         &dir,
         &shop,
-        &["report", "--from", "claude-code"],
+        &["report", "--from", "claude-code", "--include-content"],
         &json!({"hook_event_name":"StopFailure","cwd":shop_text,"error":"rate_limit","error_details":"429"}).to_string(),
         &[],
     )
@@ -212,6 +239,7 @@ async fn hooks_report_each_turn_and_never_get_in_the_agents_way() {
             "report",
             "--from",
             "codex",
+            "--include-content",
             &json!({"type":"agent-turn-complete","thread-id":"t","turn-id":"1","cwd":api,
                 "input-messages":["rename the handler"],"last-assistant-message":"Renamed it."})
             .to_string(),

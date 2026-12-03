@@ -67,7 +67,7 @@
         <section id="inbox-view" class="view" hidden></section>
         <section id="progress-view" class="view" hidden aria-label="各 Agent 的进展"></section>
         <section id="tasks-view" class="view" hidden><div class="toolbar"><div class="segmented" id="task-filters" aria-label="任务状态"><button data-filter="all" class="selected">全部</button><button data-filter="pending">本机待审批</button><button data-filter="active">进行中</button><button data-filter="acceptance">待验收</button><button data-filter="attention">需关注</button></div><label class="search"><span aria-hidden="true">⌕</span><input id="task-search" type="search" placeholder="搜索任务、项目或 UUID" aria-label="搜索任务"></label></div><p class="list-note">执行成功与工件验收分别记录。发出任务的列表为最近观察缓存，打开详情可实时查询执行端。</p><div class="surface" id="task-list"></div></section>
-        <section id="agents-view" class="view" hidden><div class="toolbar"><div class="segmented" id="agent-filters" role="group" aria-label="Agent 范围"><button class="selected" data-agent-filter="all">全部 Agent</button><button data-agent-filter="active">本机 Agent</button><button data-agent-filter="paired">已配对电脑</button><button data-agent-filter="retired">已退役</button></div><label id="agent-peer" class="setting-pill" hidden><select aria-label="筛选已配对的电脑"></select><svg class="icon xs" aria-hidden="true"><use href="#i-chevron-down"/></svg></label><button class="button secondary" id="new-agent">接入 Agent</button></div><p id="outbound-note" class="mode-note" hidden></p><div id="agent-list" class="card-grid entity-list"></div></section>
+        <section id="agents-view" class="view" hidden><div class="toolbar"><div class="segmented" id="agent-filters" role="group" aria-label="Agent 范围"><button class="selected" data-agent-filter="all">全部 Agent</button><button data-agent-filter="active">本机 Agent</button><button data-agent-filter="paired">已配对电脑</button><button data-agent-filter="retired">已退役</button></div><label id="agent-peer" class="setting-pill" hidden><select aria-label="筛选已配对的电脑"></select><svg class="icon xs" aria-hidden="true"><use href="#i-chevron-down"/></svg></label><button class="button secondary" id="open-agent-inventory" hidden>本机接入扫描</button><button class="button secondary" id="new-agent">接入 Agent</button></div><p id="outbound-note" class="mode-note" hidden></p><div id="agent-list" class="card-grid entity-list"></div></section>
         <section id="nodes-view" class="view" hidden>
           <div id="pairing"></div>
           <section class="paired-computers" aria-labelledby="paired-computers-title">
@@ -84,6 +84,25 @@
   </main>
   <dialog id="task-dialog" class="task-dialog" aria-labelledby="task-dialog-title"><div class="dialog-heading"><div><span class="eyebrow">TASK INSPECTOR</span><h2 id="task-dialog-title">任务详情</h2></div><div class="detail-toolbar"><button id="refresh-task" class="text-button">刷新任务与验收</button><button class="icon-button" data-close="task-dialog" aria-label="关闭任务详情">×</button></div></div><div id="detail-updates" class="alert" hidden><span>检测到新的任务或核验结果，输入内容已保留。</span><button id="apply-detail-updates" class="text-button">更新结果并保留输入</button></div><p id="task-read-error" class="alert" role="status" hidden></p><div id="task-detail"></div><div class="events-heading"><h3>事件流</h3><span id="event-count" class="mono muted">0 events</span></div><div id="event-list" class="event-list"></div><button id="load-events" class="button secondary">加载后续事件</button></dialog>
   <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title"><h2 id="confirm-title"></h2><div id="confirm-description"></div><div class="confirm-actions"><button id="confirm-cancel" class="button secondary">返回</button><button id="confirm-accept" class="button">确认</button></div></dialog>
+  <dialog id="agent-inventory-dialog" class="compose-dialog service-dialog" aria-labelledby="agent-inventory-title">
+    <div class="dialog-heading"><h2 id="agent-inventory-title">本机接入扫描</h2><button class="icon-button" data-close="agent-inventory-dialog" type="button" aria-label="关闭本机接入扫描">×</button></div>
+    <section id="native-profiles" class="native-profiles" aria-labelledby="native-profiles-title" hidden>
+      <div class="native-profiles-heading"><h3 id="native-profiles-title">原生 MCP 配置档</h3><button class="text-button" id="refresh-native-profiles" type="button">刷新连接状态</button></div>
+      <p id="native-profiles-status" class="form-note" role="status"></p>
+      <div id="native-profile-list" class="card-grid entity-list"></div>
+    </section>
+    <div class="form-grid">
+      <label class="full-field">自动登记使用的目录<input id="agent-inventory-project" placeholder="输入已有目录的绝对路径" autocomplete="off"></label>
+      <button class="button secondary" id="scan-agents" type="button">重新扫描</button>
+    </div>
+    <p id="agent-inventory-status" class="form-note" role="status"></p>
+    <p id="agent-inventory-install-status" class="form-note" role="status" hidden></p>
+    <div id="agent-inventory-list" class="card-grid entity-list"></div>
+  </dialog>
+  <dialog id="recent-requests-dialog" class="compose-dialog service-dialog" aria-labelledby="recent-requests-title">
+    <div class="dialog-heading"><h2 id="recent-requests-title">最近委派</h2><button class="icon-button" data-close="recent-requests-dialog" type="button" aria-label="关闭最近委派">×</button></div>
+    <div id="recent-requests-content" class="service-fields"></div>
+  </dialog>
   <dialog id="compose-dialog" class="compose-dialog delegation-dialog" aria-labelledby="compose-title">
     <header class="dialog-heading">
       <div><h2 id="compose-title">新建委派任务</h2><p id="compose-session" class="muted" hidden></p></div>
@@ -107,6 +126,14 @@
             </details>
           </section>
           <label class="form-label delegation-goal">任务目标<textarea id="compose-goal" rows="5" required placeholder="描述要完成的工作，以及怎样判断结果符合预期。"></textarea></label>
+          <div id="compose-replacement-input" hidden>
+            <p class="form-note">用下方的新请求 ID 和相同执行目标运行 <code>hmesh workspace input</code>，预览并确认本次改动，再粘贴返回的 <code>input_patch</code> 对象。</p>
+            <label class="form-label">本次确认的输入清单<textarea id="compose-input-manifest" rows="4" autocomplete="off"></textarea></label>
+          </div>
+          <div id="compose-replacement-recipe" hidden>
+            <p id="compose-recipe-name" class="form-note"></p>
+            <label class="form-label">测试配方修订<input id="compose-recipe-revision" type="number" min="1" max="10000" step="1"></label>
+          </div>
           <details id="compose-artifact-settings" class="panel-disclosure">
             <summary>工件验收 <span id="compose-artifact-summary" class="muted">可选</span></summary>
             <label class="form-label">预期工件（逗号分隔）<input id="compose-artifacts" placeholder="out/health.json" autocomplete="off"></label>
@@ -219,6 +246,10 @@
   <dialog id="pair-dialog" class="compose-dialog service-dialog pair-dialog" aria-labelledby="pair-title">
     <div class="dialog-heading"><div><h2 id="pair-title">配对新电脑</h2><p id="pair-local" class="muted"></p></div><button class="icon-button" data-close="pair-dialog" type="button" aria-label="关闭配对窗口">×</button></div>
     <div id="pair-body"></div>
+  </dialog>
+  <dialog id="agent-access-dialog" class="compose-dialog service-dialog" aria-labelledby="agent-access-title">
+    <div class="dialog-heading"><div><h2 id="agent-access-title">本机 Agent 权限</h2><p id="agent-access-peer" class="muted"></p></div><button class="icon-button" data-close="agent-access-dialog" type="button" aria-label="关闭 Agent 权限">×</button></div>
+    <div id="agent-access-content"></div>
   </dialog>
   <dialog id="name-dialog" class="confirm-dialog name-dialog" aria-labelledby="name-title"><form id="name-form"><h2 id="name-title"></h2><p id="name-description"></p><input id="name-input" maxlength="120" autocomplete="off" spellcheck="false" aria-labelledby="name-title"><p id="name-message" class="form-note" role="status" hidden></p><div class="confirm-actions"><button id="name-cancel" type="button" class="button secondary">取消</button><button id="name-save" type="submit" class="button">保存</button></div></form></dialog>
   <dialog id="project-dialog" class="compose-dialog service-dialog project-dialog" aria-labelledby="project-dialog-title">

@@ -120,6 +120,8 @@ fn create(s: &AppState, spec: WorkflowSpec) -> std::result::Result<WorkflowRun, 
             task: stage.template.task(Uuid::new_v4(), &stage.goal)?,
         }];
         if let Some(repair) = &stage.repair {
+            let mut repair = repair.clone();
+            repair.verification = stage.template.verification.clone();
             for _ in 0..stage.max_repairs {
                 let goal = format!(
                     "{}\nRepair this stage to satisfy the unchanged artifact assertion. The owner must independently approve this repair.\nArtifact contract: {}",
@@ -232,6 +234,13 @@ async fn cancel(
 ) -> ApiResult<WorkflowRun> {
     s.owner(&headers, &c)?;
     let mut run: WorkflowRun = s.store.managed_get("workflow", id)?;
+    if run.state == "result_unconfirmed" {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "reconcile the restored workflow before starting new work",
+        )
+        .into());
+    }
     if !matches!(run.state.as_str(), "completed" | "cancelled") {
         run.state = "cancelling".into();
         if !update(&s, &mut run)? {
@@ -294,7 +303,7 @@ async fn current_task(
             .await
         {
             Ok(task) => {
-                s.store.cache_outbound(&task)?;
+                confirm_outbound_task(s, &task)?;
                 Ok(task)
             }
             // A reserved envelope might have crashed before dispatch. Only resend that exact request.
@@ -339,20 +348,26 @@ async fn step(s: &AppState, run: &mut WorkflowRun) -> std::result::Result<(), Ap
     let plan = run.plans[run.stage][usize::from(run.repair_index)].clone();
     if run.state == "cancelling" {
         if s.store.outbound_request(plan.request_id).is_ok() {
-            if let Some(client) = outbound_client(s, plan.task.task_id)? {
-                let _: TaskRecord = client
+            let task = if let Some(client) = outbound_client(s, plan.task.task_id)? {
+                let task: TaskRecord = client
                     .post(
                         &format!("/hmesh/v1/tasks/{}/cancel", plan.task.task_id),
                         &json!({}),
                     )
                     .await?;
-            } else if let Ok(task) = s.store.task(plan.task.task_id)
-                && !task.status.is_terminal()
-            {
-                s.store.request_cancel(task.task_id)?;
-            }
-            let task = current_task(s, &plan).await?;
-            if !task.status.is_terminal() {
+                confirm_outbound_task(s, &task)?;
+                Some(task)
+            } else if let Ok(task) = s.store.task(plan.task.task_id) {
+                if !task.status.is_terminal() {
+                    s.store.request_cancel(task.task_id)?;
+                }
+                Some(s.store.task(task.task_id)?)
+            } else {
+                None
+            };
+            // Cancellation observes the original receipt. It never enters
+            // the workflow recovery path that can resubmit a missing request.
+            if task.is_some_and(|task| !task.status.is_terminal()) {
                 return Ok(());
             }
         }
@@ -431,6 +446,8 @@ pub async fn run(s: AppState, mut stop: watch::Receiver<bool>) {
             let Ok(runs)=s.store.managed_list::<WorkflowRun>("workflow") else{continue;};
             for mut run in runs.into_iter().filter(|r|matches!(r.state.as_str(),"running"|"cancelling")) {
                 if *stop.borrow(){break;}
+                let _permit=crate::maintenance::dispatch(&s).await;
+                if _permit.is_none() && run.state != "cancelling" {continue;}
                 let result=tokio::select! {
                     _=stop.changed()=>return,
                     result=tokio::time::timeout(std::time::Duration::from_secs(5),step(&s,&mut run))=>result.unwrap_or_else(|_|Err(MeshError::new(ErrorCode::PeerUnreachable,"workflow observation deadline").into())),

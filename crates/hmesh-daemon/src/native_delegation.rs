@@ -1,0 +1,1033 @@
+//! Keeps native profile credentials and peer control exchange outside owner RPCs.
+use super::*;
+use hmesh_core::native_delegation::{
+    BEARER_SCHEME, DelegationKind, DelegationScope, NativeProfile, OriginAuthorization,
+    PROFILE_DIRECTORY, PresenceCard, RequestBinding, StartCheck,
+};
+use ring::hmac;
+use std::path::PathBuf;
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/local/native/profiles", get(profiles).post(create_profile))
+        .route("/local/native/profiles/{id}", post(set_profile))
+        .route("/local/native/profiles/{id}/rotate", post(rotate_profile))
+        .route("/local/native/connect", post(connect))
+        .route("/local/native/receivers/{id}", post(set_receiver))
+        .route(
+            "/local/native/discovery/{id}",
+            get(cached_cards).post(set_discovery),
+        )
+        .route("/hmesh/v1/native/control", post(control))
+        .route(
+            "/hmesh/v1/native/requests/{kind}/{id}/waiting-origin",
+            get(waiting_origin),
+        )
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?
+        .strip_prefix(BEARER_SCHEME)
+}
+
+fn unauthorized() -> ApiError {
+    MeshError::new(
+        ErrorCode::Unauthenticated,
+        "a valid native MCP profile credential is required",
+    )
+    .into()
+}
+
+pub(super) fn caller(
+    s: &AppState,
+    h: &HeaderMap,
+    c: &ConnectionIdentity,
+) -> std::result::Result<Option<Uuid>, ApiError> {
+    let Some(token) = bearer(h) else {
+        return Ok(None);
+    };
+    if !c.address.ip().is_loopback()
+        || c.fingerprint.as_deref() != Some(&s.instance.card.fingerprint)
+    {
+        return Err(unauthorized());
+    }
+    let (id, secret) = token.split_once(':').ok_or_else(unauthorized)?;
+    let id = Uuid::parse_str(id).map_err(|_| unauthorized())?;
+    if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(unauthorized());
+    }
+    let expected = s
+        .store
+        .native_profile_credential(id)?
+        .ok_or_else(unauthorized)?;
+    let expected = hex::decode(expected).map_err(internal)?;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    hmac::verify(&key, id.as_bytes(), &expected).map_err(|_| unauthorized())?;
+    Ok(Some(id))
+}
+
+pub(super) fn owner_or_caller(
+    s: &AppState,
+    h: &HeaderMap,
+    c: &ConnectionIdentity,
+) -> std::result::Result<Option<Uuid>, ApiError> {
+    let profile = caller(s, h, c)?;
+    if profile.is_none() {
+        s.owner(h, c)?;
+    }
+    Ok(profile)
+}
+
+pub(super) fn source(
+    s: &AppState,
+    h: &HeaderMap,
+    c: &ConnectionIdentity,
+    target: Uuid,
+) -> std::result::Result<Option<OriginAuthorization>, ApiError> {
+    owner_or_caller(s, h, c)?
+        .map(|id| s.store.native_origin(id, target != s.card().node_id))
+        .transpose()
+        .map_err(Into::into)
+}
+
+pub(super) fn require_request(
+    s: &AppState,
+    h: &HeaderMap,
+    c: &ConnectionIdentity,
+    kind: DelegationKind,
+    id: Uuid,
+) -> std::result::Result<Option<Uuid>, ApiError> {
+    let caller = owner_or_caller(s, h, c)?;
+    if let Some(profile) = caller
+        && s.store.native_request_owner(s.card().node_id, kind, id)? != Some(profile)
+    {
+        return Err(MeshError::new(
+            ErrorCode::TaskUnknown,
+            "unknown request for this Agent profile",
+        )
+        .into());
+    }
+    Ok(caller)
+}
+
+pub(super) fn require_legacy_allowed(s: &AppState, actor: Actor, agent: Uuid) -> Result<()> {
+    if !actor.owner && s.store.native_receiver_configured(agent)? {
+        return Err(MeshError::new(
+            ErrorCode::PermissionDenied,
+            "this Agent requires a profile-authenticated delegation",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn require_receiver(
+    s: &AppState,
+    sender: Uuid,
+    proof: OriginAuthorization,
+    kind: DelegationKind,
+    agent: Uuid,
+    project: &str,
+) -> Result<()> {
+    if proof.profile_id.is_nil()
+        || proof.generation < 0
+        || !s
+            .store
+            .native_receiver_allowed(sender, proof.profile_id, agent, project, Some(kind))?
+    {
+        return Err(MeshError::new(
+            ErrorCode::PermissionDenied,
+            "the receiving Agent has not granted this native profile access to the project",
+        ));
+    }
+    let (card, _) = s.store.agent(agent)?;
+    if !card.probe.version_supported
+        || card.probe.managed_run != "passed"
+        || !matches!(card.availability.as_str(), "idle" | "busy")
+    {
+        return Err(MeshError::new(
+            ErrorCode::AgentUnavailable,
+            "the receiving Agent must pass a managed run on this computer",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_execution(
+    s: &AppState,
+    kind: DelegationKind,
+    id: Uuid,
+    sender: Uuid,
+    agent: Uuid,
+    project: &str,
+) -> Result<()> {
+    if let Some((profile, revoked)) = s.store.native_execution_origin(kind, id)? {
+        if revoked {
+            return Err(MeshError::new(
+                ErrorCode::PermissionDenied,
+                "origin Agent's delegation authorization was withdrawn",
+            ));
+        }
+        require_receiver(
+            s,
+            sender,
+            OriginAuthorization {
+                profile_id: profile,
+                generation: 0,
+            },
+            kind,
+            agent,
+            project,
+        )?;
+    }
+    Ok(())
+}
+
+async fn profiles(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+) -> ApiResult<Vec<NativeProfile>> {
+    s.owner(&h, &c)?;
+    Ok(Json(s.store.native_profiles()?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewProfile {
+    harness: HarnessKind,
+    label: String,
+    agent_id: Option<Uuid>,
+}
+
+async fn create_profile(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Json(request): Json<NewProfile>,
+) -> ApiResult<NativeProfile> {
+    s.owner(&h, &c)?;
+    let id = if let Some(id) = request.agent_id {
+        let (card, _) = s.store.agent(id)?;
+        if card.harness != request.harness {
+            return Err(MeshError::input("existing Agent uses a different harness").into());
+        }
+        id
+    } else {
+        Uuid::new_v4()
+    };
+    Ok(Json(provision(&s, id, request.harness, request.label)?))
+}
+
+pub(super) fn provision(
+    s: &AppState,
+    id: Uuid,
+    harness: HarnessKind,
+    label: String,
+) -> std::result::Result<NativeProfile, ApiError> {
+    if label.trim().is_empty() || label.len() > 120 || label.chars().any(char::is_control) {
+        return Err(
+            MeshError::input("profile label must contain 1 to 120 bytes of display text").into(),
+        );
+    }
+    if s.store.native_profiles()?.len() >= 128 {
+        return Err(
+            MeshError::new(ErrorCode::RateLimited, "native MCP profile limit reached").into(),
+        );
+    }
+    if s.store.native_profile_credential(id)?.is_some() {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "this native MCP profile is already bound",
+        )
+        .into());
+    }
+    let profile = NativeProfile {
+        profile_id: id,
+        harness,
+        label,
+        registered_at: None,
+        last_connected_at: None,
+        discoverable: false,
+        scope: DelegationScope::Denied,
+        local_generation: 0,
+        cross_generation: 0,
+    };
+    let (secret, digest, path) = profile_credential(s, profile.profile_id)?;
+    hmesh_security::write_private_new(&path, secret.as_bytes()).map_err(internal)?;
+    if let Err(error) = s.store.add_native_profile(&profile, &digest) {
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
+    Ok(profile)
+}
+
+fn profile_credential(
+    s: &AppState,
+    id: Uuid,
+) -> std::result::Result<(String, String, PathBuf), ApiError> {
+    let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let digest = hex::encode(hmac::sign(&key, id.as_bytes()).as_ref());
+    let dir = s.instance.dir.join(PROFILE_DIRECTORY);
+    fs::create_dir_all(&dir).map_err(internal)?;
+    hmesh_security::secure_directory(&dir).map_err(internal)?;
+    Ok((secret, digest, dir.join(id.to_string())))
+}
+
+async fn rotate_profile(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(_): Json<Value>,
+) -> ApiResult<NativeProfile> {
+    s.owner(&h, &c)?;
+    let _guard = s.integration_slots.try_acquire().map_err(|_| {
+        MeshError::new(
+            ErrorCode::TaskConflict,
+            "a local Agent configuration change is already in progress",
+        )
+    })?;
+    s.store.native_profile(id)?;
+    let (secret, digest, path) = profile_credential(&s, id)?;
+    atomic_write(&path, secret.as_bytes()).map_err(internal)?;
+    let profile = s.store.replace_native_profile_credential(id, &digest)?;
+    s.store.audit(
+        None,
+        "native.credential.rotate",
+        &id.to_string(),
+        "updated",
+        Uuid::new_v4(),
+    )?;
+    Ok(Json(profile))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileChange {
+    scope: DelegationScope,
+    discoverable: bool,
+}
+
+async fn set_profile(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(change): Json<ProfileChange>,
+) -> ApiResult<NativeProfile> {
+    s.owner(&h, &c)?;
+    let profile =
+        s.store
+            .set_native_scope(s.card().node_id, id, change.scope, change.discoverable)?;
+    s.store.audit(
+        None,
+        "native.delegation.change",
+        &id.to_string(),
+        "updated",
+        Uuid::new_v4(),
+    )?;
+    reap(&s)?;
+    Ok(Json(profile))
+}
+
+async fn connect(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Json(_): Json<Value>,
+) -> ApiResult<NativeProfile> {
+    let profile = caller(&s, &h, &c)?.ok_or_else(unauthorized)?;
+    Ok(Json(s.store.note_native_connection(profile)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiverChange {
+    enabled: bool,
+    source_node: Option<Uuid>,
+    source_profile: Option<Uuid>,
+    project: Option<String>,
+    operation: Option<DelegationKind>,
+}
+
+async fn set_receiver(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(change): Json<ReceiverChange>,
+) -> ApiResult<Value> {
+    s.owner(&h, &c)?;
+    s.store.agent(id)?;
+    match (change.source_node, change.source_profile, change.project) {
+        (None, None, None) if change.operation.is_none() => {
+            s.store.set_native_receiver(id, change.enabled)?
+        }
+        (Some(node), Some(profile), Some(project)) => {
+            require_trusted(&s, node)?;
+            if node == s.card().node_id {
+                s.store.native_profile(profile)?;
+            }
+            hmesh_core::projects::validate_project_id(&project)?;
+            s.store.set_native_receiver_grant(
+                node,
+                profile,
+                id,
+                &project,
+                change.operation,
+                change.enabled,
+            )?;
+        }
+        _ => {
+            return Err(MeshError::input(
+                "specify all of source_node, source_profile and project for a source grant",
+            )
+            .into());
+        }
+    }
+    s.store.audit(
+        None,
+        "native.receiver.change",
+        &id.to_string(),
+        "updated",
+        Uuid::new_v4(),
+    )?;
+    reap(&s)?;
+    Ok(Json(json!({"agent_id":id,"enabled":change.enabled})))
+}
+
+fn require_trusted(s: &AppState, node: Uuid) -> Result<()> {
+    if node != s.card().node_id && s.store.peer(node)?.status != "trusted" {
+        return Err(MeshError::new(
+            ErrorCode::PermissionDenied,
+            "peer is not trusted",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Discover {
+    enabled: bool,
+}
+
+async fn set_discovery(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(request): Json<Discover>,
+) -> ApiResult<Value> {
+    s.owner(&h, &c)?;
+    require_trusted(&s, id)?;
+    s.store.set_native_discovery(id, request.enabled)?;
+    Ok(Json(json!({"enabled":request.enabled})))
+}
+
+async fn cached_cards(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Vec<PresenceCard>> {
+    if let Some(profile) = owner_or_caller(&s, &h, &c)? {
+        s.store.native_origin(profile, id != s.card().node_id)?;
+    }
+    require_trusted(&s, id)?;
+    Ok(Json(if id == s.card().node_id {
+        cards(&s)?
+    } else {
+        s.store.native_cards(id)?
+    }))
+}
+
+pub(super) fn cards(s: &AppState) -> Result<Vec<PresenceCard>> {
+    Ok(s.store
+        .native_profiles()?
+        .into_iter()
+        .filter_map(|profile| {
+            Some(PresenceCard {
+                profile_id: profile.profile_id,
+                harness: profile.harness,
+                label: profile.label,
+                last_connected_at: profile.last_connected_at.filter(|_| profile.discoverable)?,
+                accepts_delegation: s
+                    .store
+                    .native_receiver_enabled(profile.profile_id)
+                    .unwrap_or(false)
+                    && s.store.agent(profile.profile_id).is_ok_and(|(card, _)| {
+                        card.probe.version_supported
+                            && card.probe.managed_run == "passed"
+                            && matches!(card.availability.as_str(), "idle" | "busy")
+                    }),
+            })
+        })
+        .take(128)
+        .collect())
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    discovery: bool,
+    cards: Option<Vec<PresenceCard>>,
+    revocations: Vec<RequestBinding>,
+    start_permits: Vec<StartCheck>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    discovery: bool,
+    cards: Option<Vec<PresenceCard>>,
+    acknowledged: Vec<RequestBinding>,
+    waiting: Vec<StartCheck>,
+}
+
+fn reap(s: &AppState) -> Result<()> {
+    s.store.reap_native_tasks()?;
+    sessions::reap_shared_pending(s);
+    sessions::reap_native_pending(s);
+    sessions::reap_running_native_children(s);
+    Ok(())
+}
+
+async fn waiting_origin(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Path((kind, id)): Path<(DelegationKind, Uuid)>,
+) -> ApiResult<bool> {
+    let actor = s.actor(&h, &c)?;
+    Ok(Json(s.store.native_waiting_on_origin(
+        actor.node_id,
+        s.card().node_id,
+        kind,
+        id,
+    )?))
+}
+
+pub(super) async fn remote_waiting_origin(client: &Client, kind: DelegationKind, id: Uuid) -> bool {
+    client
+        .get::<bool>(&format!(
+            "/hmesh/v1/native/requests/{}/{id}/waiting-origin",
+            kind.as_str()
+        ))
+        .await
+        .unwrap_or(false)
+}
+
+async fn control(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+    Json(request): Json<Request>,
+) -> ApiResult<Reply> {
+    let actor = s.actor(&h, &c)?;
+    if actor.owner
+        || request.revocations.len() > 128
+        || request.start_permits.len() > 128
+        || request.cards.as_ref().is_some_and(|cards| {
+            cards.len() > 128
+                || cards
+                    .iter()
+                    .any(|card| card.label.len() > 120 || card.label.chars().any(char::is_control))
+        })
+    {
+        return Err(MeshError::input("invalid paired native control exchange").into());
+    }
+    let peer = actor.node_id;
+    let local = s.card().node_id;
+    s.store
+        .apply_native_revocations(peer, local, &request.revocations)?;
+    reap(&s)?;
+    if let Some(_dispatch) = crate::maintenance::dispatch(&s).await {
+        s.store
+            .apply_native_start_checks(peer, local, &request.start_permits)?;
+    }
+    let discovery = s.store.native_discovery_enabled(peer)?;
+    if discovery && (!request.discovery || request.cards.is_some()) {
+        s.store
+            .save_native_cards(peer, request.cards.as_deref().filter(|_| request.discovery))?;
+    }
+    // Advertise consent first. Cards cross the wire only after the peer also declares consent.
+    Ok(Json(Reply {
+        discovery,
+        cards: if request.discovery && discovery {
+            Some(cards(&s)?)
+        } else {
+            None
+        },
+        acknowledged: request.revocations,
+        waiting: s.store.native_start_checks(peer, local)?,
+    }))
+}
+
+async fn exchange(s: &AppState, peer: &Peer) -> Result<()> {
+    let remote = peer.card.node_id;
+    let local = s.card().node_id;
+    let client = s.peer_client(peer)?;
+    let discovery = s.store.native_discovery_enabled(remote)?;
+    let revocations = s.store.pending_native_revocations(local, remote)?;
+    if !discovery && revocations.is_empty() && !s.store.has_native_outbound(local, remote)? {
+        return Ok(());
+    }
+    let mut request = Request {
+        discovery,
+        revocations,
+        ..Default::default()
+    };
+    let reply: Reply = client.post("/hmesh/v1/native/control", &request).await?;
+    // Only acknowledge entries actually sent in this exchange.
+    s.store.acknowledge_native_revocations(
+        local,
+        remote,
+        &reply
+            .acknowledged
+            .into_iter()
+            .filter(|entry| request.revocations.contains(entry))
+            .collect::<Vec<_>>(),
+    )?;
+    if discovery {
+        s.store
+            .save_native_cards(remote, reply.cards.as_deref().filter(|_| reply.discovery))?;
+    }
+    request.revocations.clear();
+    if discovery && reply.discovery {
+        request.cards = Some(cards(s)?);
+    }
+    let dispatch = crate::maintenance::dispatch(s).await;
+    if dispatch.is_some() {
+        for check in reply.waiting.into_iter().take(128) {
+            if s.store.verify_native_start(local, remote, &check)? {
+                request.start_permits.push(check);
+            }
+        }
+    }
+    if request.cards.is_some() || !request.start_permits.is_empty() {
+        let _: Reply = client.post("/hmesh/v1/native/control", &request).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn run(s: AppState) {
+    let mut stop = s.shutdown.subscribe();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = tick.tick() => {
+                sessions::reap_native_pending(&s);
+                sessions::reap_running_native_children(&s);
+                let Ok(peers)=s.store.peers() else { continue; };
+                let peers=peers.into_iter().filter(|peer| peer.status=="trusted" && s.reaches(peer));
+                use futures_util::{StreamExt,stream};
+                let state=&s;
+                let exchanges=stream::iter(peers).for_each_concurrent(8, |peer| async move {
+                    let _=tokio::time::timeout(std::time::Duration::from_secs(4),exchange(state,&peer)).await;
+                });
+                tokio::select! { _=stop.changed()=>break,_=exchanges=>{} }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn socket(instance: &mut Instance) -> TcpListener {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        instance.card.endpoint = format!("https://{}", listener.local_addr().unwrap());
+        listener
+    }
+
+    fn serve_fixture(
+        instance: Arc<Instance>,
+        store: Store,
+        listener: TcpListener,
+        stop: watch::Sender<bool>,
+    ) -> (AppState, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let state = AppState::load(instance.clone(), store.clone(), stop.clone()).unwrap();
+        let listening = tokio::spawn(hmesh_transport::serve(
+            listener,
+            router(state.clone()),
+            Arc::new(move || instance.server_config(&store.peers()?)),
+            stop.subscribe(),
+        ));
+        (state, listening)
+    }
+
+    fn scoped_client(instance: &Instance, profile: Uuid) -> Client {
+        let path = instance
+            .dir
+            .join(PROFILE_DIRECTORY)
+            .join(profile.to_string());
+        let secret = fs::read_to_string(path).unwrap();
+        Client::local_scoped(
+            instance,
+            &instance.card.endpoint,
+            &instance.card.fingerprint,
+            &format!("{BEARER_SCHEME}{profile}:{secret}"),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn outbound_only_native_profile_discovers_and_revokes_over_paired_tls() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = NodeConfig::default();
+        config.node.network = "direct".into();
+        let mut a = Instance::init(&temp.path().join("origin"), config).unwrap();
+        let mut b = Instance::init(&temp.path().join("executor"), NodeConfig::default()).unwrap();
+        let a_socket = socket(&mut a).await;
+        let b_socket = socket(&mut b).await;
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        let (a_store, b_store) = (
+            Store::open(&a.dir.join("state.sqlite3")).unwrap(),
+            Store::open(&b.dir.join("state.sqlite3")).unwrap(),
+        );
+        a_store.trust_peer(&b.card).unwrap();
+        b_store.trust_peer(&a.card).unwrap();
+        let (stop, _) = watch::channel(false);
+        let (origin, a_worker) = serve_fixture(a.clone(), a_store.clone(), a_socket, stop.clone());
+        let (executor, b_worker) =
+            serve_fixture(b.clone(), b_store.clone(), b_socket, stop.clone());
+        let id = Uuid::new_v4();
+        let config: AgentConfig = serde_json::from_value(json!({
+            "agent":{"name":"windows-fixture","harness":"pi","project_id":"demo"},
+            "project":{"root":temp.path(),"allowed_tools":["read"]},
+            "adapter":{"executable":std::env::current_exe().unwrap()}
+        }))
+        .unwrap();
+        let card = registered_card(
+            &executor,
+            id,
+            &config,
+            ProbeReport {
+                installed: true,
+                version: Some("fixture".into()),
+                version_supported: true,
+                protocol_probe: "passed".into(),
+                authentication: "fixture".into(),
+                managed_run: "passed".into(),
+                streaming: "supported".into(),
+                cancel: "supported".into(),
+                session_resume: "supported".into(),
+                unavailable_reason: None,
+            },
+        );
+        b_store.register_agent(&card, &config).unwrap();
+        b_store
+            .update_agent_card(id, |card| card.availability = "idle".into())
+            .unwrap();
+        b_store
+            .set_agent_access(&AgentAccess {
+                peer_id: a.card.node_id,
+                agent_id: id,
+                project_id: "demo".into(),
+                mode: AgentAccessMode::Use,
+            })
+            .unwrap();
+        let first = provision(
+            &origin,
+            Uuid::new_v4(),
+            HarnessKind::Pi,
+            "same label".into(),
+        )
+        .unwrap();
+        let second = provision(
+            &origin,
+            Uuid::new_v4(),
+            HarnessKind::Pi,
+            "same label".into(),
+        )
+        .unwrap();
+        assert_ne!(first.profile_id, second.profile_id);
+        let profile = scoped_client(&a, first.profile_id);
+        let second_profile = scoped_client(&a, second.profile_id);
+        let body = || {
+            let mut task = TaskSubmit::new(id, "demo", "test fixture only");
+            task.requires_approval = true;
+            RemoteTask {
+                peer_id: b.card.node_id,
+                request_id: Uuid::new_v4(),
+                task,
+            }
+        };
+        assert!(
+            profile
+                .post::<_, Value>("/local/tasks/submit", &body())
+                .await
+                .is_err()
+        );
+        let connected: NativeProfile = profile
+            .post("/local/native/connect", &json!({}))
+            .await
+            .unwrap();
+        let repeated: NativeProfile = profile
+            .post("/local/native/connect", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(connected.profile_id, first.profile_id);
+        assert_eq!(connected.registered_at, repeated.registered_at);
+        assert!(
+            profile
+                .get::<Value>("/local/native/profiles")
+                .await
+                .is_err()
+        );
+        let _: NativeProfile = second_profile
+            .post("/local/native/connect", &json!({}))
+            .await
+            .unwrap();
+        a_store
+            .set_native_scope(
+                a.card.node_id,
+                first.profile_id,
+                DelegationScope::CrossComputer,
+                true,
+            )
+            .unwrap();
+        a_store
+            .set_native_scope(
+                a.card.node_id,
+                second.profile_id,
+                DelegationScope::CrossComputer,
+                false,
+            )
+            .unwrap();
+        a_store.set_native_discovery(b.card.node_id, true).unwrap();
+        let peer = a_store.peer(b.card.node_id).unwrap();
+        exchange(&origin, &peer).await.unwrap();
+        assert!(b_store.native_cards(a.card.node_id).unwrap().is_empty());
+        b_store.set_native_discovery(a.card.node_id, true).unwrap();
+        let target_presence = provision(&executor, id, HarnessKind::Pi, "receiver".into()).unwrap();
+        b_store
+            .note_native_connection(target_presence.profile_id)
+            .unwrap();
+        b_store
+            .set_native_scope(b.card.node_id, id, DelegationScope::Denied, true)
+            .unwrap();
+        exchange(&origin, &peer).await.unwrap();
+        assert_eq!(
+            b_store.native_cards(a.card.node_id).unwrap()[0].profile_id,
+            first.profile_id
+        );
+        assert_eq!(
+            a_store.native_cards(b.card.node_id).unwrap()[0].profile_id,
+            id
+        );
+
+        b_store.set_native_receiver(id, true).unwrap();
+        assert!(
+            profile
+                .post::<_, TaskRecord>("/local/tasks/submit", &body())
+                .await
+                .is_err()
+        );
+        b_store
+            .set_native_receiver_grant(a.card.node_id, first.profile_id, id, "demo", None, true)
+            .unwrap();
+        let task = body();
+        let receipt: TaskRecord = profile.post("/local/tasks/submit", &task).await.unwrap();
+        assert_eq!(receipt.status, TaskStatus::PendingApproval);
+        assert!(
+            second_profile
+                .get::<Value>(&format!("/local/requests/{}", task.request_id))
+                .await
+                .is_err()
+        );
+        assert!(
+            second_profile
+                .post::<_, TaskRecord>("/local/tasks/submit", &body())
+                .await
+                .is_err()
+        );
+        let legacy = Client::new(&a, &b.card.endpoint, &b.card.fingerprint, false, false).unwrap();
+        let envelope = Envelope::new(a.card.node_id, "task.submit", body().task);
+        assert!(
+            legacy
+                .post::<_, TaskRecord>("/hmesh/v1/tasks", &envelope)
+                .await
+                .is_err()
+        );
+
+        b_store.approve_pending(receipt.task_id, 60).unwrap();
+        assert!(b_store.claim_next().unwrap().is_none());
+        a_store
+            .set_native_scope(
+                a.card.node_id,
+                first.profile_id,
+                DelegationScope::Denied,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            b_store.task(receipt.task_id).unwrap().status,
+            TaskStatus::Queued
+        );
+        exchange(&origin, &peer).await.unwrap();
+        assert_eq!(
+            b_store.task(receipt.task_id).unwrap().status,
+            TaskStatus::Expired
+        );
+        assert_eq!(b_store.attempt_count(receipt.task_id).unwrap(), 0);
+        assert!(
+            a_store
+                .pending_native_revocations(a.card.node_id, b.card.node_id)
+                .unwrap()
+                .is_empty()
+        );
+        a_store
+            .set_native_scope(
+                a.card.node_id,
+                first.profile_id,
+                DelegationScope::CrossComputer,
+                true,
+            )
+            .unwrap();
+        assert!(
+            profile
+                .post::<_, TaskRecord>("/local/tasks/submit", &task)
+                .await
+                .is_err()
+        );
+        let replacement = body();
+        let received: TaskRecord = profile
+            .post("/local/tasks/submit", &replacement)
+            .await
+            .unwrap();
+        b_store.approve_pending(received.task_id, 60).unwrap();
+        assert!(b_store.claim_next().unwrap().is_none());
+        exchange(&origin, &peer).await.unwrap();
+        assert_eq!(
+            b_store.claim_next().unwrap().unwrap().task_id,
+            received.task_id
+        );
+        assert_eq!(b_store.attempt_count(received.task_id).unwrap(), 1);
+
+        // An old queue permit does not allow the process to start if the
+        // source link disappears during preparation.
+        assert!(
+            !b_store
+                .native_execution_begun(DelegationKind::Task, received.task_id)
+                .unwrap()
+        );
+        assert!(
+            !b_store
+                .native_launch_ready(DelegationKind::Task, received.task_id)
+                .unwrap()
+        );
+        assert!(
+            !b_store
+                .native_begin_execution(DelegationKind::Task, received.task_id)
+                .unwrap()
+        );
+        a_store
+            .set_native_scope(
+                a.card.node_id,
+                first.profile_id,
+                DelegationScope::Denied,
+                true,
+            )
+            .unwrap();
+        exchange(&origin, &peer).await.unwrap();
+        assert!(
+            b_store
+                .native_begin_execution(DelegationKind::Task, received.task_id)
+                .is_err()
+        );
+        assert!(
+            !b_store
+                .native_execution_begun(DelegationKind::Task, received.task_id)
+                .unwrap()
+        );
+
+        // Choosing one's own local receipt does not grant owner-only evidence.
+        let local_id = Uuid::new_v4();
+        let mut local_config = config.clone();
+        local_config.project.artifact_paths = vec!["out.json".into()];
+        let mut local_card = card.clone();
+        local_card.agent_id = local_id;
+        local_card.node_id = a.card.node_id;
+        local_card.availability = "idle".into();
+        a_store.register_agent(&local_card, &local_config).unwrap();
+        a_store.set_native_receiver(local_id, true).unwrap();
+        a_store
+            .set_native_receiver_grant(
+                a.card.node_id,
+                first.profile_id,
+                local_id,
+                "demo",
+                Some(DelegationKind::Task),
+                true,
+            )
+            .unwrap();
+        a_store
+            .set_native_scope(
+                a.card.node_id,
+                first.profile_id,
+                DelegationScope::Local,
+                true,
+            )
+            .unwrap();
+        let mut local = body();
+        local.peer_id = a.card.node_id;
+        local.task.target_agent_id = local_id;
+        local.task.expected_artifacts = Some(vec!["out.json".into()]);
+        local.task.acceptance_contract = Some(TaskAcceptanceContract {
+            artifact: "out.json".into(),
+            expected: json!({"ok":true}),
+        });
+        let local_receipt: TaskRecord = profile.post("/local/tasks/submit", &local).await.unwrap();
+        a_store.approve_pending(local_receipt.task_id, 60).unwrap();
+        let attempt = a_store
+            .claim_next()
+            .unwrap()
+            .unwrap()
+            .last_attempt_id
+            .unwrap();
+        a_store
+            .complete_with_artifacts(
+                local_receipt.task_id,
+                attempt,
+                "fixture",
+                &[hmesh_store::SnapshotEntry {
+                    name: "out.json".into(),
+                    bytes: Some(br#"{"ok":true}"#.to_vec()),
+                    error: None,
+                }],
+            )
+            .unwrap();
+        let delivery_path = format!("/local/requests/{}/artifacts", local.request_id);
+        assert_eq!(
+            profile.get::<Value>(&delivery_path).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let verify_path = format!("/local/requests/{}/verify", local.request_id);
+        assert_eq!(
+            profile
+                .post::<_, Value>(&verify_path, &json!({}))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        let owner = Client::new(&a, &a.card.endpoint, &a.card.fingerprint, false, true).unwrap();
+        assert_eq!(
+            owner.get::<Value>(&delivery_path).await.unwrap()["request_id"],
+            json!(local.request_id)
+        );
+
+        stop.send(true).unwrap();
+        a_worker.await.unwrap().unwrap();
+        b_worker.await.unwrap().unwrap();
+    }
+}

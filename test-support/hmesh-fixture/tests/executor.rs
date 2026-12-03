@@ -30,6 +30,7 @@ impl Fixture {
                 name: "fixture".into(),
                 harness: HarnessKind::Pi,
                 project_id: "fixture".into(),
+                session_default_project: None,
                 mode: "managed".into(),
                 display_capabilities: vec![],
             },
@@ -40,6 +41,7 @@ impl Fixture {
                 artifact_paths: vec!["out/health.json".into()],
                 workspace_mode: "shared".into(),
                 git_executable: None,
+                required_checkout_paths: vec![],
             },
             adapter: AdapterOptions {
                 args: vec![],

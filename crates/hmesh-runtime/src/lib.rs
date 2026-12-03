@@ -1,13 +1,17 @@
 //! Persistent queue executor and bounded, individually tracked managed runs.
 pub mod acp_conn;
 pub mod agent_install;
+pub mod agent_inventory;
 mod prepare;
 pub use prepare::{RedactedStream, inspect_references, redact_text};
 pub use prepare::{agent_command, agent_launch, apply_env, run_secrets};
 pub mod git_version;
+pub mod input_patch;
 pub mod mcp_bridge;
 pub mod process_tree;
 pub mod service;
+pub mod task_approval;
+pub mod test_recipe;
 pub mod verification;
 pub mod workspace;
 use hmesh_adapters::{JsonlDecoder, ObservedEvent, native_record_limit};
@@ -27,25 +31,58 @@ pub type ExecutionAuthorizer = Arc<dyn Fn(&TaskRecord) -> Result<()> + Send + Sy
 pub type RelayFn =
     dyn Fn(&str, &str, service::Protocol) -> anyhow::Result<service::Relayed> + Send + Sync;
 pub type ServiceRelay = Arc<RelayFn>;
+/// Allows the Daemon to synchronize claims with its maintenance fence.
+pub type QueueClaimer =
+    Arc<dyn Fn(&Store, &RuntimeOptions) -> Result<Option<TaskRecord>> + Send + Sync>;
+
 pub async fn run_queue(
     store: Store,
     data_dir: PathBuf,
     limits: RuntimeOptions,
     authorize: ExecutionAuthorizer,
     relay: Option<ServiceRelay>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_queue_with_claimer(
+        store,
+        data_dir,
+        limits,
+        authorize,
+        relay,
+        Arc::new(Store::claim_next_with_limits),
+        shutdown,
+    )
+    .await;
+}
+
+pub async fn run_queue_with_claimer(
+    store: Store,
+    data_dir: PathBuf,
+    limits: RuntimeOptions,
+    authorize: ExecutionAuthorizer,
+    relay: Option<ServiceRelay>,
+    claim: QueueClaimer,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let store = store.with_artifact_retention(limits.artifact_retention_seconds);
     let mut workers = JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut retention = tokio::time::interval(Duration::from_secs(60));
+    retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break; } }
+            _ = retention.tick() => {
+                if let Err(error) = store.expire_artifact_bodies() {
+                    tracing::warn!(code=?error.code, "could not purge expired artifact bodies");
+                }
+            }
             _ = tick.tick(), if workers.len() < limits.max_concurrent_runs => {
-                match store.claim_next_with_limits(&limits) {
+                match claim(&store, &limits) {
                     Ok(Some(task)) => {
                         let store = store.clone(); let dir = data_dir.clone(); let stop = shutdown.clone(); let authorize=authorize.clone(); let relay=relay.clone();
                         workers.spawn(async move {
-                            let result=match authorize(&task) {Ok(())=>execute(&store,&dir,&task,stop, &authorize, relay.as_deref()).await,Err(error)=>Err(error)};
+                            let result=execute(&store,&dir,&task,stop, &authorize, relay.as_deref()).await;
                             if let Err(error) = result {
                                 let current = store.task(task.task_id);
                                 if let Ok(current) = current && !current.status.is_terminal() {
@@ -178,6 +215,62 @@ fn append_observation(
     store.append_event(task_id, "run", value)?;
     Ok(())
 }
+/// A queued permit only reserves preparation. A remote profile must confirm
+/// again after preparation, and the one-use proof is consumed just before spawn.
+pub(crate) async fn wait_for_native_launch(
+    store: &Store,
+    task: &TaskRecord,
+    shutdown: &mut watch::Receiver<bool>,
+    mut local_checks: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    use hmesh_core::native_delegation::DelegationKind;
+    if store
+        .native_execution_origin(DelegationKind::Task, task.task_id)?
+        .is_none()
+    {
+        return local_checks();
+    }
+    loop {
+        let current = store.task(task.task_id)?;
+        if current.status == TaskStatus::Cancelling {
+            store.transition(task.task_id, TaskStatus::Cancelled, current.error)?;
+            return Ok(false);
+        }
+        if current.status != TaskStatus::Running {
+            return Ok(false);
+        }
+        if *shutdown.borrow() {
+            return Err(MeshError::new(
+                ErrorCode::TaskUnknown,
+                "daemon stopped while waiting for the origin; no process was started",
+            ));
+        }
+        let allowed = match store.native_launch_ready(DelegationKind::Task, task.task_id) {
+            Ok(allowed) => allowed,
+            Err(error) if error.code == ErrorCode::PermissionDenied => {
+                let current = store.request_cancel(task.task_id)?;
+                if current.status == TaskStatus::Cancelling {
+                    store.transition(task.task_id, TaskStatus::Cancelled, Some(error))?;
+                }
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if allowed {
+            if !local_checks()? {
+                return Ok(false);
+            }
+            if store.native_begin_execution(DelegationKind::Task, task.task_id)? {
+                return Ok(true);
+            }
+        }
+        tokio::select! {
+            _=shutdown.changed()=>{},
+            _=tokio::time::sleep(Duration::from_millis(100))=>{},
+        }
+    }
+}
+
 async fn execute(
     store: &Store,
     data_dir: &std::path::Path,
@@ -187,6 +280,13 @@ async fn execute(
     relay: Option<&RelayFn>,
 ) -> Result<()> {
     let (_, config) = store.agent(task.agent_id)?;
+    if !task_approval::check_current_binding(store, data_dir, task, &config)?
+        || !task_approval::check_authorization(store, task, authorize)?
+    {
+        return Ok(());
+    }
+    let service = task_approval::model_service(data_dir, task)?;
+    store.assert_workspace_lease(task, &config)?;
     // Also check the exact configuration captured for this attempt. A later
     // allowlist edit must not make an older captured configuration look ready.
     if task
@@ -210,8 +310,23 @@ async fn execute(
         .last_attempt_id
         .ok_or_else(|| MeshError::new(ErrorCode::TaskUnknown, "execution attempt lease missing"))?;
     let dir = data_dir.join("runs").join(attempt.to_string());
-    let config = workspace::prepare(store, task, &config, &dir).map_err(failure)?;
-    let service = service::load(data_dir, task.agent_id).map_err(failure)?;
+    if let Some(version) = &task.request.git_version
+        && let Err(error) = git_version::enforce(&config, version)
+    {
+        task_approval::approval_stop_or_error(
+            store,
+            task,
+            hmesh_core::task_approval::ApprovalStop::GitVersionChanged,
+            failure(error),
+        )?;
+        return Ok(());
+    }
+    if task.request.test_recipe.is_some() {
+        return test_recipe::execute(store, task, &config, data_dir, &digest, shutdown, authorize)
+            .await;
+    }
+    let original = config;
+    let config = workspace::prepare(store, task, &original, &dir).map_err(failure)?;
     let mut prepared = prepare::prepare(
         &config,
         task,
@@ -227,19 +342,12 @@ async fn execute(
     {
         prepared.driver.require_model(models.default);
     }
-    if store.task(task.task_id)?.status == TaskStatus::Cancelling {
-        store.transition(task.task_id, TaskStatus::Cancelled, None)?;
-        return Ok(());
-    }
     if *shutdown.borrow() {
         return Err(MeshError::new(
             ErrorCode::TaskUnknown,
             "Daemon stopped during preparation; no prompt was sent",
         ));
     }
-    // Workspace preparation may take time; recheck the current grant immediately before spawning.
-    authorize(task)?;
-    workspace::enforce_prepared(store, task, &config).map_err(failure)?;
     prepared
         .command
         .stdin(Stdio::piped())
@@ -247,13 +355,27 @@ async fn execute(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     ProcessTree::configure(&mut prepared.command);
-    let mut child = prepared
-        .command
-        .spawn()
-        .map_err(|_| failure("harness failed to start"))?;
+    // Workspace preparation may take time; recheck the current grant immediately before spawning.
+    if !wait_for_native_launch(store, task, &mut shutdown, || {
+        task_approval::ready_to_spawn(store, data_dir, task, &config, authorize)
+    })
+    .await?
+        || !store.workspace_process_starting(attempt, &original)?
+    {
+        return Ok(());
+    }
+    let mut child = match prepared.command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            store.workspace_process_stopped(attempt)?;
+            return Err(failure("harness failed to start"));
+        }
+    };
+    let pid = child.id().ok_or_else(|| failure("child pid unavailable"))?;
     let mut tree = match ProcessTree::attach(&child) {
         Ok(tree) => tree,
         Err(_) => {
+            let _ = store.record_pid(attempt, pid);
             let _ = child.kill().await;
             return Err(MeshError::new(
                 ErrorCode::TaskUnknown,
@@ -261,10 +383,7 @@ async fn execute(
             ));
         }
     };
-    store.record_pid(
-        attempt,
-        child.id().ok_or_else(|| failure("child pid unavailable"))?,
-    )?;
+    store.record_pid(attempt, pid)?;
     let mut input = child
         .stdin
         .take()
@@ -366,6 +485,9 @@ async fn execute(
     input.take();
     // Reclaim tracked child processes even after a successful parent exit.
     let stopped = stop_tree(&mut tree, &mut child).await;
+    if stopped {
+        store.workspace_process_stopped(attempt)?;
+    }
     let diagnostics = match tokio::time::timeout(Duration::from_secs(3), &mut diagnostics).await {
         Ok(Ok(data)) => data,
         _ => {

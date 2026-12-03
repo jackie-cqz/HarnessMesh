@@ -9,9 +9,11 @@ pub use network::{
 pub mod agents;
 pub mod development;
 mod git_version;
+pub mod input_patch;
 pub mod managed;
 pub mod progress;
 pub mod projects;
+pub mod recent_requests;
 mod relay;
 pub use relay::{
     MAX_RELAYS, RELAY_SCHEME, RELAY_TOKEN_BYTES, RelayAddress, RelayHost, is_relay_address,
@@ -19,6 +21,7 @@ pub use relay::{
 };
 pub mod service;
 pub mod sessions;
+pub mod task_approval;
 pub use git_version::{GitVersionRequirement, GitVersionState};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,6 +35,10 @@ pub const PROTOCOL: &str = "hmesh/1";
 pub const MAX_GOAL_BYTES: usize = 65536;
 pub const MAX_RUN_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
+pub const MAX_ARTIFACT_BYTES: u32 = 10 * 1024 * 1024;
+pub const ARTIFACT_CHUNK_BYTES: u32 = 64 * 1024;
+pub const ARTIFACT_DELIVERY_FEATURE: &str = "task-snapshot-delivery-v1";
+pub const DEFAULT_ARTIFACT_RETENTION_SECONDS: u32 = 30 * 24 * 60 * 60;
 pub type Result<T> = std::result::Result<T, MeshError>;
 
 pub fn now() -> i64 {
@@ -119,9 +126,12 @@ impl TaskStatus {
         use TaskStatus::*;
         matches!(
             (self, next),
-            (Created, PendingApproval | Queued | Expired)
-                | (PendingApproval, Queued | Rejected | Expired | Cancelled)
-                | (Queued, Running | Expired | Cancelled)
+            (Created, PendingApproval | Queued | Expired | Unknown)
+                | (
+                    PendingApproval,
+                    Queued | Rejected | Expired | Cancelled | Unknown
+                )
+                | (Queued, Running | Expired | Cancelled | Unknown)
                 | (
                     Running,
                     Succeeded | Failed | Cancelling | WaitingInput | Unknown
@@ -133,6 +143,9 @@ impl TaskStatus {
 }
 
 pub use agents::{AgentKindNote, AgentSpec, CATALOG, DetectedAgent, HarnessKind};
+pub mod agent_access;
+pub mod agent_inventory;
+pub use agent_access::{AgentAccess, AgentAccessMode};
 
 /// Look for the catalog's ACP commands on PATH. Nothing is run or installed.
 pub fn detect_installed_agents() -> Vec<DetectedAgent> {
@@ -233,6 +246,8 @@ pub fn valid_host_name(name: &str) -> bool {
         })
 }
 
+pub mod native_delegation;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope<T> {
@@ -243,6 +258,10 @@ pub struct Envelope<T> {
     pub operation: String,
     pub payload: T,
     pub trace_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_ledger: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_authorization: Option<native_delegation::OriginAuthorization>,
 }
 impl<T> Envelope<T> {
     pub fn new(sender: Uuid, operation: &str, payload: T) -> Self {
@@ -254,6 +273,8 @@ impl<T> Envelope<T> {
             operation: operation.into(),
             payload,
             trace_id: Uuid::new_v4(),
+            expected_ledger: None,
+            origin_authorization: None,
         }
     }
     pub fn validate(&self, sender: Uuid, operation: &str) -> Result<()> {
@@ -329,6 +350,8 @@ pub struct TaskSubmit {
     /// Optional execution version restriction, never an instruction to fetch code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_version: Option<GitVersionRequirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_patch: Option<input_patch::InputPatch>,
     /// Informational origin repository observation frozen with the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_git: Option<GitVersionState>,
@@ -336,7 +359,13 @@ pub struct TaskSubmit {
     pub source_session_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_contract: Option<TaskAcceptanceContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_recipe: Option<test_recipe::RecipeRef>,
+    /// A new, explicitly approved request replacing a proven pre-launch stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_request_id: Option<Uuid>,
 }
+pub mod test_recipe;
 fn yes() -> bool {
     true
 }
@@ -355,9 +384,12 @@ impl TaskSubmit {
             expected_tools: None,
             expected_artifacts: None,
             git_version: None,
+            input_patch: None,
             origin_git: None,
             source_session_id: None,
             acceptance_contract: None,
+            test_recipe: None,
+            replaces_request_id: None,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -365,8 +397,45 @@ impl TaskSubmit {
             return Err(MeshError::input("goal must contain 1..65536 UTF-8 bytes"));
         }
         validate_name(&self.project_id)?;
+        if let Some(previous) = self.replaces_request_id
+            && (previous.is_nil() || !self.requires_approval)
+        {
+            return Err(MeshError::input(
+                "a linked replacement requires an original request ID and local approval",
+            ));
+        }
         if let Some(version) = &self.git_version {
             version.validate()?;
+        }
+        let reserves_evidence = self
+            .expected_artifacts
+            .iter()
+            .flatten()
+            .any(|path| path == std::path::Path::new(test_recipe::EVIDENCE_PATH));
+        if let Some(recipe) = &self.test_recipe {
+            recipe.validate()?;
+            if !self.requires_approval
+                || !matches!(self.git_version, Some(GitVersionRequirement::Pinned { .. }))
+                || !reserves_evidence
+            {
+                return Err(MeshError::input(
+                    "test recipes require local approval, a pinned Git commit and the declared test evidence artifact",
+                ));
+            }
+        } else if reserves_evidence {
+            return Err(MeshError::input(
+                "the test evidence path is reserved for a registered test recipe",
+            ));
+        }
+        if let Some(patch) = &self.input_patch {
+            patch.validate()?;
+            if !self.requires_approval
+                || !matches!(&self.git_version, Some(GitVersionRequirement::Pinned { commit }) if commit.eq_ignore_ascii_case(&patch.base_commit))
+            {
+                return Err(MeshError::input(
+                    "Git input requires the same pinned commit and local approval",
+                ));
+            }
         }
         if let Some(origin) = &self.origin_git {
             origin.validate()?;
@@ -391,16 +460,7 @@ impl TaskSubmit {
             if paths.is_empty()
                 || paths.len() > 16
                 || unique.len() != paths.len()
-                || paths.iter().any(|p| {
-                    p.as_os_str().is_empty()
-                        || p.components()
-                            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-                        || p.to_str().is_none_or(|s| {
-                            s.len() > 1024
-                                || s.contains(['\\', ':'])
-                                || s.chars().any(char::is_control)
-                        })
-                })
+                || paths.iter().any(|p| !portable_artifact_path(p))
             {
                 return Err(MeshError::input(
                     "expected artifacts require 1..16 unique portable relative file paths",
@@ -427,6 +487,17 @@ impl TaskSubmit {
         }
         Ok(())
     }
+}
+pub fn portable_artifact_path(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 1024
+            && !s.contains(['\\', ':'])
+            && !s.chars().any(char::is_control)
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+    })
 }
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
@@ -481,6 +552,20 @@ pub struct Policy {
     /// Pairing is the trust boundary. This only decides whether a paired
     /// peer's task starts immediately or waits for local confirmation.
     pub peers: PeerAccessPolicy,
+    /// Explicit permission for a peer to download declared completion snapshots.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifact_exports: Vec<ArtifactExport>,
+    /// Permit a peer to see only the aggregate verdict of one frozen contract.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_exports: Vec<AcceptanceExport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patch_imports: Vec<input_patch::PatchImport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub session_shares: Vec<sessions::SessionShare>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub report_shares: Vec<progress::ReportShare>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub test_recipe_grants: Vec<test_recipe::RecipeGrant>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -490,6 +575,12 @@ impl Default for Policy {
             },
             grant: vec![],
             peers: PeerAccessPolicy::default(),
+            artifact_exports: vec![],
+            acceptance_exports: vec![],
+            patch_imports: vec![],
+            session_shares: vec![],
+            report_shares: vec![],
+            test_recipe_grants: vec![],
         }
     }
 }
@@ -534,6 +625,21 @@ pub struct Grant {
     #[serde(default = "yes")]
     pub require_approval: bool,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactExport {
+    pub peer: Uuid,
+    pub agent: Uuid,
+    pub project: String,
+    pub paths: Vec<PathBuf>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptanceExport {
+    pub peer: Uuid,
+    /// Identifies a task with an immutable acceptance predicate.
+    pub task: Uuid,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Denied,
@@ -545,15 +651,102 @@ impl Policy {
         if self.default.action != "deny" {
             return Err(MeshError::input("default policy must deny"));
         }
+        let mut grants = std::collections::BTreeSet::new();
+        if self.test_recipe_grants.len() > 256 {
+            return Err(MeshError::input("too many test recipe grants"));
+        }
+        for grant in &self.test_recipe_grants {
+            grant.recipe.validate()?;
+            if grant.peer.is_nil()
+                || !grants.insert((grant.peer, &grant.recipe.recipe_id, grant.recipe.revision))
+            {
+                return Err(MeshError::input(
+                    "test recipe grants require distinct peers and revisions",
+                ));
+            }
+        }
         for g in &self.grant {
             validate_name(&g.project)?;
             if g.actions.is_empty()
                 || g.actions
                     .iter()
-                    .any(|a| !matches!(a.as_str(), "agent.read" | "task.submit"))
+                    .any(|a| !matches!(a.as_str(), "agent.read" | "task.submit" | "task.diff"))
             {
                 return Err(MeshError::input("unsupported policy action"));
             }
+        }
+        for export in &self.artifact_exports {
+            validate_name(&export.project)?;
+            if export.peer.is_nil()
+                || export.agent.is_nil()
+                || export.paths.is_empty()
+                || export.paths.len() > 16
+                || export
+                    .paths
+                    .iter()
+                    .any(|path| !portable_artifact_path(path))
+            {
+                return Err(MeshError::input(
+                    "artifact export requires a peer, Agent and 1..16 portable paths",
+                ));
+            }
+        }
+        let mut acceptance_exports = std::collections::BTreeSet::new();
+        if self.acceptance_exports.len() > 512
+            || self.acceptance_exports.iter().any(|export| {
+                export.peer.is_nil()
+                    || export.task.is_nil()
+                    || !acceptance_exports.insert((export.peer, export.task))
+            })
+        {
+            return Err(MeshError::input(
+                "acceptance exports require distinct peer and frozen task pairs",
+            ));
+        }
+        for import in &self.patch_imports {
+            validate_name(&import.project)?;
+            if import.peer.is_nil() || import.agent.is_nil() {
+                return Err(MeshError::input(
+                    "Git input authorization requires a peer, Agent and project",
+                ));
+            }
+        }
+        let mut shares = std::collections::BTreeSet::new();
+        if self.session_shares.len() > 512
+            || self.session_shares.iter().any(|share| {
+                share.peer.is_nil()
+                    || share.session.is_nil()
+                    || !share.access.any()
+                    || !shares.insert((share.peer, share.session))
+            })
+        {
+            return Err(MeshError::input(
+                "session shares require at most 512 distinct peer/session pairs with explicit access",
+            ));
+        }
+        if self
+            .session_shares
+            .iter()
+            .any(|share| share.access.append && !share.use_context)
+        {
+            return Err(MeshError::input(
+                "shared session append requires explicit use_context consent",
+            ));
+        }
+        let mut reports = std::collections::BTreeSet::new();
+        if self.report_shares.len() > 512
+            || self.report_shares.iter().any(|share| {
+                share.peer.is_nil()
+                    || !share
+                        .thread
+                        .strip_prefix("report:")
+                        .is_some_and(progress::valid_thread_key)
+                    || !reports.insert((share.peer, share.thread.as_str()))
+            })
+        {
+            return Err(MeshError::input(
+                "report shares require at most 512 distinct peer/report thread pairs",
+            ));
         }
         Ok(())
     }
@@ -572,7 +765,7 @@ impl Policy {
             PeerAccess::Confirm => Decision::ApprovalRequired,
         }
     }
-    /// Legacy project-grant evaluation; no longer used for paired peers.
+    /// Evaluation for explicit scoped actions. Pairing alone sets admission.
     pub fn decide(&self, peer: Uuid, project: &str, agent: Uuid, action: &str) -> Decision {
         let grants: Vec<_> = self
             .grant
@@ -600,6 +793,18 @@ pub struct NodeConfig {
     pub node: NodeOptions,
     pub runtime: RuntimeOptions,
     pub security: SecurityOptions,
+    /// Once installed, this field also fences executables that predate maintenance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<NodeMaintenance>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeMaintenance {
+    pub maintenance_id: Uuid,
+    pub started_at: i64,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_sha256: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -668,8 +873,13 @@ impl Default for NodeOptions {
 pub struct RuntimeOptions {
     pub max_concurrent_runs: usize,
     pub max_queue_depth: usize,
+    #[serde(skip_serializing_if = "default_artifact_retention")]
+    pub artifact_retention_seconds: u32,
     pub project_limits: std::collections::BTreeMap<String, QueueLimits>,
     pub agent_limits: std::collections::BTreeMap<Uuid, QueueLimits>,
+}
+fn default_artifact_retention(seconds: &u32) -> bool {
+    *seconds == DEFAULT_ARTIFACT_RETENTION_SECONDS
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -690,6 +900,7 @@ impl Default for RuntimeOptions {
         Self {
             max_concurrent_runs: 1,
             max_queue_depth: 20,
+            artifact_retention_seconds: DEFAULT_ARTIFACT_RETENTION_SECONDS,
             project_limits: Default::default(),
             agent_limits: Default::default(),
         }
@@ -743,6 +954,21 @@ impl NodeConfig {
     }
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.node.name)?;
+        if let Some(maintenance) = &self.maintenance
+            && (maintenance.maintenance_id.is_nil()
+                || maintenance.started_at <= 0
+                || (!maintenance.paused && maintenance.build_sha256.is_none())
+                || maintenance.build_sha256.as_ref().is_some_and(|digest| {
+                    digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }))
+        {
+            return Err(MeshError::input("invalid node maintenance fence"));
+        }
+        if self.runtime.artifact_retention_seconds == 0 {
+            return Err(MeshError::input(
+                "artifact retention must be at least one second",
+            ));
+        }
         if !(1..=604800).contains(&self.security.pending_approval_ttl_seconds) {
             return Err(MeshError::input(
                 "pending approval TTL must be 1..604800 seconds",
@@ -899,10 +1125,20 @@ pub struct AgentOptions {
     pub name: String,
     pub harness: HarnessKind,
     pub project_id: String,
+    /// Override the default for new sessions without changing the task project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_default_project: Option<String>,
     #[serde(default = "managed")]
     pub mode: String,
     #[serde(default)]
     pub display_capabilities: Vec<String>,
+}
+impl AgentOptions {
+    pub fn session_project_id(&self) -> &str {
+        self.session_default_project
+            .as_deref()
+            .unwrap_or(&self.project_id)
+    }
 }
 fn managed() -> String {
     "managed".into()
@@ -920,6 +1156,9 @@ pub struct ProjectOptions {
     pub workspace_mode: String,
     #[serde(default)]
     pub git_executable: Option<PathBuf>,
+    /// Owner-declared files required by tests running in a pinned worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_checkout_paths: Vec<String>,
 }
 fn shared_workspace() -> String {
     "shared".into()
@@ -1090,6 +1329,16 @@ impl AgentConfig {
                 "at most 16 relative artifact paths without traversal are allowed",
             ));
         }
+        if !self.project.required_checkout_paths.is_empty() {
+            input_patch::validate_paths(&self.project.required_checkout_paths).map_err(|_| {
+                MeshError::input(
+                    "required_checkout_paths must contain distinct portable relative paths",
+                )
+            })?;
+        }
+        if let Some(project) = &self.agent.session_default_project {
+            projects::validate_project_id(project)?;
+        }
         if [
             &self.adapter.node_executable,
             &self.adapter.models_file,
@@ -1225,6 +1474,8 @@ pub struct TaskResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshNode {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_cards: Vec<native_delegation::PresenceCard>,
     pub node_id: Uuid,
     pub name: String,
     pub local: bool,
@@ -1239,6 +1490,9 @@ pub struct MeshNode {
     /// every visible project here, the shared ones on a paired computer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<projects::SharedProject>,
+    /// The receiving directory should match projects against each Agent's IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scoped_projects: bool,
     /// Which catalog row each agent here comes from, where its card's
     /// harness (its family) does not say it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

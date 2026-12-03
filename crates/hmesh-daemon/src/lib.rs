@@ -1,10 +1,17 @@
 //! Owner and peer RPC boundaries. Every request rechecks current trust/policy.
 mod acceptance;
 mod addresses;
+mod agent_access;
+mod agent_inventory;
+mod artifact_delivery;
+mod capabilities;
 mod development;
 mod discovery;
 pub mod finding;
+mod input_patches;
 mod integration;
+pub mod maintenance;
+mod native_delegation;
 mod nearby;
 mod networks;
 mod onboarding;
@@ -18,6 +25,7 @@ mod relays;
 mod service_test;
 mod services;
 mod sessions;
+mod test_recipes;
 mod tool_events;
 pub use addresses::ManualAddresses;
 use anyhow::Context;
@@ -34,7 +42,7 @@ use hmesh_core::*;
 use hmesh_security::{
     Instance, atomic_write, normalize_fingerprint, validate_card, verify_pair_submission,
 };
-use hmesh_store::Store;
+use hmesh_store::{OutboundRequestKind, Store};
 use hmesh_transport::tailscale::{CliTailscale, TailscaleProvider};
 use hmesh_transport::{Client, ConnectionIdentity, RelayDialer, RouteMemory};
 pub use networks::{ForgetNetwork, TrustNetwork, view as networks_view, write_trusted};
@@ -60,6 +68,10 @@ pub struct AppState {
     integration_slots: Arc<tokio::sync::Semaphore>,
     pub instance: Arc<Instance>,
     pub store: Store,
+    inventory_scanning: Arc<std::sync::atomic::AtomicBool>,
+    execution_ledger: Uuid,
+    restore_review: Option<hmesh_store::RestoreReview>,
+    maintenance: Arc<tokio::sync::RwLock<Option<NodeMaintenance>>>,
     policy: Arc<RwLock<Policy>>,
     handshake_requests: Arc<Mutex<HandshakeCounts>>,
     /// Direct network: when the pairing window closes, and its passcode.
@@ -235,6 +247,7 @@ impl AppState {
         let path = policy_path(&instance);
         let policy: Policy = toml::from_str(&fs::read_to_string(path)?)?;
         policy.validate()?;
+        store.synchronize_write_policy(&hmesh_store::write_grants::policy_scopes(&policy))?;
         // A new list each start: newer than anything told before.
         let revision = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -254,7 +267,11 @@ impl AppState {
         let state = Self {
             managed: services::Manager::default(),
             integration_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            execution_ledger: store.execution_ledger()?,
+            restore_review: store.restore_review()?,
+            maintenance: maintenance::new(&instance.config),
             store,
+            inventory_scanning: Arc::default(),
             policy: Arc::new(RwLock::new(policy)),
             handshake_requests: Arc::default(),
             pairing: Arc::new(Mutex::new(passcode::PairingWindow::started())),
@@ -322,6 +339,9 @@ impl AppState {
         }
         if self.instance.config.outbound_only() {
             return Err(outbound_only());
+        }
+        if self.restore_review.is_some() {
+            return Err(restore_review_required());
         }
         if let Some(peer) = self.store.peer_by_fingerprint(fingerprint)? {
             return Ok(Actor {
@@ -471,20 +491,53 @@ impl AppState {
             Ok(())
         }
     }
-    fn current_policy(&self) -> Policy {
-        // Invalid hot reload never replaces the last valid policy.
-        if let Ok(text) = fs::read_to_string(policy_path(&self.instance))
-            && text.len() <= 65536
-            && let Ok(policy) = toml::from_str::<Policy>(&text)
-            && policy.validate().is_ok()
-            && let Ok(mut current) = self.policy.write()
-        {
-            *current = policy;
+    fn read_policy_file(&self) -> Option<Policy> {
+        let text = fs::read_to_string(policy_path(&self.instance)).ok()?;
+        if text.len() > 65536 {
+            return None;
         }
-        self.policy.read().map(|p| p.clone()).unwrap_or_default()
+        let policy: Policy = toml::from_str(&text).ok()?;
+        policy.validate().ok()?;
+        Some(policy)
     }
-    /// Pairing is the trust boundary: a currently trusted peer may submit, and
-    /// its access mode only decides whether local confirmation is needed.
+    fn adopt_policy(&self, current: &mut Policy, policy: Policy) -> Result<()> {
+        let scopes = hmesh_store::write_grants::policy_scopes(&policy);
+        if scopes != hmesh_store::write_grants::policy_scopes(current) {
+            self.store.synchronize_write_policy(&scopes)?;
+        }
+        *current = policy;
+        Ok(())
+    }
+    fn refresh_policy(&self, current: &mut Policy) -> Result<()> {
+        // Read under the same lock as owner updates, so stale disk reads cannot reapply a grant.
+        if let Some(policy) = self.read_policy_file() {
+            self.adopt_policy(current, policy)?;
+        }
+        Ok(())
+    }
+    fn current_policy(&self) -> Policy {
+        let Ok(mut current) = self.policy.write() else {
+            return Policy::default();
+        };
+        if let Err(error) = self.refresh_policy(&mut current) {
+            tracing::warn!(code=?error.code, "could not synchronize policy write grants");
+            let mut read_only = current.clone();
+            read_only.patch_imports.clear();
+            read_only.test_recipe_grants.clear();
+            for share in &mut read_only.session_shares {
+                share.access.append = false;
+            }
+            return read_only;
+        }
+        current.clone()
+    }
+    fn write_grant_epoch(&self) -> Result<i64> {
+        let mut current = self.policy.write().map_err(|e| internal(e).0)?;
+        self.refresh_policy(&mut current)?;
+        self.store.write_grant_epoch()
+    }
+    /// Check node trust and select its approval mode. Execution has a second,
+    /// Agent/project-scoped access check.
     fn task_decision(&self, actor: Actor) -> Decision {
         if actor.owner {
             return Decision::Allowed;
@@ -498,7 +551,10 @@ impl AppState {
     }
     fn task_access(&self, actor: Actor, id: Uuid) -> std::result::Result<TaskRecord, ApiError> {
         let task = self.store.task(id)?;
-        if actor.owner || actor.node_id == task.origin_node_id {
+        if actor.owner
+            || (actor.node_id == task.origin_node_id
+                && agent_access::can_use(self, actor, task.agent_id, &task.project_id))
+        {
             Ok(task)
         } else {
             self.store.audit(
@@ -517,7 +573,48 @@ impl AppState {
     fn authorize_execution(&self, task: &TaskRecord) -> Result<()> {
         // Rechecked every 100 ms during ACP turns: keep this process-free.
         // Git contracts are enforced by workspace preparation and before spawn.
+        let origin = preflight::origin_actor(self, task);
+        native_delegation::check_execution(
+            self,
+            hmesh_core::native_delegation::DelegationKind::Task,
+            task.task_id,
+            task.origin_node_id,
+            task.agent_id,
+            &task.project_id,
+        )?;
+        agent_access::require_use(self, origin, task.agent_id, &task.project_id)?;
         preflight::enforce_artifacts(self, &task.request)?;
+        if test_recipes::resolve(self, preflight::origin_actor(self, task), &task.request)?
+            .is_some()
+        {
+            let (_, config) = self.store.agent(task.agent_id)?;
+            let digest = hmesh_security::sha256_hex(
+                &serde_json::to_vec(&config).map_err(|e| internal(e).0)?,
+            );
+            if self.store.approved_test_configuration(task.task_id)? != digest {
+                return Err(MeshError::new(
+                    ErrorCode::PermissionDenied,
+                    "test execution configuration changed after approval",
+                ));
+            }
+        }
+        if !origin.owner {
+            self.write_grant_epoch()?;
+        }
+        self.store.require_task_write_grant(task)?;
+        if task.request.input_patch.is_some() {
+            input_patches::enforce_grant(self, preflight::origin_actor(self, task), &task.request)?;
+            let (_, config) = self.store.agent(task.agent_id)?;
+            let digest = hmesh_security::sha256_hex(
+                &serde_json::to_vec(&config).map_err(|e| internal(e).0)?,
+            );
+            if self.store.approved_input_configuration(task)? != digest {
+                return Err(MeshError::new(
+                    ErrorCode::PermissionDenied,
+                    "Git input execution configuration changed after approval",
+                ));
+            }
+        }
         if let Some(expected) = &task.request.expected_tools {
             let (_, config) = self.store.agent(task.agent_id)?;
             let mut actual = config.project.allowed_tools.clone();
@@ -530,23 +627,6 @@ impl AppState {
                     "Agent tools differ from the reviewed task template",
                 ));
             }
-        }
-        if task.origin_node_id == self.instance.card.node_id {
-            return Ok(());
-        }
-        let peer = self.store.peer(task.origin_node_id)?;
-        if peer.status != "trusted" {
-            self.store.audit(
-                Some(task.origin_node_id),
-                "task.start",
-                &task.task_id.to_string(),
-                "denied",
-                Uuid::new_v4(),
-            )?;
-            return Err(MeshError::new(
-                ErrorCode::PermissionDenied,
-                "peer pairing was revoked before execution",
-            ));
         }
         Ok(())
     }
@@ -561,12 +641,26 @@ fn policy_path(instance: &Instance) -> std::path::PathBuf {
 }
 
 pub fn router(state: AppState) -> Router {
+    if state.restore_review.is_some() {
+        return Router::new()
+            .route("/local/status", get(status))
+            .route("/local/stop", post(stop))
+            .fallback(|| async { restore_review_required() })
+            .with_state(state);
+    }
     Router::new()
+        .merge(maintenance::routes())
+        .merge(agent_access::routes())
+        .merge(native_delegation::routes())
         .merge(services::routes())
         .merge(integration::routes())
         .merge(development::routes())
         .merge(discovery::routes())
         .merge(preflight::routes())
+        .merge(artifact_delivery::routes())
+        .merge(test_recipes::routes())
+        .merge(capabilities::routes())
+        .merge(input_patches::routes())
         .merge(sessions::routes())
         .merge(progress::routes())
         .merge(pairing::routes())
@@ -583,16 +677,41 @@ pub fn router(state: AppState) -> Router {
         .route("/hmesh/v1/agents/kinds", get(agent_kinds))
         .route("/hmesh/v1/tasks", post(submit_task))
         .route("/hmesh/v1/tasks/{id}", get(task))
+        .route(
+            "/hmesh/v1/tasks/{id}/observation",
+            get(peer_task_observation),
+        )
         .route("/hmesh/v1/tasks/{id}/events", get(events))
         .route("/hmesh/v1/tasks/{id}/result", get(task_result))
+        .route(
+            "/hmesh/v1/tasks/{id}/approval-stop",
+            get(task_approval_stop),
+        )
         .route("/hmesh/v1/tasks/{id}/cancel", post(cancel_task))
         .route("/hmesh/v1/tasks/{id}/verification", get(task_verifications))
+        .route(
+            "/hmesh/v1/tasks/{id}/acceptance",
+            get(task_acceptance_summary),
+        )
         .route("/hmesh/v1/tasks/{id}/artifacts", get(peer_task_artifacts))
         .route("/hmesh/v1/tasks/{id}/workspace", get(peer_task_workspace))
+        .route(
+            "/hmesh/v1/tasks/{id}/workspace-wait",
+            get(peer_task_workspace_wait),
+        )
         .route("/hmesh/v1/tasks/{id}/verify", post(peer_verify_task))
+        .route(
+            "/hmesh/v1/tasks/{id}/verify-contract",
+            post(peer_verify_contract),
+        )
         .route("/local/status", get(status))
         .route("/local/pairing/window", post(open_pairing_window))
         .route("/local/queue", get(queue_status))
+        .route("/local/workspace-leases", get(workspace_leases))
+        .route(
+            "/local/workspace-leases/{id}/release",
+            post(release_workspace),
+        )
         .route("/local/tasks/{id}/workspace", get(task_workspace))
         .route("/local/stop", post(stop))
         .route("/local/peers", get(peers))
@@ -603,6 +722,7 @@ pub fn router(state: AppState) -> Router {
         .route("/local/peers/{id}/access", post(set_peer_access))
         .route("/local/mesh/agents", get(mesh_agents))
         .route("/local/agents", post(register_agent))
+        .merge(agent_inventory::routes())
         .route("/local/onboarding/preview", post(onboarding::preview))
         .route("/local/onboarding/register", post(onboarding::register))
         .route("/local/agents/{id}/update", post(update_agent))
@@ -618,7 +738,11 @@ pub fn router(state: AppState) -> Router {
         .route("/local/tasks", get(local_tasks))
         .route("/local/tasks/submit", post(outgoing_task))
         .route("/local/tasks/{id}", get(owner_task))
+        .route("/local/recent-requests", get(list_recent_requests))
+        .route("/local/requests/{id}", get(read_task_request))
         .route("/local/requests/{id}/recover", post(recover_request))
+        .route("/local/requests/{id}/cancel", post(cancel_known_request))
+        .route("/local/requests/{id}/verify", post(owner_verify_contract))
         .route("/local/tasks/{id}/events", get(owner_events))
         .route("/local/tasks/{id}/result", get(owner_result))
         .route("/local/tasks/{id}/cancel", post(owner_cancel))
@@ -631,7 +755,24 @@ pub fn router(state: AppState) -> Router {
         .route("/local/audit", get(audits))
         .layer(DefaultBodyLimit::max(1048576))
         .layer(middleware::from_fn(contract_errors))
+        .layer(middleware::from_fn_with_state(
+            state.maintenance.clone(),
+            maintenance::gate,
+        ))
         .with_state(state)
+}
+const RESTORE_REVIEW_MESSAGE: &str =
+    "restored node requires local review. Use hmesh backup review to inspect the restore";
+
+fn restore_review_required() -> ApiError {
+    ApiError(MeshError::new(
+        ErrorCode::PermissionDenied,
+        RESTORE_REVIEW_MESSAGE,
+    ))
+}
+
+fn peer_needs_restore_review(error: &MeshError) -> bool {
+    error.code == ErrorCode::PermissionDenied && error.message == RESTORE_REVIEW_MESSAGE
 }
 // Reject the whole owner namespace on the Tailnet listener, even with the
 // instance's own certificate and token. Owner RPCs use a separate loopback socket.
@@ -684,6 +825,15 @@ enum Listeners {
 pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
     let mut instance = Instance::load(dir)?;
     let _lock = instance.lock_daemon()?;
+    // Load again under the instance lock in case offline selection has
+    // replaced the config between initial loading and lock acquisition.
+    instance = Instance::load(&instance.dir)?;
+    maintenance::running_build()?;
+    maintenance::verify_pinned_build(&instance.config)?;
+    let store_path = instance.dir.join("state.sqlite3");
+    if store_path.exists() && Store::read_restore_review(&store_path)?.is_some() {
+        return run_restore_review(instance, Store::open(&store_path)?).await;
+    }
     // Other computers connect on a Tailnet IP, or on a direct network's
     // address; the owner then uses a separate loopback listener. A node that
     // only connects out listens on loopback for its owner alone. One on
@@ -738,7 +888,7 @@ pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
             Listeners::One(peer_listener)
         }
     };
-    let store = Store::open(&instance.dir.join("state.sqlite3"))?;
+    let store = Store::open(&store_path)?;
     if let Listeners::Every(listener) = &listeners {
         // Until a trusted network gives it an address: the one its card
         // named last time, at this port, or its owner's loopback.
@@ -778,10 +928,11 @@ pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
     if !legacy.grant.is_empty() {
         tracing::warn!(
             grants = legacy.grant.len(),
-            "policy [[grant]] entries and agent require_remote_task_approval are no longer used: paired peers' tasks run immediately unless set to confirm with `hmesh peers access <peer> confirm`"
+            "policy [[grant]] entries are legacy. Use hmesh peers agent-access for Agent/project permissions, and hmesh peers access for approval mode"
         );
     }
     services::recover(&state)?;
+    sessions::recover(&state)?;
     pairing::resume(&state)?;
     atomic_write(
         &instance.dir.join("daemon.json"),
@@ -797,7 +948,8 @@ pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
     let tls_instance = instance.clone();
     let execution_state = state.clone();
     let relay = state.relay.clone();
-    let runtime = tokio::spawn(hmesh_runtime::run_queue(
+    let dispatch_state = state.maintenance.clone();
+    let runtime = tokio::spawn(hmesh_runtime::run_queue_with_claimer(
         store.clone(),
         instance.dir.clone(),
         instance.config.runtime.clone(),
@@ -805,6 +957,15 @@ pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
         Some(Arc::new(move |endpoint: &str, key: &str, protocol| {
             relay.route(endpoint, key, protocol)
         })),
+        Arc::new(move |store, limits| {
+            let Ok(fence) = dispatch_state.try_read() else {
+                return Ok(None);
+            };
+            if maintenance::paused(&fence) {
+                return Ok(None);
+            }
+            store.claim_next_with_limits(limits)
+        }),
         shutdown.subscribe(),
     ));
     let managed = tokio::spawn(services::run(state.clone(), shutdown.subscribe()));
@@ -823,6 +984,7 @@ pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
             tokio::select! { changed=expiry_stop.changed()=>{ if changed.is_err() || *expiry_stop.borrow() {break;} }, _=tick.tick()=>{ if let Err(error)=expiry_store.expire_pending_approvals_at(ttl,now()) { tracing::error!(code=?error.code,"approval expiry failed"); } } }
         }
     });
+    tokio::spawn(native_delegation::run(state.clone()));
     let state_for_cleanup = state.clone();
     let tls: hmesh_transport::TlsConfigProvider =
         Arc::new(move || tls_instance.server_config(&store.peers()?));
@@ -886,6 +1048,32 @@ pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
     result
 }
 
+async fn run_restore_review(mut instance: Instance, store: Store) -> anyhow::Result<()> {
+    // Bind only loopback before checking or using the restored network config.
+    let listener = TcpListener::bind((
+        std::net::Ipv4Addr::LOCALHOST,
+        instance.config.node.listen_port,
+    ))
+    .await?;
+    instance.card.endpoint = format!("https://{}", listener.local_addr()?);
+    let instance = Arc::new(instance);
+    let (shutdown, receiver) = watch::channel(false);
+    let state = AppState::load(instance.clone(), store, shutdown.clone())?;
+    let card_file = instance.dir.join("daemon.json");
+    atomic_write(&card_file, &serde_json::to_vec(&instance.card)?)?;
+    let signal = tokio::spawn(async move {
+        if stop_signal().await {
+            let _ = shutdown.send(true);
+        }
+    });
+    tracing::info!(node_id=%instance.card.node_id, "restored node listening for local review only");
+    let tls = Arc::new(move || instance.server_config(&[]));
+    let result = hmesh_transport::serve(listener, router(state), tls, receiver).await;
+    signal.abort();
+    let _ = fs::remove_file(card_file);
+    result
+}
+
 async fn hello(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
@@ -939,10 +1127,7 @@ async fn agents(
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
 ) -> ApiResult<Vec<AgentCard>> {
-    // Any authenticated actor is the owner or a currently trusted peer;
-    // pairing is enough to see this node's registered agents.
-    s.actor(&headers, &c)?;
-    Ok(Json(s.store.agents()?))
+    Ok(Json(agent_access::visible(&s, s.actor(&headers, &c)?)?))
 }
 /// Which catalog row each agent here comes from, where its card does not
 /// say it: cards name only the kinds every version knows. Older computers
@@ -952,8 +1137,13 @@ async fn agent_kinds(
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
 ) -> ApiResult<Vec<AgentKindNote>> {
-    s.actor(&headers, &c)?;
-    Ok(Json(s.store.agent_kind_notes()?))
+    let actor = s.actor(&headers, &c)?;
+    let mut notes = s.store.agent_kind_notes()?;
+    if !actor.owner {
+        let cards = agent_access::visible(&s, actor)?;
+        notes.retain(|note| cards.iter().any(|card| card.agent_id == note.agent_id));
+    }
+    Ok(Json(notes))
 }
 /// Open the pairing window (direct network). Harmless elsewhere: other
 /// networks answer the pairing handshake whenever they are reachable.
@@ -972,12 +1162,25 @@ async fn status(
     headers: HeaderMap,
 ) -> ApiResult<Value> {
     s.owner(&headers, &c)?;
+    if let Some(review) = &s.restore_review {
+        return Ok(Json(json!({
+            "node":s.card(),"protocol":PROTOCOL,"network":"restore_review",
+            "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),
+            "tasks":s.store.task_count()?,"api_features":[],
+            "schema_version":hmesh_store::SCHEMA_VERSION,"restore_review":review
+        })));
+    }
+    let maintenance = s.maintenance.read().await.clone();
+    let build_sha256 = crate::maintenance::running_build()
+        .ok()
+        .map(|build| &build.sha256);
     Ok(Json(
         json!({"node":s.card(),"protocol":PROTOCOL,"network":s.instance.config.node.network,
+        "maintenance":maintenance,"build_sha256":build_sha256,
         "tailscale":match (s.instance.config.node.network.as_str(), s.instance.config.outbound_only()) {("tailscale", true) => "not_checked", ("tailscale", false) => "verified_at_startup", _ => "not_required"},
         "allowed_sources":(s.instance.config.node.network == "direct" && !s.instance.config.outbound_only()).then(|| s.instance.config.allowed_sources()),
         "pairing_window":s.pairing_window(),
-        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1","pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
+        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::native_delegation::FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
     ))
 }
 async fn stop(
@@ -986,11 +1189,7 @@ async fn stop(
     headers: HeaderMap,
 ) -> ApiResult<Value> {
     s.owner(&headers, &c)?;
-    let shutdown = s.shutdown.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let _ = shutdown.send(true);
-    });
+    maintenance::stop(&s).await?;
     Ok(Json(json!({"stopping":true})))
 }
 async fn peers(
@@ -1245,6 +1444,7 @@ async fn revoke(
 /// computer asks for), so never hands the new key to the computer revoked.
 pub(crate) fn revoke_pairing(s: &AppState, id: Uuid) -> hmesh_core::Result<()> {
     s.store.revoke_peer(id)?;
+    s.store.expire_revoked_tasks()?;
     sessions::close_for_peer(s, id);
     if let Err(error) = s.rotate_find_key() {
         tracing::warn!(code = ?error.code, "the find key was not changed after a revocation");
@@ -1293,7 +1493,13 @@ async fn register_config(
     )
     .await
     .map_err(internal)?;
-    let card = AgentCard {
+    let card = registered_card(s, id, &config, probe);
+    s.store.register_agent(&card, &config)?;
+    Ok(card)
+}
+
+fn registered_card(s: &AppState, id: Uuid, config: &AgentConfig, probe: ProbeReport) -> AgentCard {
+    AgentCard {
         agent_id: id,
         node_id: s.instance.card.node_id,
         name: config.agent.name.clone(),
@@ -1306,9 +1512,7 @@ async fn register_config(
         service_configured: false,
         default_model: config.adapter.model.clone(),
         own_login: None,
-    };
-    s.store.register_agent(&card, &config)?;
-    Ok(card)
+    }
 }
 async fn retired_agents(
     State(s): State<AppState>,
@@ -1442,14 +1646,20 @@ async fn set_policy(
 ) -> ApiResult<Policy> {
     s.owner(&headers, &c)?;
     policy.validate()?;
-    atomic_write(
-        &policy_path(&s.instance),
-        toml::to_string_pretty(&policy)
-            .map_err(internal)?
-            .as_bytes(),
-    )
-    .map_err(internal)?;
-    *s.policy.write().map_err(internal)? = policy.clone();
+    {
+        let mut current = s.policy.write().map_err(internal)?;
+        s.refresh_policy(&mut current)?;
+        atomic_write(
+            &policy_path(&s.instance),
+            toml::to_string_pretty(&policy)
+                .map_err(internal)?
+                .as_bytes(),
+        )
+        .map_err(internal)?;
+        s.adopt_policy(&mut current, policy.clone())?;
+    }
+    s.store.expire_revoked_tasks()?;
+    sessions::reap_shared_pending(&s);
     s.store.audit(
         Some(s.instance.card.node_id),
         "policy.update",
@@ -1476,11 +1686,8 @@ async fn set_peer_access(
     {
         // Hold the write lock across read-modify-write so concurrent updates serialize.
         let mut current = s.policy.write().map_err(internal)?;
-        let mut policy = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| toml::from_str::<Policy>(&text).ok())
-            .filter(|policy| policy.validate().is_ok())
-            .unwrap_or_else(|| current.clone());
+        s.refresh_policy(&mut current)?;
+        let mut policy = current.clone();
         if body.access == policy.peers.default {
             policy.peers.overrides.remove(&id);
         } else {
@@ -1494,8 +1701,10 @@ async fn set_peer_access(
                 .as_bytes(),
         )
         .map_err(internal)?;
-        *current = policy;
+        s.adopt_policy(&mut current, policy)?;
     }
+    s.store.expire_revoked_tasks()?;
+    sessions::reap_shared_pending(&s);
     s.store.audit(
         Some(s.instance.card.node_id),
         "peer.access",
@@ -1505,34 +1714,131 @@ async fn set_peer_access(
     )?;
     Ok(Json(json!({"peer_id":id,"access":body.access})))
 }
-/// The owner's merged directory: this node's agents plus every trusted peer's.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DirectoryQuery {
+    session_id: Option<Uuid>,
+    scoped_projects: bool,
+}
+
+/// The owner's merged directory, or one inherited from a calling ACP session.
 async fn mesh_agents(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
+    Query(mut query): Query<DirectoryQuery>,
 ) -> ApiResult<Vec<MeshNode>> {
-    s.owner(&headers, &c)?;
+    let native = native_delegation::caller(&s, &headers, &c)?;
+    let scope = if native.is_none() {
+        sessions::mcp_access::access(&s, &headers, &c)?
+    } else {
+        if query.session_id.is_some() {
+            return Err(agent_access::denied().into());
+        }
+        None
+    };
+    if let Some(scope) = &scope {
+        if query.session_id.is_some_and(|id| id != scope.parent()) {
+            return Err(sessions::mcp_access::denied());
+        }
+        query.session_id = Some(scope.parent());
+        query.scoped_projects = true;
+    }
+    let managed = scope
+        .as_ref()
+        .map(|scope| scope.native_parent(&s))
+        .transpose()?
+        .flatten();
+    let me = s.instance.card.node_id;
+    let inherited = match query.session_id {
+        Some(id) => {
+            let session = s.store.session(id)?;
+            if !session.status.is_open() || session.stop_requested.is_some() {
+                return Err(agent_access::denied().into());
+            }
+            Some(
+                session
+                    .shared_turn_from
+                    .unwrap_or(session.origin.root_node_id),
+            )
+            .filter(|id| *id != me)
+        }
+        None => None,
+    };
+    let actor = Actor {
+        node_id: inherited.unwrap_or(me),
+        owner: inherited.is_none(),
+    };
+    let mut agents = agent_access::visible(&s, actor)?;
+    if let Some((source, profile, operation)) = managed
+        .map(|(_, scope)| {
+            (
+                scope.sender,
+                scope.origin.profile_id,
+                Some(hmesh_core::native_delegation::DelegationKind::Session),
+            )
+        })
+        .or(native.map(|profile| (me, profile, None)))
+    {
+        for agent in &mut agents {
+            agent.project_ids.retain(|project| {
+                s.store
+                    .native_receiver_allowed(source, profile, agent.agent_id, project, operation)
+                    .unwrap_or(false)
+            });
+        }
+        agents.retain(|agent| !agent.project_ids.is_empty());
+    }
+    let mut kinds = s.store.agent_kind_notes()?;
+    kinds.retain(|note| agents.iter().any(|agent| agent.agent_id == note.agent_id));
     let policy = s.current_policy();
     let mut nodes = vec![MeshNode {
-        node_id: s.instance.card.node_id,
+        node_id: me,
         name: s.instance.card.display_name.clone(),
         local: true,
         reachable: true,
         access: None,
         error: None,
-        agents: s.store.agents()?,
-        projects: sessions::usable_projects(&s)?,
-        agent_kinds: s.store.agent_kind_notes()?,
+        native_cards: if native.is_some() {
+            native_delegation::cards(&s)?
+        } else {
+            vec![]
+        },
+        agents,
+        projects: if native.is_some() || managed.is_some() {
+            vec![]
+        } else if inherited.is_some() {
+            sessions::visible_shared_projects(&s, actor)?
+        } else {
+            sessions::usable_projects(&s)?
+        },
+        scoped_projects: inherited.is_some() || managed.is_some(),
+        agent_kinds: kinds,
     }];
+    if inherited.is_some() || managed.is_some() {
+        if let Some(scope) = &scope {
+            scope.current(&s)?;
+        }
+        return Ok(Json(nodes));
+    }
     let mut lookups = tokio::task::JoinSet::new();
     for (index, peer) in s
         .store
         .peers()?
         .into_iter()
         // A computer that only connects out has no agents to offer.
-        .filter(|peer| peer.status == "trusted" && s.reaches(peer))
+        .filter(|peer| peer.status == "trusted")
         .enumerate()
     {
+        let native_cards = if native.is_some() {
+            s.store.native_cards(peer.card.node_id)?
+        } else {
+            vec![]
+        };
+        let reaches = s.reaches(&peer);
+        if !reaches && native_cards.is_empty() {
+            continue;
+        }
         let access = policy.peer_access(peer.card.node_id);
         let client = s.peer_client(&peer);
         lookups.spawn(async move {
@@ -1563,6 +1869,23 @@ async fn mesh_agents(
                 ),
                 _ => (vec![], vec![]),
             };
+            let scoped_projects = if let (true, Some(client)) = (
+                query.scoped_projects && !projects.is_empty(),
+                &client_for_projects,
+            ) {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    capabilities::probe(client, peer.card.node_id),
+                )
+                .await
+                .is_ok_and(|result| {
+                    result.is_ok_and(|caps| {
+                        caps.is_some_and(|c| c.supports(capabilities::AGENT_PROJECT_ACCESS))
+                    })
+                })
+            } else {
+                false
+            };
             // Only notes about agents it listed, one each.
             let mut agent_kinds: Vec<AgentKindNote> = agent_kinds
                 .into_iter()
@@ -1581,8 +1904,10 @@ async fn mesh_agents(
                     reachable,
                     access: Some(access),
                     error,
+                    native_cards,
                     agents,
                     projects,
+                    scoped_projects,
                     agent_kinds,
                 },
             )
@@ -1594,6 +1919,9 @@ async fn mesh_agents(
     }
     peers.sort_by_key(|(index, _)| *index);
     nodes.extend(peers.into_iter().map(|(_, node)| node));
+    if let Some(scope) = &scope {
+        scope.current(&s)?;
+    }
     Ok(Json(nodes))
 }
 /// A peer's list that older versions do not have: empty when it does not
@@ -1618,6 +1946,7 @@ async fn submit_task(
     Json(envelope): Json<Envelope<TaskSubmit>>,
 ) -> ApiResult<TaskRecord> {
     let actor = s.actor(&headers, &c)?;
+    capabilities::check_ledger(&s, envelope.expected_ledger)?;
     Ok(Json(admit_task(&s, actor, envelope)?))
 }
 fn validate_source_session(
@@ -1648,9 +1977,28 @@ fn admit_task(
 ) -> std::result::Result<TaskRecord, ApiError> {
     envelope.validate(actor.node_id, "task.submit")?;
     envelope.payload.validate()?;
-    // A trusted peer may submit; its access mode only selects auto vs confirm.
+    if let Some(proof) = envelope.origin_authorization {
+        native_delegation::require_receiver(
+            s,
+            actor.node_id,
+            proof,
+            hmesh_core::native_delegation::DelegationKind::Task,
+            envelope.payload.target_agent_id,
+            &envelope.payload.project_id,
+        )?;
+    } else {
+        native_delegation::require_legacy_allowed(s, actor, envelope.payload.target_agent_id)?;
+    }
+    let epoch = (!actor.owner).then(|| s.write_grant_epoch()).transpose()?;
     let decision = s.task_decision(actor);
-    if decision == Decision::Denied {
+    if decision == Decision::Denied
+        || !agent_access::can_use(
+            s,
+            actor,
+            envelope.payload.target_agent_id,
+            &envelope.payload.project_id,
+        )
+    {
         s.store.audit(
             Some(actor.node_id),
             "task.submit",
@@ -1658,15 +2006,23 @@ fn admit_task(
             "denied",
             envelope.trace_id,
         )?;
-        return Err(ApiError(MeshError::new(
-            ErrorCode::PermissionDenied,
-            "sender is not a currently paired peer",
-        )));
+        return Err(agent_access::denied().into());
     }
     validate_source_session(s, actor, &envelope.payload)?;
     let (agent, config) = s.store.agent(envelope.payload.target_agent_id)?;
+    if let Some(recipe) = test_recipes::resolve(s, actor, &envelope.payload)? {
+        hmesh_runtime::test_recipe::validate_files(&recipe, &config.project.root).map_err(
+            |_| {
+                MeshError::new(
+                    ErrorCode::PermissionDenied,
+                    "reviewed test runner or checker changed or is unavailable",
+                )
+            },
+        )?;
+    }
     preflight::enforce_artifacts(s, &envelope.payload)?;
     preflight::enforce_version(s, &envelope.payload)?;
+    input_patches::enforce_input(s, actor, &envelope.payload)?;
     if let Some(expected) = &envelope.payload.expected_tools {
         let mut actual = config.project.allowed_tools.clone();
         let mut expected = expected.clone();
@@ -1702,11 +2058,12 @@ fn admit_task(
         )));
     }
     let approval = envelope.payload.requires_approval || decision == Decision::ApprovalRequired;
-    Ok(s.store.admit_with_limits(
+    Ok(s.store.admit_with_write_grant(
         s.instance.card.node_id,
         &envelope,
         approval,
         &s.instance.config.runtime,
+        epoch,
     )?)
 }
 async fn task(
@@ -1716,6 +2073,23 @@ async fn task(
     Path(id): Path<Uuid>,
 ) -> ApiResult<TaskRecord> {
     Ok(Json(s.task_access(s.actor(&headers, &c)?, id)?))
+}
+
+async fn peer_task_observation(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<capabilities::LedgerReceipt<TaskRecord>> {
+    let observation = match s.task_access(s.actor(&headers, &c)?, id) {
+        Ok(task) => capabilities::Receipt::Found(task),
+        Err(error) if error.0.code == ErrorCode::TaskUnknown => capabilities::Receipt::Missing,
+        Err(error) => return Err(error),
+    };
+    Ok(Json(capabilities::LedgerReceipt {
+        execution_ledger: Some(s.execution_ledger),
+        observation,
+    }))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1730,13 +2104,19 @@ async fn events(
     Path(id): Path<Uuid>,
     Query(query): Query<EventQuery>,
 ) -> ApiResult<Vec<TaskEvent>> {
-    s.task_access(s.actor(&headers, &c)?, id)?;
+    let actor = s.actor(&headers, &c)?;
+    let task = s.task_access(actor, id)?;
     if query.after < 0 {
         return Err(ApiError(MeshError::input(
             "event cursor must be nonnegative",
         )));
     }
-    Ok(Json(s.store.events(id, query.after)?))
+    let disclosure = acceptance::Disclosure::new(&s, actor, &task)?;
+    let mut page = s.store.events(id, query.after)?;
+    for event in &mut page {
+        disclosure.project_event(&task, event);
+    }
+    Ok(Json(page))
 }
 async fn local_tasks(
     State(s): State<AppState>,
@@ -1755,7 +2135,7 @@ async fn local_tasks(
         json!({"executions":tasks,"submitted":s.store.outbound_tasks()?,"acceptance":summaries}),
     ))
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteTask {
     pub peer_id: Uuid,
@@ -1768,28 +2148,27 @@ async fn outgoing_task(
     headers: HeaderMap,
     Json(body): Json<RemoteTask>,
 ) -> ApiResult<TaskRecord> {
-    s.owner(&headers, &c)?;
-    dispatch_task(&s, body).await.map(Json)
+    let proof = native_delegation::source(&s, &headers, &c, body.peer_id)?;
+    dispatch_task_from(&s, body, proof).await.map(Json)
 }
 async fn dispatch_task(
     s: &AppState,
     body: RemoteTask,
 ) -> std::result::Result<TaskRecord, ApiError> {
+    dispatch_task_from(s, body, None).await
+}
+async fn dispatch_task_from(
+    s: &AppState,
+    body: RemoteTask,
+    proof: Option<hmesh_core::native_delegation::OriginAuthorization>,
+) -> std::result::Result<TaskRecord, ApiError> {
     body.task.validate()?;
     if body.peer_id == s.instance.card.node_id {
         let mut envelope = Envelope::new(s.instance.card.node_id, "task.submit", body.task);
         envelope.request_id = body.request_id;
+        envelope.origin_authorization = proof;
         let envelope = s.store.remember_outbound(body.peer_id, &envelope)?;
-        let task = admit_task(
-            s,
-            Actor {
-                node_id: s.instance.card.node_id,
-                owner: true,
-            },
-            envelope,
-        )?;
-        s.store.cache_outbound(&task)?;
-        return Ok(task);
+        return send_local_task(s, envelope);
     }
     let peer = s.store.peer(body.peer_id)?;
     if peer.status != "trusted" {
@@ -1801,11 +2180,458 @@ async fn dispatch_task(
     let client = s.peer_client(&peer)?;
     let mut envelope = Envelope::new(s.instance.card.node_id, "task.submit", body.task);
     envelope.request_id = body.request_id;
+    envelope.origin_authorization = proof;
     let envelope = s.store.remember_outbound(body.peer_id, &envelope)?;
-    let task: TaskRecord = client.post("/hmesh/v1/tasks", &envelope).await?;
-    s.store.cache_outbound(&task)?;
+    Ok(send_remote_task(s, &client, body.peer_id, &envelope).await?)
+}
+
+fn reconcile_missing_task(error: MeshError) -> MeshError {
+    if error.code == ErrorCode::TaskUnknown {
+        return task_reconciliation_required();
+    }
+    error
+}
+
+fn task_reconciliation_required() -> MeshError {
+    MeshError::new(
+        ErrorCode::TaskConflict,
+        "the original request needs reconciliation before any new execution",
+    )
+}
+
+fn send_local_task(
+    s: &AppState,
+    envelope: Envelope<TaskSubmit>,
+) -> std::result::Result<TaskRecord, ApiError> {
+    let id = envelope.payload.task_id;
+    let node_id = s.instance.card.node_id;
+    let task = if s.store.cached_outbound_task(id)?.is_some()
+        || !s.store.pin_outbound_ledger(
+            OutboundRequestKind::Task,
+            envelope.request_id,
+            node_id,
+            Some(s.execution_ledger),
+        )? {
+        s.store.task(id).map_err(reconcile_missing_task)?
+    } else {
+        admit_task(
+            s,
+            Actor {
+                node_id,
+                owner: true,
+            },
+            envelope.clone(),
+        )?
+    };
+    check_task_receipt(node_id, &envelope, &task)?;
+    confirm_outbound_task(s, &task)?;
     Ok(task)
 }
+
+async fn send_remote_task(
+    s: &AppState,
+    client: &Client,
+    peer: Uuid,
+    envelope: &Envelope<TaskSubmit>,
+) -> Result<TaskRecord> {
+    if s.store
+        .cached_outbound_task(envelope.payload.task_id)?
+        .is_none()
+    {
+        let mut required = capabilities::for_task(&envelope.payload);
+        if envelope.origin_authorization.is_some() {
+            required.push(hmesh_core::native_delegation::FEATURE);
+        }
+        let advertised = capabilities::probe_ledger(client, peer, &required).await?;
+        if s.store.reserve_first_dispatch(
+            OutboundRequestKind::Task,
+            envelope.request_id,
+            peer,
+            advertised,
+        )? {
+            return post_remote_task(s, client, peer, envelope, advertised).await;
+        }
+    }
+    let observed = observe_task_request(s, peer, envelope, Some(client)).await?;
+    recover_remote_task(s, client, peer, envelope, observed).await
+}
+
+async fn post_remote_task(
+    s: &AppState,
+    client: &Client,
+    peer: Uuid,
+    envelope: &Envelope<TaskSubmit>,
+    ledger: Option<Uuid>,
+) -> Result<TaskRecord> {
+    if let Some(proof) = envelope.origin_authorization {
+        s.store
+            .native_retry_allowed(envelope.sender_node_id, peer, proof)?;
+        capabilities::require(client, peer, &[hmesh_core::native_delegation::FEATURE]).await?;
+    }
+    let mut wire = envelope.clone();
+    wire.expected_ledger = ledger;
+    input_patches::upload(s, client, peer, &wire).await?;
+    let task: TaskRecord = client.post("/hmesh/v1/tasks", &wire).await?;
+    check_task_receipt(peer, envelope, &task)?;
+    confirm_outbound_task(s, &task)?;
+    Ok(task)
+}
+
+fn check_task_receipt(
+    peer: Uuid,
+    envelope: &Envelope<TaskSubmit>,
+    task: &TaskRecord,
+) -> Result<()> {
+    if task.task_id != envelope.payload.task_id
+        || task.target_node_id != peer
+        || task.origin_node_id != envelope.sender_node_id
+    {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "task receipt does not match the requested execution",
+        ));
+    }
+    Ok(())
+}
+fn confirm_outbound_task(s: &AppState, task: &TaskRecord) -> Result<()> {
+    if !s.store.cache_outbound(task)? {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "executor returned a receipt older than the last confirmed state. Check the request for reconciliation",
+        ));
+    }
+    Ok(())
+}
+
+async fn list_recent_requests(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Query(query): Query<recent_requests::RecentRequestsQuery>,
+) -> ApiResult<recent_requests::RecentRequestPage> {
+    let profile = native_delegation::owner_or_caller(&s, &headers, &c)?;
+    Ok(Json(s.store.recent_requests_for_profile(
+        s.instance.card.node_id,
+        &query,
+        profile,
+    )?))
+}
+
+async fn read_task_request(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Value> {
+    let profile = native_delegation::require_request(
+        &s,
+        &headers,
+        &c,
+        hmesh_core::native_delegation::DelegationKind::Task,
+        id,
+    )?;
+    let (peer, envelope) = s.store.outbound_request(id)?;
+    let task_id = envelope.payload.task_id;
+    let client = outbound_client(&s, task_id)?;
+    let TaskObservation {
+        record,
+        observed_at,
+        state,
+        executor_observation,
+        missing_executor_ledger,
+    } = observe_task_request(&s, peer, &envelope, client.as_ref()).await?;
+    let input_transfer = match (client.as_ref(), missing_executor_ledger) {
+        (Some(client), Some(ledger)) => {
+            input_patches::observe_upload(&s, client, peer, &envelope, ledger).await
+        }
+        _ => None,
+    };
+    let approval_stop = match (&state, record.as_ref()) {
+        (TaskObservationState::Confirmed, Some(task))
+            if matches!(task.status, TaskStatus::Expired | TaskStatus::Failed) =>
+        {
+            if let Some(client) = client.as_ref() {
+                let stop = client
+                    .get::<Option<task_approval::ApprovalStopEvidence>>(&format!(
+                        "/hmesh/v1/tasks/{task_id}/approval-stop"
+                    ))
+                    .await;
+                stop.ok()
+                    .flatten()
+                    .filter(|proof| proof.attempt_id == task.last_attempt_id)
+            } else {
+                s.store.approval_stop(task)?
+            }
+        }
+        _ => None,
+    };
+    let acceptance = if matches!(state, TaskObservationState::Confirmed)
+        && let Some(task) = record.as_ref().filter(|task| task.status.is_terminal())
+    {
+        if let Some(client) = client.as_ref() {
+            if capabilities::require(client, peer, &[capabilities::VERIFICATION_DISCLOSURE])
+                .await
+                .is_ok()
+            {
+                client
+                    .get::<Value>(&format!("/hmesh/v1/tasks/{task_id}/acceptance"))
+                    .await
+                    .ok()
+                    .filter(|value| {
+                        value["task_id"] == json!(task_id)
+                            && value["attempt_id"] == json!(task.last_attempt_id)
+                    })
+            } else {
+                None
+            }
+        } else {
+            Some(acceptance::visible_summary(
+                &s,
+                Actor {
+                    node_id: s.card().node_id,
+                    owner: profile.is_none(),
+                },
+                task,
+            )?)
+        }
+    } else {
+        None
+    };
+    let test_delivery = if matches!(state, TaskObservationState::Confirmed)
+        && let Some(task) = record
+            .as_ref()
+            .filter(|task| task.request.test_recipe.is_some() && task.last_attempt_id.is_some())
+    {
+        if let Some(client) = client.as_ref() {
+            if capabilities::require(client, peer, &[test_recipe::DELIVERY_OBSERVATION])
+                .await
+                .is_ok()
+            {
+                client
+                    .get::<Option<test_recipe::TestDelivery>>(&format!(
+                        "/hmesh/v1/tasks/{task_id}/test-delivery"
+                    ))
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|observation| Some(observation.attempt_id) == task.last_attempt_id)
+            } else {
+                None
+            }
+        } else {
+            let actor = Actor {
+                node_id: s.instance.card.node_id,
+                owner: profile.is_none(),
+            };
+            test_recipes::delivery(&s, actor, task).ok().flatten()
+        }
+    } else {
+        None
+    };
+    let workspace_wait = if matches!(state, TaskObservationState::Confirmed)
+        && record
+            .as_ref()
+            .is_some_and(|task| task.status == TaskStatus::Queued)
+    {
+        if let Some(client) = client.as_ref() {
+            client
+                .get::<Option<hmesh_store::WorkspaceWait>>(&format!(
+                    "/hmesh/v1/tasks/{task_id}/workspace-wait"
+                ))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            s.store.task_workspace_wait(task_id)?
+        }
+    } else {
+        None
+    };
+    let waiting_origin = if envelope.origin_authorization.is_some()
+        && matches!(state, TaskObservationState::Confirmed)
+        && record
+            .as_ref()
+            .is_some_and(|task| matches!(task.status, TaskStatus::Queued | TaskStatus::Running))
+    {
+        if let Some(client) = client.as_ref() {
+            native_delegation::remote_waiting_origin(
+                client,
+                hmesh_core::native_delegation::DelegationKind::Task,
+                id,
+            )
+            .await
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    Ok(Json(json!({
+        "request_id":id,"task_id":task_id,"node_id":peer,"agent_id":envelope.payload.target_agent_id,
+        "project":envelope.payload.project_id,"observation":state,"last_observed_at":observed_at,
+        "status":record.as_ref().map(|task| task.status),"attempt_id":record.as_ref().and_then(|task| task.last_attempt_id),
+        "error_code":record.and_then(|task| task.error.map(|error| error.code)),
+        "executor_observation":executor_observation,"approval_stop":approval_stop,"test_delivery":test_delivery,"acceptance":acceptance,
+        "replaces_request_id":envelope.payload.replaces_request_id,"workspace_wait":workspace_wait,
+        "input_transfer":input_transfer,
+        "execution_wait":waiting_origin.then_some("waiting_origin_confirmation"),
+        "revocation_delivery":s.store.native_delivery_state(s.card().node_id,hmesh_core::native_delegation::DelegationKind::Task,id)?,
+    })))
+}
+
+async fn peer_task_workspace_wait(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Option<hmesh_store::WorkspaceWait>> {
+    s.task_access(s.actor(&headers, &c)?, id)?;
+    Ok(Json(s.store.task_workspace_wait(id)?))
+}
+
+async fn task_approval_stop(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Option<task_approval::ApprovalStopEvidence>> {
+    let task = s.task_access(s.actor(&headers, &c)?, id)?;
+    Ok(Json(s.store.approval_stop(&task)?))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskObservationState {
+    Confirmed,
+    ResultUnconfirmed,
+    NotFoundAtExecutor,
+    ExecutorUnreachable,
+}
+
+struct TaskObservation {
+    record: Option<TaskRecord>,
+    observed_at: Option<i64>,
+    state: TaskObservationState,
+    executor_observation: Option<Value>,
+    missing_executor_ledger: Option<Uuid>,
+}
+
+async fn observe_task_request(
+    s: &AppState,
+    peer: Uuid,
+    envelope: &Envelope<TaskSubmit>,
+    client: Option<&Client>,
+) -> Result<TaskObservation> {
+    use TaskObservationState::*;
+    use capabilities::{LedgerReceipt, Receipt};
+    let task_id = envelope.payload.task_id;
+    let current = if let Some(client) = client {
+        capabilities::read_receipt(client, &format!("/hmesh/v1/tasks/{task_id}")).await
+    } else {
+        match s.store.task(task_id) {
+            Ok(record) => Ok(Receipt::Found(record)),
+            Err(error) if error.code == ErrorCode::TaskUnknown => Ok(Receipt::Missing),
+            Err(error) => Err(error),
+        }
+        .map(|observation| LedgerReceipt {
+            execution_ledger: Some(s.execution_ledger),
+            observation,
+        })
+    };
+    let previous = || -> Result<_> {
+        Ok(s.store
+            .cached_outbound_observation(task_id)?
+            .map(|(task, time)| (Some(task), time))
+            .unwrap_or((None, None)))
+    };
+    let mut executor_observation = None;
+    let mut missing_executor_ledger = None;
+    let (record, observed_at, state) = match current {
+        Ok(LedgerReceipt {
+            observation: Receipt::Found(task),
+            ..
+        }) => {
+            check_task_receipt(peer, envelope, &task)?;
+            if s.store.cache_outbound(&task)? {
+                (Some(task), Some(now()), Confirmed)
+            } else {
+                let (last, observed_at) = s
+                    .store
+                    .cached_outbound_observation(task_id)?
+                    .ok_or_else(|| internal("outbound evidence disappeared").0)?;
+                executor_observation = Some(
+                    json!({"status":task.status,"attempt_id":task.last_attempt_id,"updated_at":task.updated_at}),
+                );
+                (Some(last), observed_at, ResultUnconfirmed)
+            }
+        }
+        Ok(LedgerReceipt {
+            observation: Receipt::Missing,
+            execution_ledger,
+        }) => {
+            let (record, observed_at) = previous()?;
+            let state = if record.is_none()
+                && execution_ledger.is_some()
+                && s.store.outbound_ledger_matches(
+                    OutboundRequestKind::Task,
+                    envelope.request_id,
+                    peer,
+                    execution_ledger,
+                )? {
+                missing_executor_ledger = execution_ledger;
+                NotFoundAtExecutor
+            } else {
+                ResultUnconfirmed
+            };
+            (record, observed_at, state)
+        }
+        Err(error) if error.code == ErrorCode::PeerUnreachable => {
+            let (record, observed_at) = previous()?;
+            (record, observed_at, ExecutorUnreachable)
+        }
+        Err(error) if error.code == ErrorCode::TaskUnknown || peer_needs_restore_review(&error) => {
+            let (record, observed_at) = previous()?;
+            (record, observed_at, ResultUnconfirmed)
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(TaskObservation {
+        record,
+        observed_at,
+        state,
+        executor_observation,
+        missing_executor_ledger,
+    })
+}
+
+async fn recover_remote_task(
+    s: &AppState,
+    client: &Client,
+    peer: Uuid,
+    envelope: &Envelope<TaskSubmit>,
+    found: TaskObservation,
+) -> Result<TaskRecord> {
+    match (found.state, found.record, found.missing_executor_ledger) {
+        (TaskObservationState::Confirmed, Some(task), _) => Ok(task),
+        (TaskObservationState::NotFoundAtExecutor, _, Some(ledger))
+            if s.store.pin_outbound_ledger(
+                OutboundRequestKind::Task,
+                envelope.request_id,
+                peer,
+                Some(ledger),
+            )? =>
+        {
+            // Echo the ledger from the absence observation, including for the input upload.
+            post_remote_task(s, client, peer, envelope, Some(ledger)).await
+        }
+        (TaskObservationState::ExecutorUnreachable, _, _) => Err(MeshError::new(
+            ErrorCode::PeerUnreachable,
+            "the executor could not confirm the original request",
+        )),
+        _ => Err(task_reconciliation_required()),
+    }
+}
+
 async fn recover_request(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
@@ -1814,31 +2640,23 @@ async fn recover_request(
 ) -> ApiResult<TaskRecord> {
     s.owner(&headers, &c)?;
     let (peer, envelope) = s.store.outbound_request(id)?;
-    if peer == s.instance.card.node_id {
-        let task = admit_task(
-            &s,
-            Actor {
-                node_id: s.instance.card.node_id,
-                owner: true,
-            },
-            envelope,
-        )?;
-        s.store.cache_outbound(&task)?;
-        return Ok(Json(task));
+    let client = outbound_client(&s, envelope.payload.task_id)?;
+    let found = observe_task_request(&s, peer, &envelope, client.as_ref()).await?;
+    if let Some(client) = client.as_ref() {
+        return Ok(Json(
+            recover_remote_task(&s, client, peer, &envelope, found).await?,
+        ));
     }
-    let task_id = envelope.payload.task_id;
-    let client = outbound_client(&s, task_id)?
-        .ok_or_else(|| ApiError(MeshError::input("request has no outbound peer")))?;
-    // Resend only the exact original envelope; the receiver's durable dedup owns admission.
-    let task: TaskRecord = client.post("/hmesh/v1/tasks", &envelope).await?;
-    if task.task_id != task_id {
-        return Err(ApiError(MeshError::new(
-            ErrorCode::TaskConflict,
-            "recovery returned a different task ID",
-        )));
+    match (found.state, found.record) {
+        (TaskObservationState::Confirmed, Some(task)) => Ok(Json(task)),
+        (TaskObservationState::NotFoundAtExecutor, _) => Ok(Json(send_local_task(&s, envelope)?)),
+        (TaskObservationState::ExecutorUnreachable, _) => Err(MeshError::new(
+            ErrorCode::PeerUnreachable,
+            "the executor could not confirm the original request",
+        )
+        .into()),
+        _ => Err(task_reconciliation_required().into()),
     }
-    s.store.cache_outbound(&task)?;
-    Ok(Json(task))
 }
 
 fn outbound_client(s: &AppState, id: Uuid) -> std::result::Result<Option<Client>, ApiError> {
@@ -1869,7 +2687,7 @@ async fn owner_task(
     } else {
         s.store.task(id)?
     };
-    s.store.cache_outbound(&task)?;
+    confirm_outbound_task(&s, &task)?;
     Ok(Json(task))
 }
 async fn owner_events(
@@ -2028,12 +2846,43 @@ async fn owner_cancel(
         let task = client
             .post(&format!("/hmesh/v1/tasks/{id}/cancel"), &json!({}))
             .await?;
-        s.store.cache_outbound(&task)?;
+        confirm_outbound_task(&s, &task)?;
         Ok(Json(task))
     } else {
         cancel_task(State(s), Extension(c), headers, Path(id)).await
     }
 }
+async fn cancel_known_request(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Value> {
+    native_delegation::require_request(
+        &s,
+        &headers,
+        &c,
+        hmesh_core::native_delegation::DelegationKind::Task,
+        id,
+    )?;
+    let (executor, envelope) = s.store.outbound_request(id)?;
+    let task_id = envelope.payload.task_id;
+    let task = if let Some(client) = outbound_client(&s, task_id)? {
+        client
+            .post(&format!("/hmesh/v1/tasks/{task_id}/cancel"), &json!({}))
+            .await?
+    } else {
+        let original = s.store.task(task_id)?;
+        check_task_receipt(executor, &envelope, &original)?;
+        s.store.request_cancel(task_id)?
+    };
+    check_task_receipt(executor, &envelope, &task)?;
+    confirm_outbound_task(&s, &task)?;
+    Ok(Json(
+        json!({"request_id":id,"task_id":task_id,"status":task.status,"attempt_id":task.last_attempt_id}),
+    ))
+}
+
 async fn approve_task(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
@@ -2041,12 +2890,19 @@ async fn approve_task(
     Path(id): Path<Uuid>,
 ) -> ApiResult<TaskRecord> {
     s.owner(&headers, &c)?;
+    s.write_grant_epoch()?;
+    s.store.expire_revoked_tasks()?;
     let pending = s.store.task(id)?;
-    if pending.status == TaskStatus::PendingApproval
-        && (pending.request.expected_artifacts.is_some()
-            || pending.request.expected_tools.is_some()
-            || pending.request.git_version.is_some())
-    {
+    if pending.status != TaskStatus::PendingApproval {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "only pending tasks may be approved",
+        )
+        .into());
+    }
+    let ttl = s.instance.config.security.pending_approval_ttl_seconds;
+    let checked_at = now();
+    let task = if checked_at.saturating_sub(pending.created_at) < ttl as i64 {
         let report =
             preflight::inspect_task(&s, preflight::origin_actor(&s, &pending), &pending.request)?;
         if !report.ready {
@@ -2055,10 +2911,34 @@ async fn approve_task(
                 "task preflight changed before approval; inspect the original task",
             )));
         }
-    }
-    let task = s
-        .store
-        .approve_pending(id, s.instance.config.security.pending_approval_ttl_seconds)?;
+        input_patches::enforce_input(&s, preflight::origin_actor(&s, &pending), &pending.request)?;
+        let (_, config) = s.store.agent(pending.agent_id)?;
+        let binding = hmesh_runtime::task_approval::current_binding(
+            &s.store,
+            &s.instance.dir,
+            &pending,
+            &config,
+        )?;
+        if report.configuration_sha256.as_deref() != Some(&binding.configuration_sha256) {
+            return Err(MeshError::new(
+                ErrorCode::TaskConflict,
+                "the execution configuration changed during approval; inspect it again",
+            )
+            .into());
+        }
+        s.store.approve_pending_with_binding(id, ttl, &binding)?
+    } else {
+        s.store.expire_pending_approvals_at(ttl, checked_at)?;
+        let expired = s.store.task(id)?;
+        if expired.status != TaskStatus::Expired {
+            return Err(MeshError::new(
+                ErrorCode::TaskConflict,
+                "pending task changed during approval",
+            )
+            .into());
+        }
+        expired
+    };
     s.store.audit(
         Some(s.instance.card.node_id),
         "task.approve",
@@ -2216,6 +3096,93 @@ async fn queue_status(
     s.owner(&headers, &c)?;
     Ok(Json(s.store.queue_status(&s.instance.config.runtime)?))
 }
+
+async fn workspace_leases(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<Value>> {
+    s.owner(&headers, &c)?;
+    let mut leases = s
+        .store
+        .workspace_leases()?
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    for session in s.store.session_workspace_leases()? {
+        let mut lease = serde_json::to_value(session).map_err(internal)?;
+        lease["kind"] = json!("session");
+        leases.push(lease);
+    }
+    Ok(Json(leases))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseWorkspace {
+    attempt_id: Uuid,
+    confirm_stopped: bool,
+}
+
+async fn release_workspace(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ReleaseWorkspace>,
+) -> ApiResult<Value> {
+    s.owner(&headers, &c)?;
+    if !body.confirm_stopped {
+        return Err(MeshError::input("confirm the original Agent and its descendants have stopped before releasing the workspace").into());
+    }
+    if let Some(lease) = s
+        .store
+        .session_workspace_lease(id)?
+        .filter(|lease| lease.needs_review && lease.lease_id == body.attempt_id)
+    {
+        check_workspace_process_stopped(lease.runtime_pid)?;
+        s.store
+            .release_reviewed_session_workspace(id, body.attempt_id)?;
+        return Ok(Json(
+            json!({"session_id":id,"lease_id":body.attempt_id,"released":true}),
+        ));
+    }
+    let lease = s
+        .store
+        .workspace_lease(id)?
+        .filter(|lease| lease.needs_review && lease.attempt_id == body.attempt_id)
+        .ok_or_else(|| {
+            MeshError::new(
+                ErrorCode::TaskConflict,
+                "workspace is not held for review by this attempt",
+            )
+        })?;
+    check_workspace_process_stopped(lease.runtime_pid)?;
+    s.store.release_reviewed_workspace(id, body.attempt_id)?;
+    Ok(Json(
+        json!({"task_id":id,"attempt_id":body.attempt_id,"released":true}),
+    ))
+}
+
+fn check_workspace_process_stopped(runtime_pid: Option<u32>) -> std::result::Result<(), ApiError> {
+    if let Some(pid) = runtime_pid {
+        let active = hmesh_runtime::process_tree::workspace_process_active(pid).map_err(|_| {
+            MeshError::new(
+                ErrorCode::TaskConflict,
+                "cannot confirm the recorded process is absent",
+            )
+        })?;
+        if active {
+            return Err(MeshError::new(
+                ErrorCode::TaskConflict,
+                "the recorded workspace process or its process group is still active",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
 #[derive(Deserialize, Default)]
 struct WorkspaceQuery {
     #[serde(default)]
@@ -2251,7 +3218,8 @@ async fn peer_task_workspace(
     Path(id): Path<Uuid>,
     Query(query): Query<WorkspaceQuery>,
 ) -> ApiResult<Value> {
-    let task = s.task_access(s.actor(&headers, &c)?, id)?;
+    let actor = s.actor(&headers, &c)?;
+    let task = s.task_access(actor, id)?;
     // Share only requested collaboration results, with the original sender.
     if task.request.source_session_id.is_none() && task.request.git_version.is_none() {
         return Err(MeshError::new(
@@ -2261,6 +3229,17 @@ async fn peer_task_workspace(
         .into());
     }
     let workspace = s.store.workspace(id)?;
+    let can_diff = actor.owner
+        || s.current_policy()
+            .decide(actor.node_id, &task.project_id, task.agent_id, "task.diff")
+            != Decision::Denied;
+    if query.diff && !can_diff {
+        return Err(MeshError::new(
+            ErrorCode::PermissionDenied,
+            "workspace diff export requires a current task.diff grant",
+        )
+        .into());
+    }
     if query.diff
         && let Some(record) = &workspace
         && let Some(patch) = record["patch"].as_str()
@@ -2282,18 +3261,21 @@ async fn peer_task_workspace(
     let mut value = workspace_page(workspace, query)?;
     if let Some(fields) = value.as_object_mut() {
         fields.retain(|name, _| {
-            matches!(
-                name.as_str(),
-                "state"
-                    | "base_commit"
-                    | "actual_git"
-                    | "requested_git_version"
-                    | "patch"
-                    | "patch_offset"
-                    | "patch_next_offset"
-                    | "patch_size_bytes"
-                    | "patch_sha256"
-            )
+            (!name.starts_with("patch") || can_diff)
+                && matches!(
+                    name.as_str(),
+                    "state"
+                        | "base_commit"
+                        | "actual_git"
+                        | "requested_git_version"
+                        | "patch"
+                        | "patch_offset"
+                        | "patch_next_offset"
+                        | "patch_size_bytes"
+                        | "patch_sha256"
+                        | "input_patch_sha256"
+                        | "patch_includes_input"
+                )
         });
     }
     Ok(Json(value))
@@ -2331,27 +3313,24 @@ fn workspace_page(
 }
 fn artifact_names(s: &AppState, actor: Actor, id: Uuid) -> std::result::Result<Value, ApiError> {
     let task = artifact_task(s, actor, id)?;
-    let (_, config) = s.store.agent(task.agent_id)?;
+    let paths = artifact_delivery::readable_paths(s, actor, &task)?;
     if let Some(set) = s.store.artifact_set(id)? {
         let names: Vec<_> = set
             .entries
             .iter()
             .filter(|e| {
-                e.bytes.is_some()
-                    && config
-                        .project
-                        .artifact_paths
-                        .contains(&std::path::PathBuf::from(&e.name))
+                e.bytes.is_some() && paths.iter().any(|path| path == FilePath::new(&e.name))
             })
             .map(|e| e.name.clone())
             .collect();
-        let unavailable:Vec<_>=set.entries.iter().filter(|e|e.bytes.is_none()&&config.project.artifact_paths.contains(&std::path::PathBuf::from(&e.name))).map(|e|json!({"name":e.name,"reason":if e.error.as_deref()==Some("purged_by_owner"){"purged_by_owner"}else{"unavailable_at_completion"}})).collect();
+        let unavailable:Vec<_>=set.entries.iter().filter(|e|e.bytes.is_none()&&paths.iter().any(|path|path == FilePath::new(&e.name))).map(|e|json!({"name":e.name,"reason":artifact_delivery::unavailable(e.error.as_deref()),"size_bytes":e.size_bytes,"sha256":e.sha256})).collect();
         return Ok(
-            json!({"task_id":id,"artifacts":names,"source":"completion-snapshot","attempt_id":set.attempt_id,"unavailable":unavailable}),
+            json!({"task_id":id,"artifacts":names,"source":"completion-snapshot","attempt_id":set.attempt_id,
+                "captured_at":set.captured_at,"expires_at":set.expires_at,"unavailable":unavailable}),
         );
     }
     Ok(
-        json!({"task_id":id,"artifacts":config.project.artifact_paths,"source":"legacy-current-file"}),
+        json!({"task_id":id,"artifacts":if actor.owner {paths} else {Vec::new()},"source":"legacy-current-file"}),
     )
 }
 async fn owner_task_artifacts(
@@ -2387,43 +3366,166 @@ async fn peer_verify_task(
 ) -> ApiResult<Value> {
     Ok(Json(verify_task_as(&s, s.actor(&headers, &c)?, id, body)?))
 }
+async fn owner_verify_contract(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(request_id): Path<Uuid>,
+) -> ApiResult<Value> {
+    let profile = native_delegation::require_request(
+        &s,
+        &headers,
+        &c,
+        hmesh_core::native_delegation::DelegationKind::Task,
+        request_id,
+    )?;
+    let (peer, envelope) = s.store.outbound_request(request_id)?;
+    let id = envelope.payload.task_id;
+    let result = if let Some(client) = outbound_client(&s, id)? {
+        capabilities::require(&client, peer, &[capabilities::TASK_ACCEPTANCE]).await?;
+        client
+            .post(&format!("/hmesh/v1/tasks/{id}/verify-contract"), &json!({}))
+            .await?
+    } else {
+        let task = s.store.task(id)?;
+        verify_frozen(
+            &s,
+            Actor {
+                node_id: s.card().node_id,
+                owner: profile.is_none(),
+            },
+            &task,
+        )?
+    };
+    Ok(Json(result))
+}
+
+async fn peer_verify_contract(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Value> {
+    Ok(Json(verify_contract(&s, s.actor(&headers, &c)?, id)?))
+}
+
+fn verify_contract(s: &AppState, actor: Actor, id: Uuid) -> std::result::Result<Value, ApiError> {
+    let task = s.task_access(actor, id)?;
+    verify_frozen(s, actor, &task)
+}
+
 fn verify_task_as(
     s: &AppState,
     actor: Actor,
     id: Uuid,
     body: VerificationRequest,
 ) -> std::result::Result<Value, ApiError> {
-    let task = artifact_task(s, actor, id)?;
+    let task = s.task_access(actor, id)?;
+    validate_verification(&body)?;
     if let Some(contract) = &task.request.acceptance_contract
         && contract.artifact == body.artifact
-        && contract.expected != body.expected
     {
-        return Err(
-            MeshError::input("expected JSON differs from this task's acceptance contract").into(),
-        );
+        if contract.expected != body.expected {
+            return Err(MeshError::input(
+                "expected JSON differs from this task's acceptance contract",
+            )
+            .into());
+        }
+        return verify_frozen(s, actor, &task);
     }
-    if body.artifact.as_os_str().is_empty()
-        || body
-            .artifact
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-    {
-        return Err(ApiError(MeshError::input(
+    let view = acceptance::Disclosure::new(s, actor, &task)?;
+    if !view.can_read(&body.artifact) {
+        return Err(MeshError::new(
+            ErrorCode::PermissionDenied,
+            "verification of this artifact requires its current export permission",
+        )
+        .into());
+    }
+    let evidence = if body.artifact == FilePath::new(test_recipe::EVIDENCE_PATH) {
+        test_recipes::evaluate(s, &task, Some(&body.expected))?
+    } else {
+        evaluate_snapshot(s, &task, &body.artifact, &body.expected, !actor.owner)?
+    };
+    present_verification(s, actor, &task, evidence, false)
+}
+
+fn verify_frozen(
+    s: &AppState,
+    actor: Actor,
+    task: &TaskRecord,
+) -> std::result::Result<Value, ApiError> {
+    acceptance::Disclosure::new(s, actor, task)?.require_frozen_verdict()?;
+    let contract = task.request.acceptance_contract.as_ref();
+    let evidence_path = FilePath::new(test_recipe::EVIDENCE_PATH);
+    let evidence = if task.request.test_recipe.is_some() {
+        let mut result = test_recipes::evaluate(
+            s,
+            task,
+            contract
+                .filter(|c| c.artifact == evidence_path)
+                .map(|c| &c.expected),
+        )?;
+        if result["passed"] == true
+            && let Some(check) = contract.filter(|c| c.artifact != evidence_path)
+        {
+            let other = evaluate_snapshot(s, task, &check.artifact, &check.expected, true)?;
+            result["passed"] = other["passed"].clone();
+            result["additional_artifact"] = other;
+        }
+        result
+    } else {
+        let contract = contract
+            .ok_or_else(|| MeshError::input("task has no frozen JSON acceptance contract"))?;
+        evaluate_snapshot(s, task, &contract.artifact, &contract.expected, true)?
+    };
+    present_verification(s, actor, task, evidence, true)
+}
+
+fn validate_verification(body: &VerificationRequest) -> Result<()> {
+    if !portable_artifact_path(&body.artifact) {
+        return Err(MeshError::input(
             "artifact path must be relative without traversal",
-        )));
+        ));
     }
     if body
         .expected
         .as_object()
         .is_none_or(|o| o.is_empty() || o.len() > 16)
-        || serde_json::to_vec(&body.expected).map_err(internal)?.len() > 8192
+        || serde_json::to_vec(&body.expected)
+            .map_err(|e| internal(e).0)?
+            .len()
+            > 8192
     {
-        return Err(ApiError(MeshError::input(
+        return Err(MeshError::input(
             "expected JSON must contain 1..16 fields and fit in 8192 bytes",
-        )));
+        ));
+    }
+    Ok(())
+}
+
+fn evaluate_snapshot(
+    s: &AppState,
+    task: &TaskRecord,
+    path: &FilePath,
+    expected: &Value,
+    require_snapshot: bool,
+) -> std::result::Result<Value, ApiError> {
+    let id = task.task_id;
+    if task.status != TaskStatus::Succeeded {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "only completed successful runs may be verified",
+        )
+        .into());
     }
     let (_, config) = s.store.agent(task.agent_id)?;
-    if !config.project.artifact_paths.contains(&body.artifact) {
+    if config.agent.project_id != task.project_id
+        || !config
+            .project
+            .artifact_paths
+            .iter()
+            .any(|file| file == path)
+    {
         return Err(ApiError(MeshError::new(
             ErrorCode::PermissionDenied,
             "artifact is not currently granted",
@@ -2436,27 +3538,30 @@ fn verify_task_as(
         let entry = set
             .entries
             .iter()
-            .find(|e| std::path::Path::new(&e.name) == body.artifact)
+            .find(|e| FilePath::new(&e.name) == path)
             .ok_or_else(|| ApiError(MeshError::input("artifact was not captured at completion")))?;
         let bytes = entry.bytes.as_ref().ok_or_else(|| {
-            ApiError(MeshError::input(
-                if entry.error.as_deref() == Some("purged_by_owner") {
-                    "artifact snapshot was purged by owner retention"
-                } else {
-                    "artifact was unavailable at completion"
-                },
-            ))
+            ApiError(MeshError::input(match entry.error.as_deref() {
+                Some("purged_by_owner") => "artifact snapshot was purged by owner retention",
+                Some("expired") => "artifact snapshot has expired",
+                Some("snapshot_corrupt") => "artifact bytes do not match the sealed manifest",
+                _ => "artifact was unavailable at completion",
+            }))
         })?;
-        let summary = json!({"name":entry.name,"sha256":hmesh_security::sha256_hex(bytes),"size_bytes":bytes.len()});
-        let mut evidence =
-            hmesh_runtime::verification::verify_bytes(bytes, summary, &body.expected)
-                .map_err(internal)?;
+        let summary =
+            json!({"name":entry.name,"sha256":entry.sha256,"size_bytes":entry.size_bytes});
+        let mut evidence = hmesh_runtime::verification::verify_bytes(bytes, summary, expected)
+            .map_err(internal)?;
         evidence["source"] = json!("completion-snapshot");
         (evidence, set.configuration_sha256)
+    } else if require_snapshot {
+        return Err(MeshError::input(
+            "task has no completion snapshot for its acceptance contract",
+        )
+        .into());
     } else {
-        let mut evidence =
-            hmesh_runtime::verification::verify_json(&config, &body.artifact, &body.expected)
-                .map_err(|e| ApiError(MeshError::input(e.to_string())))?;
+        let mut evidence = hmesh_runtime::verification::verify_json(&config, path, expected)
+            .map_err(|e| ApiError(MeshError::input(e.to_string())))?;
         evidence["source"] = json!("legacy-current-file");
         (
             evidence,
@@ -2465,13 +3570,27 @@ fn verify_task_as(
     };
     evidence["task_id"] = json!(id);
     evidence["attempt_id"] = json!(task.last_attempt_id);
-    evidence["expected"] = body.expected;
+    evidence["expected"] = expected.clone();
     evidence["configuration_sha256"] = json!(digest);
-    let evidence = s.store.record_verification(id, &evidence)?;
+    Ok(evidence)
+}
+
+fn present_verification(
+    s: &AppState,
+    actor: Actor,
+    task: &TaskRecord,
+    mut evidence: Value,
+    frozen: bool,
+) -> std::result::Result<Value, ApiError> {
+    evidence["frozen_contract"] = json!(frozen);
+    evidence["verified_by"] = json!(actor.node_id);
+    if evidence["source"] != "test-delivery" {
+        s.store.record_verification(task.task_id, &evidence)?;
+    }
     s.store.audit(
         Some(actor.node_id),
         "task.verify",
-        &id.to_string(),
+        &task.task_id.to_string(),
         if evidence["passed"] == true {
             "passed"
         } else {
@@ -2479,7 +3598,15 @@ fn verify_task_as(
         },
         Uuid::new_v4(),
     )?;
-    Ok(evidence)
+    acceptance::Disclosure::new(s, actor, task)?
+        .verification(task, &evidence)
+        .ok_or_else(|| {
+            MeshError::new(
+                ErrorCode::PermissionDenied,
+                "verification evidence is no longer authorized",
+            )
+            .into()
+        })
 }
 async fn task_verifications(
     State(s): State<AppState>,
@@ -2487,8 +3614,30 @@ async fn task_verifications(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Vec<Value>> {
-    s.task_access(s.actor(&headers, &c)?, id)?;
-    Ok(Json(s.store.verifications(id)?))
+    let actor = s.actor(&headers, &c)?;
+    let task = s.task_access(actor, id)?;
+    let view = acceptance::Disclosure::new(&s, actor, &task)?;
+    Ok(Json(
+        s.store
+            .verifications(id)?
+            .iter()
+            .filter_map(|row| view.verification(&task, row))
+            .collect(),
+    ))
+}
+
+async fn task_acceptance_summary(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Value> {
+    let actor = s.actor(&headers, &c)?;
+    let task = s.task_access(actor, id)?;
+    let mut summary = acceptance::visible_summary(&s, actor, &task)?;
+    summary["task_id"] = json!(id);
+    summary["attempt_id"] = json!(task.last_attempt_id);
+    Ok(Json(summary))
 }
 async fn owner_verifications(
     State(s): State<AppState>,
@@ -2630,6 +3779,17 @@ fn last_logged(path: &FilePath, offset: u64) -> String {
         .unwrap_or_else(|| line.chars().take(300).collect())
 }
 pub fn local_client(instance: &Instance) -> anyhow::Result<Client> {
+    let (endpoint, fingerprint) = local_endpoint(instance)?;
+    Client::new(instance, &endpoint, &fingerprint, false, true)
+}
+
+/// The process credential is scoped by this Daemon, never used for peer RPC.
+pub fn managed_mcp_client(instance: &Instance, credential: &str) -> anyhow::Result<Client> {
+    let (endpoint, fingerprint) = local_endpoint(instance)?;
+    Client::local_scoped(instance, &endpoint, &fingerprint, credential)
+}
+
+fn local_endpoint(instance: &Instance) -> anyhow::Result<(String, String)> {
     let card: NodeCard = serde_json::from_slice(
         &fs::read(instance.dir.join("daemon.json"))
             .context("daemon has not published a listener")?,
@@ -2653,7 +3813,7 @@ pub fn local_client(instance: &Instance) -> anyhow::Result<Client> {
             url.port_or_known_default().context("missing daemon port")?
         )
     };
-    Client::new(instance, &endpoint, &card.fingerprint, false, true)
+    Ok((endpoint, card.fingerprint))
 }
 
 #[cfg(test)]

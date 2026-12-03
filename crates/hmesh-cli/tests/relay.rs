@@ -395,6 +395,19 @@ async fn computers_that_cannot_reach_each_other_pair_and_talk_through_a_relay() 
     .await;
 
     // Its agents, through the relay.
+    cli(
+        &b_dir,
+        &[
+            "peers",
+            "agent-access",
+            a_card["node_id"].as_str().unwrap(),
+            "--agent",
+            &agent,
+            "--project",
+            "demo",
+            "use",
+        ],
+    );
     let agents = until(
         "the studio's agents through the relay",
         30,

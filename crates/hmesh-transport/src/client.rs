@@ -205,9 +205,43 @@ impl Client {
         bootstrap: bool,
         owner: bool,
     ) -> anyhow::Result<Self> {
+        Self::with_bearer(
+            instance,
+            endpoint,
+            expected_fingerprint,
+            bootstrap,
+            owner.then(|| instance.owner_token()),
+        )
+    }
+
+    /// Loopback RPC with a process-scoped credential instead of the owner's.
+    pub fn local_scoped(
+        instance: &Instance,
+        endpoint: &str,
+        expected_fingerprint: &str,
+        credential: &str,
+    ) -> anyhow::Result<Self> {
+        Self::with_bearer(
+            instance,
+            endpoint,
+            expected_fingerprint,
+            false,
+            Some(credential),
+        )
+    }
+
+    fn with_bearer(
+        instance: &Instance,
+        endpoint: &str,
+        expected_fingerprint: &str,
+        bootstrap: bool,
+        credential: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let url = validate_endpoint(endpoint)?;
         let target = Target::of(&url)?;
-        if !target.loopback() && (owner || instance.config.node.network == "loopback") {
+        if !target.loopback()
+            && (credential.is_some() || instance.config.node.network == "loopback")
+        {
             anyhow::bail!(
                 "other computers are reached from a tailscale or direct instance only; owner credentials remain loopback-only"
             );
@@ -217,7 +251,7 @@ impl Client {
             dial: Arc::new(Dial::One {
                 origin: url.origin().ascii_serialization(),
                 http: builder(config, CONNECT).build()?,
-                owner_token: owner.then(|| instance.owner_token().to_owned()),
+                owner_token: credential.map(str::to_owned),
             }),
         })
     }

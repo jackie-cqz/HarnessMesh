@@ -9,6 +9,9 @@ use std::{
 };
 
 pub fn artifact(config: &AgentConfig, name: &Path) -> Result<(Vec<u8>, Value)> {
+    if name == Path::new(hmesh_core::test_recipe::EVIDENCE_PATH) {
+        bail!("test evidence can only be read from its sealed snapshot");
+    }
     if !config.project.artifact_paths.iter().any(|p| p == name) {
         bail!("artifact has no local owner grant");
     }
@@ -26,9 +29,9 @@ pub fn artifact(config: &AgentConfig, name: &Path) -> Result<(Vec<u8>, Value)> {
     }
     let mut bytes = vec![];
     fs::File::open(path)?
-        .take(10485761)
+        .take(u64::from(hmesh_core::MAX_ARTIFACT_BYTES) + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > 10485760 {
+    if bytes.len() > hmesh_core::MAX_ARTIFACT_BYTES as usize {
         bail!("artifact exceeds 10 MiB");
     }
     let summary =
@@ -40,6 +43,7 @@ pub fn summaries(config: &AgentConfig) -> Result<Vec<Value>> {
         .project
         .artifact_paths
         .iter()
+        .filter(|name| *name != Path::new(hmesh_core::test_recipe::EVIDENCE_PATH))
         .map(|name| artifact(config, name).map(|(_, summary)| summary))
         .collect()
 }
@@ -59,11 +63,22 @@ pub fn verify_bytes(bytes: &[u8], summary: Value, expected: &Value) -> Result<Va
     )
 }
 pub fn capture(config: &AgentConfig) -> Vec<hmesh_store::SnapshotEntry> {
-    let mut total = 0;
+    let evidence_path = Path::new(hmesh_core::test_recipe::EVIDENCE_PATH);
+    let mut total = if config
+        .project
+        .artifact_paths
+        .iter()
+        .any(|name| name == evidence_path)
+    {
+        hmesh_core::test_recipe::MAX_REPORT_BYTES
+    } else {
+        0
+    };
     config
         .project
         .artifact_paths
         .iter()
+        .filter(|name| *name != evidence_path)
         .map(|name| {
             let result = artifact(config, name).and_then(|(bytes, _)| {
                 total += bytes.len();

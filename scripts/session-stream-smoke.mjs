@@ -65,9 +65,10 @@ try{
  for(const file of readdirSync('web/panel').filter(f=>f.endsWith('.js')))assert(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(readFileSync(join('web/panel',file),'utf8')),`${file} builds HTML from strings`);
 
  const a=await node('mac-a'),b=await node('mac-b');
- register(a,'helper');register(b,'worker');
+ register(a,'helper');const worker=register(b,'worker');
  const pairing=a.mesh.call(['pair','request','--peer',b.card.endpoint,'--expect-fingerprint',b.card.fingerprint]);
  b.mesh.call(['pair','approve',pairing.request_id,'--expect-fingerprint',a.card.fingerprint]);a.mesh.call(['pair','approve',pairing.request_id,'--expect-fingerprint',b.card.fingerprint]);
+ b.mesh.call(['peers','agent-access',a.card.node_id,'--agent',worker.agent_id,'--project','demo','use']);
  const ready=await panel(a);
  browser=await chromium.launch({headless:true,...(process.env.HMESH_CHROME?{executablePath:process.env.HMESH_CHROME}:{})});
  page=await browser.newPage({viewport:{width:1440,height:960}});

@@ -56,7 +56,7 @@ async function api(path, options={}) {
 }
 function unwrap(r) { if(r?.error)throw Object.assign(Error(r.error.code),r.error); return r?.data; }
 function data(key,fallback=[]) { return state.snapshot?.[key]?.data??fallback; }
-function canWrite(){return !!state.runtime&&state.runtime.mode!=='read_only'&&state.runtime.capabilities?.task_workflow===true&&state.runtime.capabilities?.task_preflight===true;}
+function canWrite(){return ['full','compatible'].includes(state.runtime?.mode)&&state.runtime.capabilities?.task_workflow===true&&state.runtime.capabilities?.task_preflight===true;}
 function hasDevelopment(){return state.runtime?.capabilities?.development_workflows===true&&canWrite();}
 function nodeName(id){const local=data('node',{}).node;return local?.node_id===id?`${local.display_name}（本机）`:data('peers').find(p=>p.card.node_id===id)?.card.display_name||short(id);}
 function expectedArtifacts(task){return Array.isArray(task.request?.expected_artifacts)?task.request.expected_artifacts:[];}
@@ -67,6 +67,8 @@ function acceptance(task,response=state.details.get(task.task_id)?.response){
   const records=response?.verification?.data;
   if(Array.isArray(records)){
     const current=records.filter(v=>!v.attempt_id||v.attempt_id===task.last_attempt_id),latest=new Map();
+    const frozen=current.filter(v=>v.frozen_contract===true).at(-1);
+    if(frozen)return {state:frozen.passed?'passed':'failed',observed_at:response.observed_at||detail?.observed_at,cached:task._direction==='outbound'};
     for(const v of current)latest.set(v.artifact?.name,v);
     const paths=expectedArtifacts(task),relevant=paths.length?paths.map(p=>latest.get(p)):[...latest.values()];
     const result=relevant.some(v=>v?.passed===false)?'failed':relevant.length&&relevant.every(v=>v?.passed===true)?'passed':paths.length?'pending':'not_required';
@@ -75,12 +77,26 @@ function acceptance(task,response=state.details.get(task.task_id)?.response){
   if(response?.verification?.error)return {state:'unknown',cached:task._direction==='outbound'};
   return {state:expectedArtifacts(task).length?'pending':task.request?'not_required':'unknown',unread:true,cached:task._direction==='outbound'};
 }
-function acceptanceBadge(task,response){const result=acceptance(task,response),names={passed:'核验通过',failed:'核验失败',pending:'待验收',not_required:'未设置工件验收',unknown:'核验状态未知'},b=el('span',`badge acceptance-state ${result.state==='passed'?'good':result.state==='failed'?'bad':['pending','unknown'].includes(result.state)?'warn':''}`,names[result.state]||names.unknown);b.dataset.state=result.state;b.title=result.unread?'尚未读取核验结果':`${result.cached?'远端最近观察；':''}${result.observed_at?fullTime(result.observed_at):'无当前核验证据'}`;return b;}
+function acceptanceBadge(task,response){const result=acceptance(task,response),names={passed:'核验通过',failed:'核验失败',pending:'待验收',not_required:'未设置工件验收',restricted:'未授权查看核验结论',unknown:'核验状态未知'},b=el('span',`badge acceptance-state ${result.state==='passed'?'good':result.state==='failed'?'bad':['pending','unknown'].includes(result.state)?'warn':''}`,names[result.state]||names.unknown);b.dataset.state=result.state;b.title=result.unread?'尚未读取核验结果':`${result.cached?'远端最近观察；':''}${result.observed_at?fullTime(result.observed_at):'无当前核验证据'}`;return b;}
 let runtimeKey='',pendingNotificationIds=null;
 function renderRuntime(){
   const r=state.runtime,key=JSON.stringify(r);if(runtimeKey===key)return;runtimeKey=key;
   const box=$('#runtime-summary');box.dataset.mode=r?.mode||'read_only';box.dataset.alert=String(!r||r.mode!=='full'||!!r.upgrade?.required);
   if(!r){box.replaceChildren(el('strong','','运行能力暂不可读取 · 只读模式'),el('p','form-note','可以查看已有状态和关闭本次面板。恢复连接后刷新，不会自动升级或启动模型。'));}
+  else if(r.mode==='restore_review'){
+    box.replaceChildren(
+      el('strong','','备份恢复待核对'),
+      el('p','form-note','在节点本机运行 hmesh backup review，核对备份后的配对和共享变更。'),
+      meta([['待核对任务',r.restore_review.tasks_to_reconcile],['待核对会话',r.restore_review.sessions_to_reconcile],['待核对工作流',r.restore_review.workflows_to_reconcile]])
+    );
+  }
+  else if(r.mode==='maintenance'){
+    box.replaceChildren(
+      el('strong','','节点维护中'),
+      el('p','form-note','新委派、审批和队列启动已暂停。原执行记录仍可查看。本机使用 hmesh maintenance status 核对排空状态，确认运行包后显式恢复。'),
+      meta([['Daemon',`PID ${r.daemon.pid} / schema ${r.daemon.schema_version}`],['构建校验值',r.daemon.build_sha256||'未报告']])
+    );
+  }
   else{
     box.replaceChildren(el('strong','',r.mode==='full'?'运行版本与能力':r.mode==='compatible'?'兼容模式 · 基础任务管理':(r.daemon?.running?'只读模式 · 现有 Daemon 保持运行':'只读模式 · Daemon 不可达')),meta([['CLI',`${r.cli_version} / schema ${r.cli_schema_version}`],['Daemon',r.daemon?.running?`${r.daemon.version||"版本未报告"} / PID ${r.daemon.pid} / schema ${r.daemon.schema_version}`:'当前不可达'],['当前能力',canWrite()?'任务预检、审批与核验可用':'只读观察；提交、审批与其他写操作已停用']]));
     if(r.upgrade?.required){const details=el('details'),summary=el('summary','','查看显式升级步骤'),list=el('ol');for(const step of r.upgrade.steps||[])list.append(el('li','',step));details.append(summary,list,el('p','form-note','不会自动停止、迁移或重启现有 Daemon。'));box.append(details);}
@@ -138,11 +154,15 @@ function renderPending() {
   if(pendingNotificationIds&&document.hidden&&typeof Notification!=='undefined'&&Notification.permission==='granted'&&[...ids].some(id=>!pendingNotificationIds.has(id)))try{new Notification('HarnessMesh 本机待审批',{body:`${pending} 个任务等待本机 owner 审阅。`,tag:'hmesh-pending'});}catch{}
   pendingNotificationIds=ids;
 }
-function queueReason(reason){return ({global_limit:'等待全局执行名额',project_limit:'等待项目执行名额',agent_limit:'等待 Agent 执行名额',shared_workspace:'等待共享工作目录',ready:'等待调度'})[reason]||reason;}
+function queueReason(waiting){
+  const reason=({global_limit:'等待全局执行名额',project_limit:'等待项目执行名额',agent_limit:'等待 Agent 执行名额',shared_workspace:'等待共享工作目录',workspace_recovery:'等待 owner 确认原进程已停止',ready:'等待调度'})[waiting.reason]||waiting.reason;
+  const blocker=waiting.workspace_blocker;
+  return blocker?`${reason} · ${blocker.session_id?'会话 ':''}${short(blocker.session_id||blocker.task_id)} 自 ${time(blocker.started_at)} 占用`:reason;
+}
 function table(tasks) {
   if(!tasks.length)return empty('这里暂时没有任务','任务开始后，执行状态和事件会显示在这里。');
   const t=el('table','task-table'),head=el('thead'),tr=el('tr');for(const text of ['任务 / 项目','执行 / 工件验收','创建时间'])tr.append(el('th','',text));head.append(tr);const body=el('tbody');
-  for(const task of tasks){const row=el('tr'),title=el('td');row.dataset.taskId=task.task_id;const b=button(task.request?.goal||'提交结果尚未确认','task-title',()=>openTask(task));b.title=task.request?.goal||task.task_id;title.append(b,el('div','task-sub',`${short(task.task_id)} · ${task.project_id||'—'} · ${task._direction==='local'?'本机执行':'发出 · 缓存'}`));const status=el('td','task-result');status.append(badge(task.status));if(task.status==='SUCCEEDED')status.append(acceptanceBadge(task));if(task.status==='PENDING_APPROVAL')status.append(el('div','queue-note',task._direction==='local'?'等待本机 owner 审阅':`等待 ${nodeName(task.target_node_id)} 审批`));const waiting=data('queue',{}).waiting?.find(w=>w.task_id===task.task_id);if(waiting)status.append(el('div','queue-note',queueReason(waiting.reason)));row.append(title,status,el('td','task-time',time(task.created_at)));body.append(row);}t.append(head,body);return t;
+  for(const task of tasks){const row=el('tr'),title=el('td');row.dataset.taskId=task.task_id;const b=button(task.request?.goal||'提交结果尚未确认','task-title',()=>openTask(task));b.title=task.request?.goal||task.task_id;title.append(b,el('div','task-sub',`${short(task.task_id)} · ${task.project_id||'—'} · ${task._direction==='local'?'本机执行':'发出 · 缓存'}`));const status=el('td','task-result');status.append(badge(task.status));if(task.status==='SUCCEEDED')status.append(acceptanceBadge(task));if(task.status==='PENDING_APPROVAL')status.append(el('div','queue-note',task._direction==='local'?'等待本机 owner 审阅':`等待 ${nodeName(task.target_node_id)} 审批`));const waiting=data('queue',{}).waiting?.find(w=>w.task_id===task.task_id);if(waiting)status.append(el('div','queue-note',queueReason(waiting)));row.append(title,status,el('td','task-time',time(task.created_at)));body.append(row);}t.append(head,body);return t;
 }
 function renderTasks() {
   const query=$('#task-search').value.trim().toLowerCase();
@@ -164,15 +184,18 @@ function agentProduct(node,agentId,family){
 }
 function agentCard(agent,node,retired=false) {
   const remote=!node.local,ready=!retired&&sessionReady(node,agent);
+  const discoveryOnly=agent.availability==='discover_only';
   const card=el('article','entity-card'),top=el('div','entity-top'),title=el('div');
   const name=el('h3','entity-name directory-name',agent.name);
   const product=agentProduct(node,agent.agent_id,agent.harness);
   name.prepend(productIcon(product.kind));
   card.dataset.ownerNode=node.node_id;
   title.append(name,el('div','entity-harness',product.label+' · '+node.name+(node.local?'（本机）':'')));
-  top.append(title,badge(remote&&!node.reachable?'unreachable':agent.availability));
+  top.append(title,discoveryOnly?el('span','badge','仅可发现'):badge(remote&&!node.reachable?'unreachable':agent.availability));
   const service=agent.service_configured?'单独配置':({configured:'用它自己的登录（已配好）',not_configured:'用它自己的登录（没检测到）'}[agent.own_login]||'用它自己的登录');
-  card.append(top,meta([
+  card.append(top,meta(discoveryOnly?[
+    ['项目',agent.project_ids?.join(' / ')],['会话','需要执行端开放使用权'],
+  ]:[
     ['项目',agent.project_ids?.join(' / ')],
     ['会话',ready?'可开会话':remote&&!node.reachable?'等待电脑上线':'暂不可用'],
     ['ACP 检查',agent.probe?.protocol_probe==='acp_initialize_passed'?'已通过':'未通过'],
@@ -213,6 +236,7 @@ async function readRegistryDirectory(){
   }));
 }
 function renderAgents() {
+  $('#open-agent-inventory').hidden=!state.runtime?.daemon?.api_features?.includes('agent-inventory-v1');
   const note=$('#outbound-note');note.hidden=!outboundOnly();note.textContent=outboundOnly()?'这台电脑只用 MCP 调用别的电脑上的 Agent，不对外开放，配对的电脑用不了这里的 Agent。要分享本机 Agent，在终端运行 hmesh setup --full。':'';
   const filter=state.agentFilter,retired=filter==='retired';
   // The overview includes retired Agents and can still be read when the
@@ -257,6 +281,94 @@ function renderServices() {
   $('#connection-list').replaceChildren(...(connections.length?connections.map(c=>{const row=el('div','connection-row'),name=el('div');name.append(el('strong','',c.name||`${c._kind} ${short(c.id)}`),el('div','mono',c.id));row.append(name,el('div','mono',c.status?.endpoint||c.project_id||c._kind),badge(c.status?.state));return row;}):[empty('没有有效的转发连接或隧道')]));
 }
 const peerAccessLabels = {auto: '自动开始', confirm: '本机确认'};
+const agentGrantLabels = {private: '私有', discover: '可发现', use: '可使用'};
+const agentGrantReasons = {peer_untrusted: '配对已失效', agent_retired: 'Agent 已退役', project_unavailable: '项目未共享或已隐藏', project_changed: '项目目录已变更'};
+
+async function openAgentAccess(peer) {
+  const dialog = $('#agent-access-dialog');
+  const endpoint = '/peers/' + peer.card.node_id + '/agent-access';
+  const content = el('div');
+  const status = el('p', 'form-note', '正在读取权限…');
+  status.setAttribute('role', 'status');
+  $('#agent-access-peer').textContent = '授权给 ' + peer.card.display_name;
+  $('#agent-access-content').replaceChildren(content);
+  const loading = el('div', 'service-fields');
+  loading.append(status);
+  content.append(loading);
+  dialog.showModal();
+  try {
+    const [grants, projects] = await Promise.all([api(endpoint).then(unwrap), api('/projects').then(unwrap)]);
+    if (!content.isConnected || !dialog.open) return;
+    const agents = new Map(data('agents').map(agent => [agent.agent_id, agent]));
+    for (const grant of grants) {
+      if (!agents.has(grant.agent_id)) agents.set(grant.agent_id, {name: grant.agent_name, project_ids: []});
+    }
+    if (!agents.size) {
+      status.textContent = '本机还没有已登记的 Agent。';
+      return;
+    }
+    const form = el('form');
+    const fields = el('div', 'service-fields');
+    const grid = el('div', 'form-grid');
+    const option = (value, label) => Object.assign(el('option', '', label), {value});
+    const select = (name, label, parent) => {
+      const control = Object.assign(el('select'), {name, id: 'agent-grant-' + name});
+      const title = Object.assign(el('label', '', label), {htmlFor: control.id});
+      const field = el('div', 'form-label');
+      field.append(title, control);
+      parent.append(field);
+      return control;
+    };
+    const agent = select('agent', 'Agent', grid);
+    const project = select('project', '项目', grid);
+    fields.append(grid);
+    const mode = select('mode', '权限', fields);
+    agent.append(...[...agents].map(([id, entry]) => option(id, entry.name)));
+    mode.append(...Object.entries(agentGrantLabels).map(([value, label]) => option(value, label)));
+    fields.append(el('p', 'form-note', '可发现允许查看 Agent 和项目。可使用允许派活，实际开始仍按这台电脑的审批设置。'), status);
+    const footer = el('div', 'service-footer');
+    const save = Object.assign(el('button', 'button', '保存权限'), {type: 'submit'});
+    footer.append(save);
+    form.append(fields, footer);
+    content.replaceChildren(form);
+
+    function showGrant() {
+      const grant = grants.find(item => item.agent_id === agent.value && item.project_id === project.value);
+      mode.value = grant?.mode || 'private';
+      status.textContent = !grant ? '当前权限为私有。' : `${grant.source === 'migration' ? '升级保留' : '本机授权'} · ${grant.effective ? '当前有效' : (agentGrantReasons[grant.reason] || '当前无效')}`;
+      save.disabled = !project.value || !canWrite();
+    }
+    function showProjects() {
+      const ids = new Set(agents.get(agent.value).project_ids || []);
+      for (const entry of projects) if (entry.shared && !entry.hidden) ids.add(entry.project_id);
+      for (const grant of grants) if (grant.agent_id === agent.value) ids.add(grant.project_id);
+      project.replaceChildren(...[...ids].map(id => option(id, id)));
+      showGrant();
+    }
+    agent.addEventListener('change', showProjects);
+    project.addEventListener('change', showGrant);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (save.disabled) return;
+      const grant = {agent_id: agent.value, project_id: project.value, mode: mode.value};
+      for (const field of [agent, project, mode, save]) field.disabled = true;
+      try {
+        unwrap(await api(endpoint, {method: 'POST', body: JSON.stringify(grant)}));
+        if (content.isConnected && dialog.open) dialog.close();
+        toast('Agent 权限已保存。');
+        await refresh();
+      } catch (error) {
+        status.textContent = '保存未确认：' + error.message;
+      } finally {
+        for (const field of [agent, project, mode, save]) field.disabled = false;
+      }
+    });
+    showProjects();
+  } catch (error) {
+    status.textContent = '读取权限失败：' + error.message;
+  }
+}
+
 function peerAccessRow(peer) {
   const row = el('div', 'peer-access-row');
   const status = el('div', 'peer-access-status');
@@ -272,8 +384,8 @@ async function changePeerAccess(peer, mode) {
   try {
     const {display_name: name, node_id: id} = peer.card;
     const description = mode === 'auto'
-      ? '这台电脑发到本机的新任务和新会话会自动开始。Agent 委派的会话会自动处理工具审批，显式要求审批的任务仍需批准。'
-      : '这台电脑发到本机的新任务和新会话会在「工作待办」等待本机确认。';
+      ? '来自这台电脑、且已获得使用权的新任务和新会话会自动开始。Agent 委派的会话会自动处理工具审批，显式要求审批的任务仍需批准。'
+      : '来自这台电脑、且已获得使用权的新任务和新会话会在「工作待办」等待本机确认。';
     if (!await confirmAction('将 ' + name + ' 设为' + peerAccessLabels[mode] + '？', description)) return;
     const saved = unwrap(await api('/peers/' + id + '/access', {
       method: 'POST', body: JSON.stringify({access: mode}),
@@ -314,6 +426,9 @@ function renderNodes() {
     view.disabled=peer.status!=='trusted'||calls;
     const actions=el('div','paired-actions');actions.append(details);
     if(!calls)actions.append(view);
+    if(peer.status==='trusted'&&state.runtime?.daemon?.api_features?.includes('agent-project-access-v1')){
+      actions.append(button('本机 Agent 权限','button secondary',()=>openAgentAccess(peer)));
+    }
     card.append(top,inventory);
     if(peer.status==='trusted'&&Object.hasOwn(peerAccessLabels,peer.access))card.append(peerAccessRow(peer));
     if(!calls&&peer.status==='trusted'&&typeof peerReachRows==='function')card.append(...peerReachRows(peer));
@@ -413,12 +528,14 @@ async function readDetail(version,force=false) {
     state.selected={...selected,...task,_observed:response.observed_at};
     if(selected._direction==='local'&&task.status==='PENDING_APPROVAL'&&canWrite())try{response.preflight={data:unwrap(await api(`/tasks/${task.task_id}/preflight`))};}catch(e){response.preflight={error:{code:e.code||'PREFLIGHT_UNAVAILABLE'}};}
     if(version!==state.detailVersion)return;
+    const previous=state.details.get(task.task_id)?.response;
+    const disclosureReduced=selected._direction==='outbound'&&previous&&taskDisclosureReduced(previous,response);
     state.details.set(task.task_id,{task,response,observed_at:response.observed_at});if(state.details.size>200)state.details.delete(state.details.keys().next().value);
     if(state.view==='tasks')renderTasks();
-    const stable=r=>r?.data??r?.error?.code;const check=response.preflight?.data;const detailKey=JSON.stringify({task:stable(response.task),verification:stable(response.verification),artifacts:stable(response.artifacts),workspace:stable(response.workspace),preflight:check?{ready:check.ready,configuration_sha256:check.configuration_sha256,checks:check.checks}:response.preflight?.error?.code,writable:canWrite(),queue:data('queue',{}).waiting?.find(w=>w.task_id===task.task_id)});
+    const stable=r=>r?.data??r?.error?.code;const check=response.preflight?.data;const detailKey=JSON.stringify({task:stable(response.task),verification:stable(response.verification),artifacts:stable(response.artifacts),workspace:stable(response.workspace),test_delivery:stable(response.test_delivery),preflight:check?{ready:check.ready,configuration_sha256:check.configuration_sha256,checks:check.checks}:response.preflight?.error?.code,writable:canWrite(),queue:data('queue',{}).waiting?.find(w=>w.task_id===task.task_id)});
     if(state.lastDetail===detailKey){const observed=$('#last-task-observed');if(observed)observed.textContent='最近成功观察 '+fullTime(response.observed_at);return;}
     const focused=document.activeElement,editing=focused&&$('#task-detail').contains(focused)&&focused.matches('input,textarea,select');
-    if(state.verificationBusy||editing&&!force){state.deferredDetail=true;$('#detail-updates').hidden=false;return;}
+    if(!disclosureReduced&&(state.verificationBusy||editing&&!force)){state.deferredDetail=true;$('#detail-updates').hidden=false;return;}
     const oldForm=$('#task-detail .verify-form'),draft=oldForm?{artifact:oldForm.querySelector('select')?.value,expected:oldForm.querySelector('textarea')?.value,focus:editing?focused.tagName:null,start:editing&&focused.tagName==='TEXTAREA'?focused.selectionStart:null,end:editing&&focused.tagName==='TEXTAREA'?focused.selectionEnd:null}:null;
     state.lastDetail=detailKey;state.deferredDetail=null;$('#detail-updates').hidden=true;
     const title=el('div','detail-id',task.task_id),status=el('div','task-outcome'),grid=el('dl','detail-grid');status.append(badge(task.status));
@@ -426,9 +543,19 @@ async function readDetail(version,force=false) {
     const agent=data('agents').find(a=>a.agent_id===task.agent_id)||data('retired').find(a=>a.agent_id===task.agent_id);
     const checkState=acceptance(task,response).state;
     for(const [k,v]of [['项目',task.project_id],['Agent',agent?.name||task.agent_id],['方向',selected._direction==='local'?'本机执行':'发往远端 · 本次实时查询'],['执行节点',nodeName(task.target_node_id)],['Attempt',task.last_attempt_id||'尚未创建'],['创建时间',fullTime(task.created_at)],['限额',`${task.request?.limits?.timeout_seconds??'—'} 秒 / ${(task.request?.limits?.max_output_bytes/1048576).toFixed(0)} MiB 输出`],['工件契约',expectedArtifacts(task).join(' · ')||'未设置工件验收'],['工件核验',({passed:'核验通过',failed:'最新核验失败',pending:'待验收',not_required:'未设置工件验收',unknown:'暂不可读取'})[checkState]]])grid.append(el('dt','',k),el('dd','',v));
+    const waiting=data('queue',{}).waiting?.find(w=>w.task_id===task.task_id);
+    if(waiting)grid.append(el('dt','','调度'),el('dd','',queueReason(waiting)));
+    const recipe=task.request?.test_recipe;
+    if(recipe){
+      grid.append(el('dt','','证据来源'),el('dd','','执行端固定测试配方 '+recipe.recipe_id+' · 修订 '+recipe.revision));
+      const proof=(response.verification?.data||[]).findLast(v=>v.source==='test-recipe'&&v.attempt_id===task.last_attempt_id)?.test_evidence;
+      if(proof?.tests)grid.append(el('dt','','实际用例'),el('dd','',proof.tests.total+' 项，失败 '+proof.tests.failed+' 项'));
+      if(proof?.exit_code!=null)grid.append(el('dt','','测试退出码'),el('dd','',proof.exit_code));
+    }
     const goal=el('pre','goal',task.request?.goal||'—'),actions=el('div','detail-actions');
     if(selected._direction==='local'&&task.status==='PENDING_APPROVAL'){
-      const approve=button('批准执行','button',()=>act('tasks',task.task_id,'approve','批准执行这个任务？',`来源：${nodeName(task.origin_node_id)}\n项目：${task.project_id}\nAgent：${agent?.name||task.agent_id}\n工件：${expectedArtifacts(task).join(' · ')||'未设置工件验收'}\n批准后可能调用模型并产生费用。\n\n${task.request.goal}`));approve.id='task-approve';approve.disabled=!canWrite()||response.preflight?.data?.ready!==true;approve.title=approve.disabled?'通过执行条件预检后才能批准':'';const reject=button('拒绝任务','button secondary',()=>act('tasks',task.task_id,'reject','拒绝这个任务？','拒绝后该任务不会执行，需要新的请求才能再次提交。'));reject.disabled=!canWrite();actions.append(approve,reject);
+      const execution=recipe?'执行固定测试配方 '+recipe.recipe_id+' · 修订 '+recipe.revision:'批准后可能调用模型并产生费用。';
+      const approve=button('批准执行','button',()=>act('tasks',task.task_id,'approve','批准执行这个任务？',`来源：${nodeName(task.origin_node_id)}\n项目：${task.project_id}\nAgent：${agent?.name||task.agent_id}\n工件：${expectedArtifacts(task).join(' · ')||'未设置工件验收'}\n${execution}\n\n${task.request.goal}`));approve.id='task-approve';approve.disabled=!canWrite()||response.preflight?.data?.ready!==true;approve.title=approve.disabled?'通过执行条件预检后才能批准':'';const reject=button('拒绝任务','button secondary',()=>act('tasks',task.task_id,'reject','拒绝这个任务？','拒绝后该任务不会执行，需要新的请求才能再次提交。'));reject.disabled=!canWrite();actions.append(approve,reject);
     }
     if(canWrite()&&!terminal.has(task.status)&&task.status!=='UNCONFIRMED')actions.append(button('取消任务','button secondary',()=>act('tasks',task.task_id,'cancel','请求取消任务？','已发生的副作用不会撤销。仅在进程清理得到确认后，任务才会标记为已取消。')));
     if(canWrite()&&selected._direction==='local'&&terminal.has(task.status))actions.append(button('归档事件','button secondary',()=>act('tasks',task.task_id,'archive','归档任务事件？','事件仍可完整回放；这是同库逻辑归档，不删除历史，也不缩减数据库文件。')));
@@ -439,18 +566,31 @@ async function readDetail(version,force=false) {
   }catch(e){
     if(version===state.detailVersion){
       if($('#task-detail .detail-id')?.textContent===selected.task_id){
+        if(selected._direction==='outbound'){
+          state.details.delete(selected.task_id);state.lastDetail='';
+          $('#task-detail .workflow-detail')?.remove();
+        }
         const notice=$('#task-read-error');notice.textContent=`读取失败：${typeof problem==='function'?problem(e):e.message}。保留上次观察与未提交输入，稍后继续只读检查原任务。`;notice.hidden=false;
       }else $('#task-detail').replaceChildren(typeof workflowFailure==='function'?workflowFailure(e,selected):empty('任务暂不可读取',e.message));
     }
   }
   finally{if(state.detailLoading===version)state.detailLoading=false;}
 }
+function taskDisclosureReduced(previous,next){
+ const paths=response=>response.artifacts?.data?.artifacts||[];
+ const checks=response=>(response.verification?.data||[]).filter(row=>row.disclosure!=='summary'&&row.artifact?.name);
+ const disclosed=new Set(checks(next).map(row=>row.artifact.name));
+ return paths(previous).some(path=>!paths(next).includes(path))
+  ||checks(previous).some(row=>!disclosed.has(row.artifact.name))
+  ||(previous.workspace?.data?.patch_sha256&&!next.workspace?.data?.patch_sha256)
+  ||(previous.test_delivery?.data&&!next.test_delivery?.data);
+}
 async function loadEvents(version=state.detailVersion) {
   if(state.eventsLoading===version||!state.selected||state.events>=2000)return;state.eventsLoading=version;$('#load-events').disabled=true;
   try {
     const rows=unwrap(await api(`/tasks/${state.selected.task_id}/events?after=${state.cursor}`));if(version!==state.detailVersion)return;
     if(!Array.isArray(rows))throw Error('INVALID_EVENT_RESPONSE');
-    for(const event of rows){if(state.events>=2000)break;if(event.seq<=state.cursor)throw Error('INVALID_EVENT_CURSOR');const row=el('div','event'),head=el('div','event-header');head.append(el('span','',`#${event.seq}`),el('strong','',event.event_type),el('span','',time(event.created_at)));row.append(head,el('pre','',JSON.stringify(event.payload,null,2)));$('#event-list').append(row);state.cursor=event.seq;state.events++;}
+    for(const event of rows){if(state.events>=2000)break;if(event.seq<=state.cursor)throw Error('INVALID_EVENT_CURSOR');const row=el('div','event'),head=el('div','event-header');head.append(el('span','',`#${event.seq}`),el('strong','',event.event_type),el('span','',time(event.created_at)));const scoped=state.selected._direction==='outbound'&&['artifact','verification'].includes(event.event_type);row.append(head,el('pre','',scoped?'查看任务详情中的当前授权核验结果。':JSON.stringify(event.payload,null,2)));$('#event-list').append(row);state.cursor=event.seq;state.events++;}
     $('#event-count').textContent=`${state.events} events · seq ${state.cursor}`;
     $('#load-events').textContent=state.events>=2000?'已显示 2000 条，完整回放请使用 CLI':rows.length?'继续加载后续事件':'已读到当前末尾 · 再次检查';
   }catch(e){if(version===state.detailVersion)toast(`读取事件失败：${e.message}`);}

@@ -19,6 +19,10 @@ pub struct Report {
     pub configuration_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_version: Option<hmesh_runtime::git_version::GitInspection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exportable_artifacts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_recipe: Option<hmesh_core::test_recipe::RecipeCard>,
     pub checks: Vec<Check>,
     pub observed_at: i64,
 }
@@ -85,23 +89,24 @@ pub(super) fn inspect_task(
     actor: Actor,
     task: &TaskSubmit,
 ) -> std::result::Result<Report, ApiError> {
-    inspect_task_with_git(s, actor, task, false)
+    inspect_with(s, actor, task, InspectQuery::default())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default)]
 struct InspectQuery {
-    #[serde(default)]
     observe_git: bool,
+    observe_delivery: bool,
 }
 
-fn inspect_task_with_git(
+fn inspect_with(
     s: &AppState,
     actor: Actor,
     task: &TaskSubmit,
-    observe_git: bool,
+    query: InspectQuery,
 ) -> std::result::Result<Report, ApiError> {
     task.validate()?;
-    // Pairing is the trust boundary; the peer access mode selects auto/confirm.
+    // Select the approval mode independently of the requested scope.
     let decision = s.task_decision(actor);
     // Do not reveal configuration existence or metadata to an unpaired peer.
     if decision == Decision::Denied {
@@ -110,6 +115,18 @@ fn inspect_task_with_git(
             "sender is not a currently paired peer",
         )
         .into());
+    }
+    agent_access::require_use(s, actor, task.target_agent_id, &task.project_id)?;
+    if let Err(error) =
+        s.store
+            .validate_task_replacement(s.instance.card.node_id, actor.node_id, task)
+    {
+        let code = match error.code {
+            ErrorCode::TaskConflict => "ORIGINAL_APPROVAL_STOP_UNCONFIRMED",
+            ErrorCode::InvalidInput => "REPLACEMENT_CONSTRAINTS_CHANGED",
+            _ => return Err(error.into()),
+        };
+        return Ok(blocked(task, check(code, false)));
     }
     super::validate_source_session(s, actor, task)?;
     let (agent, config) = s.store.agent(task.target_agent_id)?;
@@ -155,9 +172,33 @@ fn inspect_task_with_git(
             field: Some(path.to_string_lossy().into_owned()),
         });
     }
+    if let Some(binding) = input_patches::binding(task) {
+        checks.push(check(
+            "GIT_INPUT_NOT_AUTHORIZED",
+            input_patches::permits(s, actor, &binding),
+        ));
+    }
+    let test_recipe = match test_recipes::resolve(s, actor, task) {
+        Ok(Some(recipe)) => {
+            checks.push(check(
+                "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+                hmesh_runtime::test_recipe::validate_files(&recipe, &config.project.root).is_ok(),
+            ));
+            Some(recipe.card)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            let code = match error.code {
+                ErrorCode::PermissionDenied => "TEST_RECIPE_NOT_AUTHORIZED",
+                _ => "TEST_RECIPE_REVISION_UNAVAILABLE",
+            };
+            checks.push(check(code, false));
+            None
+        }
+    };
     // Older peers deserialize a strict response. Preserve its shape unless they
     // ask to observe Git or explicitly send a version restriction.
-    let git_version = (observe_git || task.git_version.is_some())
+    let git_version = (query.observe_git || task.git_version.is_some())
         .then(|| hmesh_runtime::git_version::inspect(&config, task.git_version.as_ref()));
     if let (Some(inspection), Some(version)) = (&git_version, &task.git_version) {
         checks.extend(
@@ -175,6 +216,13 @@ fn inspect_task_with_git(
             &serde_json::to_vec(&config).map_err(internal)?,
         )),
         git_version,
+        exportable_artifacts: query.observe_delivery.then(|| {
+            artifact_delivery::allowed_paths(s, actor, task, &config)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        }),
+        test_recipe,
         checks,
         observed_at: now(),
     })
@@ -183,8 +231,20 @@ fn unavailable(task: &TaskSubmit, error: MeshError) -> Report {
     let code = match error.code {
         ErrorCode::PermissionDenied | ErrorCode::Unauthenticated => "TASK_PERMISSION_DENIED",
         ErrorCode::PeerUnreachable => "PEER_UNREACHABLE",
+        ErrorCode::UnsupportedVersion => "PEER_CAPABILITY_REQUIRED",
         _ => "PREFLIGHT_UNAVAILABLE",
     };
+    blocked(
+        task,
+        Check {
+            code: code.into(),
+            passed: false,
+            field: (error.code == ErrorCode::UnsupportedVersion).then_some(error.message),
+        },
+    )
+}
+
+fn blocked(task: &TaskSubmit, check: Check) -> Report {
     Report {
         ready: false,
         agent_id: task.target_agent_id,
@@ -192,7 +252,9 @@ fn unavailable(task: &TaskSubmit, error: MeshError) -> Report {
         requires_approval: true,
         configuration_sha256: None,
         git_version: None,
-        checks: vec![check(code, false)],
+        exportable_artifacts: None,
+        test_recipe: None,
+        checks: vec![check],
         observed_at: now(),
     }
 }
@@ -203,36 +265,89 @@ async fn outgoing(
     Query(query): Query<InspectQuery>,
     Json(body): Json<RemoteTask>,
 ) -> ApiResult<Report> {
-    s.owner(&headers, &c)?;
+    let proof = native_delegation::source(&s, &headers, &c, body.peer_id)?;
     body.task.validate()?;
+    let mut envelope = Envelope::new(s.instance.card.node_id, "task.preflight", body.task.clone());
+    envelope.request_id = body.request_id;
+    envelope.origin_authorization = proof;
+    let source_review = body.task.input_patch.as_ref().map(|_| {
+        check(
+            "GIT_INPUT_SOURCE_REVIEW_REQUIRED",
+            s.store
+                .require_outbound_input_review(body.peer_id, &envelope)
+                .is_ok(),
+        )
+    });
     if body.peer_id == s.instance.card.node_id {
-        return inspect_task_with_git(
+        if let Some(proof) = proof {
+            native_delegation::require_receiver(
+                &s,
+                s.card().node_id,
+                proof,
+                hmesh_core::native_delegation::DelegationKind::Task,
+                body.task.target_agent_id,
+                &body.task.project_id,
+            )?;
+        }
+        return inspect_with(
             &s,
             Actor {
                 node_id: s.instance.card.node_id,
                 owner: true,
             },
             &body.task,
-            query.observe_git,
+            query,
         )
-        .map(Json);
+        .map(|report| Json(with_source_review(report, source_review)));
     }
     let peer = s.store.peer(body.peer_id)?;
     if peer.status != "trusted" {
         return Err(MeshError::new(ErrorCode::PermissionDenied, "peer is not trusted").into());
     }
     let client = s.peer_client(&peer)?;
-    let mut envelope = Envelope::new(s.instance.card.node_id, "task.preflight", body.task.clone());
-    envelope.request_id = body.request_id;
-    let path = if query.observe_git {
-        "/hmesh/v1/tasks/preflight?observe_git=true"
+    let mut required = capabilities::for_task(&body.task);
+    if proof.is_some() {
+        required.push(hmesh_core::native_delegation::FEATURE);
+    }
+    let available = if required.is_empty() && !query.observe_git && !query.observe_delivery {
+        None
     } else {
-        "/hmesh/v1/tasks/preflight"
+        match capabilities::probe(&client, body.peer_id).await {
+            Ok(reported) => reported,
+            Err(error) => return Ok(Json(unavailable(&body.task, error))),
+        }
+    };
+    if let Err(error) = capabilities::check(available.as_ref(), &required) {
+        return Ok(Json(unavailable(&body.task, error)));
+    }
+    // Observational fields are optional for ordinary tasks and omitted for a legacy executor.
+    let supports = |feature| {
+        available
+            .as_ref()
+            .is_some_and(|peer| peer.supports(feature))
+    };
+    let path = match (
+        query.observe_git && supports(capabilities::GIT_VERSION),
+        query.observe_delivery && supports(capabilities::SNAPSHOT_DELIVERY),
+    ) {
+        (true, true) => "/hmesh/v1/tasks/preflight?observe_git=true&observe_delivery=true",
+        (true, false) => "/hmesh/v1/tasks/preflight?observe_git=true",
+        (false, true) => "/hmesh/v1/tasks/preflight?observe_delivery=true",
+        (false, false) => "/hmesh/v1/tasks/preflight",
     };
     let result = client.post(path, &envelope).await;
-    Ok(Json(
+    Ok(Json(with_source_review(
         result.unwrap_or_else(|error| unavailable(&body.task, error)),
-    ))
+        source_review,
+    )))
+}
+
+fn with_source_review(mut report: Report, review: Option<Check>) -> Report {
+    if let Some(review) = review {
+        report.ready &= review.passed;
+        report.checks.push(review);
+    }
+    report
 }
 async fn incoming(
     State(s): State<AppState>,
@@ -242,8 +357,20 @@ async fn incoming(
     Json(envelope): Json<Envelope<TaskSubmit>>,
 ) -> ApiResult<Report> {
     let actor = s.actor(&headers, &c)?;
+    if let Some(proof) = envelope.origin_authorization {
+        native_delegation::require_receiver(
+            &s,
+            actor.node_id,
+            proof,
+            hmesh_core::native_delegation::DelegationKind::Task,
+            envelope.payload.target_agent_id,
+            &envelope.payload.project_id,
+        )?;
+    } else {
+        native_delegation::require_legacy_allowed(&s, actor, envelope.payload.target_agent_id)?;
+    }
     envelope.validate(actor.node_id, "task.preflight")?;
-    inspect_task_with_git(&s, actor, &envelope.payload, query.observe_git).map(Json)
+    inspect_with(&s, actor, &envelope.payload, query).map(Json)
 }
 async fn owner_existing(
     State(s): State<AppState>,
@@ -307,6 +434,15 @@ mod tests {
         let (root, state, mut request) = fixture();
         let peer = Instance::init(&root.path().join("peer"), NodeConfig::default()).unwrap();
         state.store.trust_peer(&peer.card).unwrap();
+        state
+            .store
+            .set_agent_access(&AgentAccess {
+                peer_id: peer.card.node_id,
+                agent_id: request.target_agent_id,
+                project_id: request.project_id.clone(),
+                mode: AgentAccessMode::Use,
+            })
+            .unwrap();
         request.source_session_id = Some(Uuid::new_v4());
         let id = request.task_id;
         let envelope = Envelope::new(peer.card.node_id, "task.submit", request);
@@ -491,7 +627,16 @@ mod tests {
                 .get("git_version")
                 .is_none()
         );
-        let observed = inspect_task_with_git(&state, owner, &task, true).unwrap();
+        let observed = inspect_with(
+            &state,
+            owner,
+            &task,
+            InspectQuery {
+                observe_git: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(observed.ready && !observed.git_version.unwrap().available);
         let project = root.path().join("git-project");
         std::fs::create_dir(&project).unwrap();

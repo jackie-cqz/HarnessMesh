@@ -24,11 +24,15 @@ pub struct GitInspection {
 }
 
 pub(crate) fn executable(config: &AgentConfig) -> Result<PathBuf> {
-    if let Some(path) = &config.project.git_executable {
+    executable_at(config.project.git_executable.as_deref())
+}
+
+pub(crate) fn executable_at(configured: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = configured {
         if !path.is_absolute() || !path.is_file() {
             bail!("configured Git is unavailable");
         }
-        return Ok(path.clone());
+        return Ok(path.to_path_buf());
     }
     let paths = std::env::var_os("PATH").context("Git is unavailable")?;
     for dir in std::env::split_paths(&paths).filter(|p| p.is_absolute()) {
@@ -92,9 +96,12 @@ fn run(
         .stdin(Stdio::null())
         .stdout(file)
         .stderr(Stdio::null())
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
+        // Reports, diffs and worktrees must use the original tree for a full commit ID.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env(
             "GIT_CONFIG_GLOBAL",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
@@ -236,6 +243,107 @@ pub(crate) fn has_commit(executable: &Path, root: &Path, commit: &str, scratch: 
         .is_ok_and(|actual| actual.eq_ignore_ascii_case(commit))
 }
 
+const CHECKOUT_ERRORS: &[&str] = &[
+    "GIT_CHECKOUT_OBJECT_UNAVAILABLE",
+    "GIT_CHECKOUT_PATH_MISSING",
+    "GIT_SUBMODULE_CONTENT_UNAVAILABLE",
+    "GIT_LFS_CONTENT_UNAVAILABLE",
+    "GIT_CHECKOUT_FILTER_UNSUPPORTED",
+];
+
+fn checkout_dependency(
+    executable: &Path,
+    root: &Path,
+    commit: &str,
+    path: &str,
+    scratch: &Path,
+) -> std::result::Result<(), &'static str> {
+    let unavailable = "GIT_CHECKOUT_OBJECT_UNAVAILABLE";
+    let listing = git(
+        executable,
+        root,
+        &["ls-tree", "-z", commit, "--", &format!(":(literal){path}")],
+        scratch,
+    )
+    .map_err(|_| unavailable)?;
+    let listing = std::str::from_utf8(&listing).map_err(|_| unavailable)?;
+    let (metadata, name) = listing
+        .split_once('\t')
+        .ok_or("GIT_CHECKOUT_PATH_MISSING")?;
+    if name != format!("{path}\0") {
+        return Err("GIT_CHECKOUT_PATH_MISSING");
+    }
+    let mut fields = metadata.split_whitespace();
+    let (mode, kind, object) = (fields.next(), fields.next(), fields.next());
+    if mode == Some("160000") && kind == Some("commit") {
+        // A new isolated worktree does not populate submodules. Never fetch them here.
+        return Err("GIT_SUBMODULE_CONTENT_UNAVAILABLE");
+    }
+    if !matches!(mode, Some("100644" | "100755")) || kind != Some("blob") {
+        return Err("GIT_CHECKOUT_PATH_MISSING");
+    }
+    let object = object.ok_or(unavailable)?;
+    let size = git(executable, root, &["cat-file", "-s", object], scratch)
+        .and_then(text)
+        .ok()
+        .and_then(|size| size.parse::<u64>().ok())
+        .ok_or(unavailable)?;
+    if size <= 1024 {
+        let blob = git(executable, root, &["cat-file", "blob", object], scratch)
+            .map_err(|_| unavailable)?;
+        if lfs_pointer(&blob) {
+            return Err("GIT_LFS_CONTENT_UNAVAILABLE");
+        }
+    }
+    let attributes = git(
+        executable,
+        root,
+        &["check-attr", "-z", "--source", commit, "filter", "--", path],
+        scratch,
+    )
+    .map_err(|_| "GIT_CHECKOUT_FILTER_UNSUPPORTED")?;
+    match attributes.split(|byte| *byte == 0).nth(2) {
+        Some(b"unspecified" | b"unset") => Ok(()),
+        // The bytes are already in the commit as a full blob.
+        Some(b"lfs") => Ok(()),
+        _ => Err("GIT_CHECKOUT_FILTER_UNSUPPORTED"),
+    }
+}
+
+fn lfs_pointer(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"version https://git-lfs.github.com/spec/v1")
+        && bytes
+            .split(|byte| *byte == b'\n')
+            .any(|line| line.starts_with(b"oid sha256:"))
+}
+
+pub(crate) fn verify_checkout(config: &AgentConfig) -> Result<()> {
+    if config.project.required_checkout_paths.is_empty() {
+        return Ok(());
+    }
+    let root = config.project.root.canonicalize()?;
+    for path in &config.project.required_checkout_paths {
+        let checkout_path = root.join(path);
+        if !checkout_path
+            .canonicalize()
+            .is_ok_and(|actual| actual.starts_with(&root) && actual.is_file())
+            || checkout_path.is_symlink()
+        {
+            bail!(
+                "GIT_CHECKOUT_PATH_MISSING: a required file is not materialized inside the execution directory"
+            );
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(checkout_path)?
+            .take(1024)
+            .read_to_end(&mut bytes)?;
+        if lfs_pointer(&bytes) {
+            bail!("GIT_LFS_CONTENT_UNAVAILABLE: a required file is an LFS pointer");
+        }
+    }
+    Ok(())
+}
+
 pub fn inspect(config: &AgentConfig, requested: Option<&GitVersionRequirement>) -> GitInspection {
     let mut report = GitInspection {
         available: false,
@@ -257,12 +365,25 @@ pub fn inspect(config: &AgentConfig, requested: Option<&GitVersionRequirement>) 
     report.current = Some(current);
     report.error_code = None;
     if let Some(GitVersionRequirement::Pinned { commit }) = requested {
-        report.pinned_available = Some(has_commit(
-            &executable,
-            &config.project.root,
-            commit,
-            scratch.path(),
-        ));
+        let present = has_commit(&executable, &config.project.root, commit, scratch.path());
+        report.pinned_available = Some(present);
+        if present {
+            report.error_code = config
+                .project
+                .required_checkout_paths
+                .iter()
+                .find_map(|path| {
+                    checkout_dependency(
+                        &executable,
+                        &config.project.root,
+                        commit,
+                        path,
+                        scratch.path(),
+                    )
+                    .err()
+                    .map(str::to_owned)
+                });
+        }
     }
     report
 }
@@ -294,10 +415,24 @@ pub fn version_checks(
                 ));
             }
         }
-        GitVersionRequirement::Pinned { .. } => checks.push((
-            "GIT_COMMIT_UNAVAILABLE",
-            report.pinned_available == Some(true),
-        )),
+        GitVersionRequirement::Pinned { .. } => {
+            checks.push((
+                "GIT_COMMIT_UNAVAILABLE",
+                report.pinned_available == Some(true),
+            ));
+            if report.pinned_available == Some(true)
+                && !config.project.required_checkout_paths.is_empty()
+            {
+                let error = CHECKOUT_ERRORS
+                    .iter()
+                    .copied()
+                    .find(|name| Some(*name) == report.error_code.as_deref());
+                checks.push((
+                    error.unwrap_or("GIT_CHECKOUT_DEPENDENCIES"),
+                    error.is_none(),
+                ));
+            }
+        }
     }
     checks
 }

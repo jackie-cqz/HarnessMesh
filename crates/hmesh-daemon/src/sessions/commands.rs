@@ -202,14 +202,20 @@ async fn prepare(s: &AppState, id: Uuid) -> hmesh_core::Result<()> {
             sessions: &state.sessions,
             id,
         };
-        let live = ensure_live(&state, &record).await.map_err(|mut e| {
-            e.message = redact(&agent_secrets(&state, record.agent_id), &e.message);
-            e
-        })?;
+        let mut workspace = TurnWorkspace::new(&state, &record)?;
+        workspace.acquire_idle(&state)?;
+        let live = ensure_live(&state, &record, &workspace)
+            .await
+            .map_err(|mut e| {
+                e.message = redact(&agent_secrets(&state, record.agent_id), &e.message);
+                e
+            })?;
         if let Ok(mut active) = live.last_active.lock() {
             *active = Instant::now();
         }
         live.conn.barrier().await;
+        workspace.quiescent();
+        workspace.finish();
         drop(setup_guard);
         // DSH supplies its model picker in the session response. Its ACP
         // profile has no native command catalog to wait for. Any later

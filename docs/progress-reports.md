@@ -7,6 +7,8 @@
 | HarnessMesh 自己开的会话 | daemon 自动记，什么都不用装 | 一个会话一条 |
 | 外部 agent（终端里的 Claude Code、Codex 等） | 钩子在每轮结束时调 `hmesh report`，或 agent 自己调 MCP 工具 `mesh_report` | 「客户端 + 工作目录」一条 |
 
+「最近委派」按类型、执行电脑和时间查本机已留存的任务和会话轮次。首次响应丢失时，用列表的「查看原回执」核对执行端状态及当前允许读取的回复。尚未确认送达和最近确认时间会单独显示。打开原回执不会重试请求。 [原生 MCP 找回步骤](mcp.md#丢失请求-id-后找回委派)
+
 ## HarnessMesh 自己开的会话
 
 daemon 在这些时候更新会话的工作线：
@@ -56,12 +58,12 @@ daemon 在这些时候更新会话的工作线：
 
 | 钩子 | 记成 |
 |---|---|
-| `UserPromptSubmit` | 进行中，标题是你这一轮说的第一行 |
-| `Stop` | 完成，进展是最后一条回答的头几句；还有后台任务在跑时记成进行中 |
-| `StopFailure` | 卡住，进展是错误类型和详情（例如 `rate_limit: 429`） |
+| `UserPromptSubmit` | 进行中 |
+| `Stop` | 完成；还有后台任务在跑时记成进行中 |
+| `StopFailure` | 卡住 |
 | `Notification`（等授权、等回答） | 等你 |
 
-`hmesh report --from claude-code` 从 stdin 读 Claude Code 交给钩子的事件，只用事件里自带的字段（`cwd`、`prompt`、`last_assistant_message`、`error`），不读对话记录文件。工作线按 Claude Code 启动时所在的目录归（钩子环境里的 `CLAUDE_PROJECT_DIR`，没有时用事件的 `cwd`），所以 agent 进了子目录也还是同一行。它从不往 stdout 写东西（`UserPromptSubmit` 的 stdout 会被加进对话），出了错只写 stderr，并且总是退出 0，最多 4 秒。`|| true` 是再保一层：机器上的 `hmesh` 太旧、不认识 `report` 时，也不会挡住你的提问（Claude Code 把退出码 2 当作拒绝这次提问）。
+`hmesh report --from claude-code` 从 stdin 读取钩子事件。默认记录状态和工作线元数据。要在本机保留所选钩子的提示词、答复摘要或错误详情，可以在对应命令加上 `--include-content`，例如 `hmesh report --from claude-code --include-content`。工作线按 Claude Code 启动目录归组，优先使用 `CLAUDE_PROJECT_DIR`，再使用事件的 `cwd`。命令只在出错时写 stderr，总是退出 0，最多 4 秒。保留模板里的 `|| true` 可以兼容没有 `report` 的旧版 CLI。
 
 ### Codex：notify
 
@@ -71,7 +73,7 @@ daemon 在这些时候更新会话的工作线：
 notify = ["hmesh", "report", "--from", "codex"]
 ```
 
-Codex 在每轮结束后调用它，把事件 JSON 作为最后一个参数传进来。记成「完成」，标题是这一轮你说的话，进展是最后一条回答的头几句。Codex 只有 `agent-turn-complete` 这一种通知，所以 Codex 的工作线没有「进行中」和「卡住」。已经配了别的 `notify` 程序时，Codex 只能配一个：写一个小脚本依次调用两个。
+Codex 的每轮结束通知记录为「完成」。如果本机 owner 要保留提示词和答复摘要，在配置数组末尾加 `"--include-content"`。这两类钩子默认没有可用的 token 和缓存数据时，面板以未上报处理。已有的钩子配置继续执行，内容采集从升级后的下一次上报按参数决定。跨机分享由本章下方的授权另行控制。
 
 ### 任意 MCP 客户端：`mesh_report`
 
@@ -86,6 +88,8 @@ Codex 在每轮结束后调用它，把事件 JSON 作为最后一个参数传�
 
 客户端名取自 MCP `initialize` 里的 `clientInfo.name`（`codex-mcp-client` 记作 `codex`，和 notify 一致），agent 自己不能改；工作目录是 MCP 服务器启动时所在的目录。所以同一个目录里，Claude Code 的钩子和它调的 `mesh_report` 落在同一条工作线上。
 
+通过原生配置档认证的 MCP 上报按稳定的配置档 ID 单独归组，显示 owner 配置的 Agent 名和客户端类型。它的工作线不与同目录的其他配置档合并。
+
 钩子是主路：每轮都会记，不靠 agent 记得去调。`mesh_report` 适合 agent 想主动说一句的时候，例如做到一半发现缺权限。
 
 ### 手动
@@ -98,14 +102,23 @@ hmesh report --state blocked --summary "staging 数据库连不上，等运维�
 
 ## 配对的电脑
 
-配对即可见，和 agent 列表一样：配对的电脑能读到这台电脑的工作线（隐藏的会话除外），这台电脑也能读到它们的。每台电脑只替自己说话：别的电脑交来的线里，不是它自己的一概不收。
+执行电脑按当前授权返回工作线。配对端可以查看自己发起的会话进展和 owner 明确共享的会话。只有列出权限时显示会话状态，具备阅读权限时同时显示对话摘要。隐藏会话从进展中移除。每台电脑只汇报本机的执行和上报记录。 [会话共享](mcp.md#共享已有会话)
+
+独立上报默认只在本机显示。用固定键方便重复上报，例如 `hmesh --json report --thread deploy-api --state working --summary '已开始部署检查'`。执行端 owner 从返回值读取 `thread_id`，把下面的授权合并到原策略后用 `hmesh policy --file` 应用。只共享状态时可以省略 `content`。
+
+```toml
+[[report_shares]]
+peer = "0207a87a-32ba-41a8-a1ce-d2fbd5274b97"
+thread = "report:deploy-api"
+content = true
+```
 
 读每台电脑最多等 3 秒，读不到不影响本机的结果。一台电脑最多交出约 384 KiB 的工作线，一页进展最多约 768 KiB，由各台电脑平分；放不下时先省已关闭的会话，再省最久没更新的，页面写明少列了几条。这样线再多，也不会超过一次读取的上限（1 MiB）。读不到的电脑只在页面上标出来：
 
 | 标记 | 意思 |
 |---|---|
 | 连不上 | 这次没读到（关机、断网、超时） |
-| 版本太旧 | 对方的 HarnessMesh 还没有进展功能 |
+| 需要升级 | 对方的 HarnessMesh 还不支持按权限共享进展 |
 | 只能往外连 | 对方是只装 MCP 的电脑，不接受连入，读不到它的进展 |
 
 ## 内容和安全
@@ -120,4 +133,3 @@ hmesh report --state blocked --summary "staging 数据库连不上，等运维�
 
 - 同一个目录里同时开两个 Claude Code（或两个 Codex）对话，会合成一条工作线，显示最后说话的那个。需要分开时，手动上报加 `--thread`。
 - daemon 没在运行时的上报会丢掉。
-- 这一版没法按电脑单独设置谁能看进展：配对即可见。

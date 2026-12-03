@@ -86,18 +86,21 @@ fn summary(answer: &str) -> String {
 /// The work is filed under `project_dir` (Claude Code's `CLAUDE_PROJECT_DIR`)
 /// when given: the folder Claude Code was started in, where its MCP servers
 /// run too, even after the agent changed into a subfolder.
-pub fn from_claude_code(event: &Value, project_dir: Option<&str>) -> Option<ProgressReport> {
+fn from_claude_code(
+    event: &Value,
+    project_dir: Option<&str>,
+    include_content: bool,
+) -> Option<ProgressReport> {
     let cwd = project_dir
         .filter(|dir| !dir.trim().is_empty())
         .or(event["cwd"].as_str());
     let report = |state| base("claude-code", "Claude Code", cwd, state);
-    let last = event["last_assistant_message"].as_str().unwrap_or("");
     match event["hook_event_name"].as_str()? {
         "UserPromptSubmit" => {
             let mut report = report(ProgressState::Working);
             // What a person or program asked; a turn the agent gave itself
             // (a wake-up, a task notice) only starts work.
-            if matches!(event["source"].as_str(), None | Some("user" | "sdk")) {
+            if include_content && matches!(event["source"].as_str(), None | Some("user" | "sdk")) {
                 report.prompt = event["prompt"].as_str().map(str::to_owned);
             }
             Some(report)
@@ -112,16 +115,20 @@ pub fn from_claude_code(event: &Value, project_dir: Option<&str>) -> Option<Prog
             } else {
                 ProgressState::Done
             });
-            report.summary = summary(last);
+            if include_content {
+                report.summary = summary(event["last_assistant_message"].as_str().unwrap_or(""));
+            }
             Some(report)
         }
         "StopFailure" => {
             let mut report = report(ProgressState::Blocked);
-            let error = event["error"].as_str().unwrap_or("error");
-            report.summary = match event["error_details"].as_str().map(str::trim) {
-                Some(details) if !details.is_empty() => format!("{error}: {details}"),
-                _ => error.to_owned(),
-            };
+            if include_content {
+                let error = event["error"].as_str().unwrap_or("error");
+                report.summary = match event["error_details"].as_str().map(str::trim) {
+                    Some(details) if !details.is_empty() => format!("{error}: {details}"),
+                    _ => error.to_owned(),
+                };
+            }
             Some(report)
         }
         // A permission or a question waits for the person.
@@ -132,7 +139,9 @@ pub fn from_claude_code(event: &Value, project_dir: Option<&str>) -> Option<Prog
             ) =>
         {
             let mut report = report(ProgressState::Waiting);
-            report.summary = event["message"].as_str().unwrap_or("").to_owned();
+            if include_content {
+                report.summary = event["message"].as_str().unwrap_or("").to_owned();
+            }
             Some(report)
         }
         _ => None,
@@ -140,22 +149,24 @@ pub fn from_claude_code(event: &Value, project_dir: Option<&str>) -> Option<Prog
 }
 
 /// What a Codex `notify` event says: a finished turn.
-pub fn from_codex(event: &Value) -> Option<ProgressReport> {
+fn from_codex(event: &Value, include_content: bool) -> Option<ProgressReport> {
     if event["type"] != "agent-turn-complete" {
         return None;
     }
     let mut report = base("codex", "Codex", event["cwd"].as_str(), ProgressState::Done);
-    report.summary = summary(event["last-assistant-message"].as_str().unwrap_or(""));
-    report.prompt = event["input-messages"]
-        .as_array()
-        .and_then(|messages| {
-            messages
-                .iter()
-                .rev()
-                .filter_map(Value::as_str)
-                .find(|m| !m.trim().is_empty())
-        })
-        .map(str::to_owned);
+    if include_content {
+        report.summary = summary(event["last-assistant-message"].as_str().unwrap_or(""));
+        report.prompt = event["input-messages"]
+            .as_array()
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .filter_map(Value::as_str)
+                    .find(|m| !m.trim().is_empty())
+            })
+            .map(str::to_owned);
+    }
     Some(report)
 }
 
@@ -190,7 +201,7 @@ async fn read_stdin() -> Result<Value> {
 }
 
 /// Report what a hook event says. Never fails: problems go to stderr.
-pub async fn hook(dir: &Path, from: Hook, payload: Option<&str>) {
+pub async fn hook(dir: &Path, from: Hook, payload: Option<&str>, include_content: bool) {
     if current_session().is_some() {
         return;
     }
@@ -204,10 +215,12 @@ pub async fn hook(dir: &Path, from: Hook, payload: Option<&str>) {
             })?,
         };
         let report = match from {
-            Hook::ClaudeCode => {
-                from_claude_code(&event, std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref())
-            }
-            Hook::Codex => from_codex(&event),
+            Hook::ClaudeCode => from_claude_code(
+                &event,
+                std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref(),
+                include_content,
+            ),
+            Hook::Codex => from_codex(&event, include_content),
         };
         if let Some(report) = report {
             send(dir, &report).await?;
@@ -251,15 +264,15 @@ mod tests {
     use serde_json::json;
 
     fn from_claude_code_test(event: &Value) -> Option<ProgressReport> {
-        from_claude_code(event, None)
+        from_claude_code(event, None, true)
     }
 
     #[test]
     fn the_folder_claude_code_started_in_files_the_work() {
         let event = json!({"hook_event_name":"Stop","cwd":"/nowhere/shop/src/deep"});
-        let filed = from_claude_code(&event, Some("/nowhere/shop")).unwrap();
+        let filed = from_claude_code(&event, Some("/nowhere/shop"), false).unwrap();
         assert_eq!(filed.folder.as_deref(), Some("/nowhere/shop"));
-        let fallback = from_claude_code(&event, Some(" ")).unwrap();
+        let fallback = from_claude_code(&event, Some(" "), false).unwrap();
         assert_eq!(fallback.folder.as_deref(), Some("/nowhere/shop/src/deep"));
     }
 
@@ -334,17 +347,24 @@ mod tests {
 
     #[test]
     fn a_codex_notification_is_a_finished_turn() {
-        let report = from_codex(&json!({
+        let event = json!({
             "type":"agent-turn-complete","thread-id":"t","turn-id":"1","cwd":"/nowhere/api",
             "input-messages":["first ask","rename the handler"],
             "last-assistant-message":"Renamed `handle` to `serve`."
-        }))
-        .unwrap();
+        });
+        let private = from_codex(&event, false).unwrap();
+        assert_eq!(private.state, ProgressState::Done);
+        assert_eq!(private.prompt, None);
+        assert!(private.summary.is_empty());
+        let report = from_codex(&event, true).unwrap();
         assert_eq!(report.state, ProgressState::Done);
         assert_eq!(report.client.as_deref(), Some("codex"));
         assert_eq!(report.prompt.as_deref(), Some("rename the handler"));
         assert_eq!(report.summary, "Renamed handle to serve.");
-        assert_eq!(from_codex(&json!({"type":"approval-requested"})), None);
+        assert_eq!(
+            from_codex(&json!({"type":"approval-requested"}), false),
+            None
+        );
     }
 
     #[test]

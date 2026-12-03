@@ -12,6 +12,157 @@ let onboardDetected=[],onboardOffers=[],onboardDetectionError=false,onboardVerif
 let onboardBody=null,onboardRegistered=null,onboardId=null;
 let onboardProjectRead=0,onboardProjectId='';
 
+const inventoryDialog=$('#agent-inventory-dialog');
+let inventoryPoll;
+let inventoryGeneration=0;
+let inventoryMcpBusy=false;
+let nativeProfilesGeneration=0;
+const nativeScopeLabels={denied:'禁止委派',local:'仅本机',cross_computer:'允许跨电脑'};
+const mcpStatus={not_configured:'未接入',configured:'指向本节点 · 加载状态待核对',other_node:'指向其他节点',disabled:'已停用',unresolved:'配置待核对',manual:'手动接入'};
+const acpStatus={not_installed:'未找到',initialize_passed:'握手通过',protocol_unsupported:'协议版本不兼容',probe_failed:'握手失败',product_missing:'缺少产品命令'};
+const inventoryStatus={not_registered:'未登记',needs_project:'请选择目录',needs_binding:'请选择已有 Agent',local:'已登记 · 仅本机',shared:'已共享',disabled:'已停用',retired:'已退役',registration_failed:'登记失败'};
+
+function nativeProfileCard(profile){
+ const card=el('article','entity-card'),heading=el('div','entity-top');
+ heading.append(productIcon(profile.harness),el('h4','entity-name',profile.label));
+ card.append(heading,meta([
+  ['MCP 登记',profile.registered_at?'已连接登记':'待首次连接'],
+  ['上次连接',profile.last_connected_at?fullTime(profile.last_connected_at):'未连接']
+ ]));
+ const id=el('code','mono native-profile-id',profile.profile_id);
+ id.setAttribute('aria-label','配置档 ID');card.append(id);
+ const fields=el('div','native-profile-fields'),scopeLabel=el('label','form-label','委派范围'),scope=el('select');
+ scope.setAttribute('aria-label','委派范围');
+ for(const [value,label]of Object.entries(nativeScopeLabels))option(scope,value,label);
+ scopeLabel.append(scope);
+ const discoverLabel=el('label','native-profile-discovery'),discover=el('input');
+ discover.type='checkbox';discoverLabel.append(discover,el('span','','向已开启双向发现的配对电脑显示名片'));
+ const status=el('p','form-note');status.setAttribute('role','status');
+ let saved=profile,saving=false;
+ const save=button('保存授权','button secondary',async()=>{
+  saving=true;sync();status.textContent='正在保存授权…';
+  try{
+   saved=unwrap(await api(`/native/profiles/${saved.profile_id}`,{method:'POST',body:JSON.stringify({scope:scope.value,discoverable:discover.checked})}));
+   scope.value=saved.scope;discover.checked=saved.discoverable;status.textContent='已保存授权。';
+  }catch(error){status.textContent=problem(error);}
+  finally{saving=false;sync();}
+ });
+ save.type='button';
+ function sync(){
+  scope.disabled=discover.disabled=saving||!canWrite();
+  save.disabled=scope.disabled||(scope.value===saved.scope&&discover.checked===saved.discoverable);
+ }
+ scope.value=saved.scope;discover.checked=saved.discoverable;
+ scope.addEventListener('change',sync);discover.addEventListener('change',sync);sync();
+ fields.append(scopeLabel,discoverLabel,save,status);card.append(fields);
+ return card;
+}
+
+async function readNativeProfiles(){
+ const section=$('#native-profiles'),refresh=$('#refresh-native-profiles'),status=$('#native-profiles-status');
+ section.hidden=!state.runtime?.daemon?.api_features?.includes('native-delegation-v1');
+ if(section.hidden)return;
+ const generation=++nativeProfilesGeneration;
+ refresh.disabled=true;status.textContent='正在读取连接记录…';
+ const current=()=>inventoryDialog.open&&generation===nativeProfilesGeneration;
+ try{
+  const profiles=unwrap(await api('/native/profiles'));
+  if(!current())return;
+  $('#native-profile-list').replaceChildren(...profiles.map(nativeProfileCard));
+  status.textContent=profiles.length?'':'尚无配置档。安装 MCP 后，请重新载入原生客户端。';
+ }catch(error){if(current())status.textContent=problem(error);}
+ finally{if(current())refresh.disabled=false;}
+}
+
+function renderAgentInventory(inventory){
+ const list=$('#agent-inventory-list');
+ const rows=inventory.entries.map(agent=>{
+  const card=el('article','entity-card'),heading=el('div','entity-top');
+  heading.append(productIcon(agent.harness),el('h3','entity-name',onboardKinds[agent.harness]?.[0]||agent.harness));
+  card.append(heading,meta([
+   ['产品',agent.product_path?'已找到':'未找到'],['MCP',mcpStatus[agent.mcp]],
+   [agent.separate_adapter?'ACP 适配器':'ACP 入口',acpStatus[agent.acp]],['ACP 版本',agent.acp_version],
+   ['登记',inventoryStatus[agent.registration]],['项目',agent.project_id],['登录',agent.login],['运行验证',agent.managed_run]
+  ]));
+  if(agent.acp==='initialize_passed'){
+   const value=flag=>flag===true?'已确认':flag===false?'未声明':'待验证';
+   card.append(meta([['新建会话',value(agent.capabilities.new_session)],['历史目录',value(agent.capabilities.list_sessions)],['续接会话',value(agent.capabilities.resume_session)],['取消',value(agent.capabilities.cancel)],['用量',value(agent.capabilities.usage)]]));
+  }
+  if(agent.mcp_config)card.append(el('p','mono form-note',agent.mcp_config));
+  const nativeInstall=state.runtime?.daemon?.api_features?.includes('native-mcp-install-v1');
+  if(nativeInstall&&agent.product_path&&agent.mcp==='not_configured'&&['pi','dsh','opencode'].includes(agent.harness)&&canWrite()){
+   card.append(button('预览 MCP 接入','button secondary',()=>connectInventoryMcp(agent.harness)));
+  }
+  if(agent.acp==='not_installed'&&agentCatalog.some(entry=>entry.kind===agent.harness&&entry.installable)&&canWrite()){
+   card.append(button('设置 ACP','button secondary',()=>{inventoryDialog.close();openOnboarding(agent.harness);}));
+  }
+  if(agent.registration==='needs_binding'&&canWrite()){
+   const local=[...data('agents'),...data('retired')].filter(card=>card.harness===agent.harness);
+   if(local.length){
+    const label=el('label','form-label','关联已有 Agent'),select=el('select');
+    option(select,'','请选择 Agent');for(const card of local)option(select,card.agent_id,card.name);label.append(select);
+    const bind=button('关联','button secondary',async()=>{
+     if(!select.value)return;
+     bind.disabled=true;
+     try{await api(`/agent-inventory/${agent.profile_id}/bind`,{method:'POST',body:JSON.stringify({agent_id:select.value})}).then(unwrap);await readAgentInventory();}
+     catch(error){$('#agent-inventory-status').textContent=problem(error);bind.disabled=false;}
+    });
+    bind.disabled=true;select.addEventListener('change',()=>{bind.disabled=!select.value;});card.append(label,bind);
+   }
+  }
+  return card;
+ });
+ list.replaceChildren(...rows);
+ $('#agent-inventory-status').textContent=inventory.scanning?'正在扫描本机配置和 ACP 入口…':inventory.scanned_at?`上次扫描 ${fullTime(inventory.scanned_at)}`:'等待首次扫描';
+ $('#scan-agents').disabled=inventory.scanning||!canWrite();
+ const input=$('#agent-inventory-project');
+ if(!input.value)input.value=inventory.default_project||'';
+}
+
+async function connectInventoryMcp(harness){
+ if(inventoryMcpBusy)return;
+ inventoryMcpBusy=true;
+ const status=$('#agent-inventory-install-status'),route=`/agent-inventory/mcp/${harness}`;
+ status.hidden=false;status.textContent='正在检查原生客户端配置…';
+ try{
+  const preview=unwrap(await api(route));
+  if(!preview.confirm){status.textContent=mcpStatus[preview.state];readAgentInventory();return;}
+  const detail=el('div');
+  const boundary=preview.args.includes('--profile')
+   ?'这个 MCP 入口使用独立配置档，委派权限默认关闭。保存后重新载入原生客户端，再为该配置档选择委派范围。'
+   :'当前 Daemon 安装的 MCP 入口使用本机 owner 权限。保存后在原生客户端重新载入。';
+  detail.append(meta([['客户端',onboardKinds[harness]?.[0]||harness],['配置文件',preview.config],['启动程序',preview.executable],['启动参数',preview.args.join(' ')]]),el('p','',boundary));
+  if(!await confirmAction('写入 HarnessMesh MCP 配置？',detail)){status.textContent='接入预览已关闭';return;}
+  const saved=unwrap(await api(route,{method:'POST',body:JSON.stringify({confirm:preview.confirm})}));
+  status.textContent=saved.installed?'配置已保存。请在原生客户端重新载入，确认 HarnessMesh 已连接。':mcpStatus[saved.state];
+  await Promise.all([readAgentInventory(),readNativeProfiles()]);
+ }catch(error){status.textContent=problem(error);}
+ finally{inventoryMcpBusy=false;}
+}
+
+async function readAgentInventory(){
+ const generation=++inventoryGeneration;
+ clearTimeout(inventoryPoll);
+ try{
+  const inventory=unwrap(await api('/agent-inventory'));
+  if(!inventoryDialog.open||generation!==inventoryGeneration)return;
+  renderAgentInventory(inventory);
+  if(inventory.scanning)inventoryPoll=setTimeout(readAgentInventory,1200);
+ }catch(error){if(inventoryDialog.open&&generation===inventoryGeneration)$('#agent-inventory-status').textContent=problem(error);}
+}
+
+$('#open-agent-inventory').addEventListener('click',()=>{$('#agent-inventory-install-status').hidden=true;inventoryDialog.showModal();readAgentInventory();readNativeProfiles();});
+$('#refresh-native-profiles').addEventListener('click',readNativeProfiles);
+inventoryDialog.addEventListener('close',()=>{inventoryGeneration++;nativeProfilesGeneration++;clearTimeout(inventoryPoll);refresh();});
+$('#scan-agents').addEventListener('click',async()=>{
+ const scan=$('#scan-agents');scan.disabled=true;
+ try{
+  const project=$('#agent-inventory-project').value.trim();
+  await api('/agent-inventory',{method:'POST',body:JSON.stringify(project?{project}:{})}).then(unwrap);
+  await readAgentInventory();
+ }catch(error){$('#agent-inventory-status').textContent=problem(error);scan.disabled=false;}
+});
+
 function onboardValue(id){return onboard(id).value.trim();}
 function onboardList(id){return onboardValue(id).split(',').map(s=>s.trim()).filter(Boolean);}
 function onboardMessage(text='',error=false){
@@ -176,11 +327,15 @@ async function loadOnboardProjects(){
   if(read===onboardProjectRead)renderOnboard();
  }
 }
-function openOnboarding(){
+function openOnboarding(preferred){
  if(!canWrite())return toast('当前面板只读，请查看运行能力与升级步骤。');
  if(onboardBusy||onboardDialog.open)return;
  initOnboardChoices();
  if(onboardStep==='done')resetOnboard();
+ if(onboardStep==='agent'&&typeof preferred==='string'&&Object.hasOwn(onboardKinds,preferred)){
+  onboard('harness').querySelector(`input[value="${preferred}"]`).checked=true;
+  onboardHarness=preferred;
+ }
  if(onboardStep!=='review')updateOnboardPeers();
  const local=data('node',{}).node?.display_name;
  onboard('local').textContent=local?`执行电脑 · ${local}（本机）`:'执行电脑 · 本机';
@@ -278,11 +433,11 @@ function renderOnboardPreview(preview,body){
  if(project.git_executable)summary.push(['Git 路径',project.git_executable]);
  if(project.artifact_paths.length)summary.push(['工件',project.artifact_paths.join(' · ')]);
  if(adapter.env_allowlist.length)summary.push(['环境变量名',adapter.env_allowlist.join(' · ')]);
- summary.push(['远端授权',peer?`${peer} · 仅预览，远端提交需审批`:'仅本机配置']);
+ summary.push(['远端授权',peer?`${peer} · 登记后在「配对节点」设置权限`:'仅本机配置']);
  onboard('summary').replaceChildren(meta(summary));
  onboard('grant').hidden=!peer;
  onboard('grant').open=false;
- onboard('policy').textContent=peer?preview.policy_preview:'';
+ onboard('policy').textContent=peer?(preview.agent_access_command||preview.policy_preview):'';
 }
 function onboardError(error){
  const hints={

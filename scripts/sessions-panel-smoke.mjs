@@ -46,8 +46,9 @@ async function openSession(page,group,agentName,message){
  await chooseAgent(page,agentName,group);
  await page.locator('#conversation-empty').waitFor();
  await page.locator('#hero-target').filter({hasText:agentName}).waitFor();
- await page.locator('#hero-input').fill(message);
- await page.locator('#hero-send').click();
+ const composer=page.locator('#hero-input');
+ await composer.fill(message);
+ await composer.press('Enter');
  await page.locator('#conversation').waitFor();
 }
 // A model service on loopback that lists two models and records what it receives.
@@ -65,15 +66,16 @@ const stream=page=>page.locator('#conversation-stream');
 const settle=page=>page.waitForTimeout(400);
 try{
  const a=await node('mac-a'),b=await node('mac-b');
- const local=register(a,'helper'),remote=register(b,'worker');register(a,'coder','opencode');register(b,'pico','pi');
+ const local=register(a,'helper'),remote=register(b,'worker');register(a,'coder','opencode');const pico=register(b,'pico','pi');
  register(a,'deepseek','dsh');
- register(a,'kimi-local','kimi');register(a,'minimax-local','minimax');register(b,'minimax-peer','minimax');
+ register(a,'kimi-local','kimi');register(a,'minimax-local','minimax');const minimax=register(b,'minimax-peer','minimax');
  // Fixture agents answering ACP auth/status the way claude-agent-acp does.
  register(a,'claude','claude-code',['--auth-status','subscription']);register(a,'stranger','claude-code',['--auth-status','none']);
  const models=await modelService();
  assert(remote.probe.protocol_probe==='acp_initialize_passed','fixture did not pass the ACP initialize check');
  const pairing=a.mesh.call(['pair','request','--peer',b.card.endpoint,'--expect-fingerprint',b.card.fingerprint]);
  b.mesh.call(['pair','approve',pairing.request_id,'--expect-fingerprint',a.card.fingerprint]);a.mesh.call(['pair','approve',pairing.request_id,'--expect-fingerprint',b.card.fingerprint]);
+ for(const entry of [remote,pico,minimax])b.mesh.call(['peers','agent-access',a.card.node_id,'--agent',entry.agent_id,'--project',entry.project_ids[0],'use']);
  const ready=await panel(a);
  browser=await chromium.launch({headless:true,...(process.env.HMESH_CHROME?{executablePath:process.env.HMESH_CHROME}:{})});const page=await browser.newPage({viewport:{width:1440,height:960}});
  const problems=[];page.on('pageerror',e=>problems.push(e.message));page.on('console',m=>{if(m.type()==='error')problems.push(m.text());});
@@ -156,8 +158,8 @@ try{
  assert(sent.some(r=>r.path.endsWith('/config')&&r.body.value==='fixture-large'),'model picker did not set the Pi session model');
  assert(!sent.some(r=>r.path.endsWith('/prompt')||r.path.endsWith('/command')),'model selection sent a prompt');
  await input.fill('/comp');await row('compact').waitFor();
- await input.press('ArrowDown');await input.press('Tab');
- assert(await input.inputValue()==='/compact ','Tab did not complete the native command');
+ await input.press('ArrowDown');await input.press('Enter');
+ assert(await input.inputValue()==='/compact ','Enter did not complete the selected slash command');
  await input.press('End');await input.pressSequentially('keep tests');
  await input.press('Control+Enter');
  await stream(page).getByText('Fixture compacted: keep tests',{exact:true}).waitFor();
@@ -213,8 +215,28 @@ try{
  assert(await page.locator('#permission-dock .permission').count()===0,'answered request still docked');
  stage='follow-up turn';
  await readyToSend(page);
- await page.locator('#composer-input').fill('fixture:echo from the panel');
- await page.locator('#composer-send').click();
+ const draft='只属于当前远端会话的草稿';
+ await input.fill(draft);
+ const piTitle=await page.evaluate(id=>sessionTitle(allSessions().find(s=>s.session_id===id)),pendingId);
+ await page.locator('.session-row').getByText(piTitle,{exact:true}).click();
+ assert(await input.inputValue()==='','another session inherited the unsent draft');
+ await page.locator('.session-row').getByText('fixture:permission',{exact:true}).click();
+ assert(await input.inputValue()===draft,'the original session did not restore its draft');
+ await readyToSend(page);
+ await input.press('End');
+ await input.press('Shift+Enter');
+ assert(await input.inputValue()===draft+'\n','Shift+Enter did not insert a line break');
+ await input.fill('fixture:echo from the panel');
+ const beforeComposition=sent.length;
+ await input.evaluate(box=>{
+   box.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+   box.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+   box.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}));
+   box.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ });
+ assert(sent.length===beforeComposition&&await input.inputValue()==='fixture:echo from the panel','candidate confirmation sent or cleared the draft');
+ await page.waitForFunction(()=>performance.now()>composerComposition.get(document.querySelector('#composer-input')));
+ await input.press('Enter');
  await stream(page).getByText('Echo #2: from the panel').waitFor({timeout:30000});
  await page.locator('#conversation-meta').getByText('第 2 轮').waitFor();
  // A finished turn's work folds into one line that opens to show its steps.
@@ -262,6 +284,10 @@ try{
  await page.locator('.session-row').filter({hasText:'fixture:permission'}).first().click();
  await readyToSend(page);
  await page.locator('#composer-input').fill('fixture:wait');await page.locator('#composer-send').click();
+ await page.getByRole('button',{name:'停止本轮'}).waitFor();
+ await input.fill('等本轮结束再发');
+ await input.press('Enter');
+ assert(await input.inputValue()==='等本轮结束再发'&&await page.getByRole('button',{name:'停止本轮'}).isVisible(),'Enter stopped a running turn or discarded its next draft');
  await page.getByRole('button',{name:'停止本轮'}).click();
  await stream(page).getByText('本轮已停止').waitFor({timeout:30000});
  await page.getByRole('button',{name:'关闭会话'}).click();await page.getByRole('button',{name:'确认',exact:true}).click();

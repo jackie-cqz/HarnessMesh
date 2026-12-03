@@ -56,12 +56,20 @@ async fn handshake_tool_list_notifications_and_errors_follow_mcp_boundaries() {
         names,
         [
             "mesh_list_agents",
+            "mesh_list_sessions",
             "mesh_send",
             "mesh_wait",
             "mesh_get_session",
             "mesh_cancel",
             "mesh_close",
-            "mesh_report"
+            "mesh_report",
+            "mesh_list_test_recipes",
+            "mesh_preflight_task",
+            "mesh_submit_task",
+            "mesh_list_requests",
+            "mesh_get_request",
+            "mesh_get_artifacts",
+            "mesh_verify_task"
         ]
     );
     assert!(
@@ -188,9 +196,50 @@ fn tools_reject_arbitrary_execution_options_invalid_ids_and_unbounded_requests()
     assert!(parse_call("mesh_send", args.clone()).is_err());
     args["message"] = json!("   ");
     assert!(parse_call("mesh_send", args).is_err());
-    // Task-era tool names are gone.
+    let default =
+        json!({"agent":"windows/pi-backend","message":"hello","expected_default_project":"demo"});
+    assert!(parse_call("mesh_send", default.clone()).is_ok());
+    let mut explicit = default.clone();
+    explicit["project"] = json!("demo");
+    assert!(parse_call("mesh_send", explicit).is_err());
+    let mut continuation = default;
+    continuation.as_object_mut().unwrap().remove("agent");
+    continuation["session_id"] = json!(Uuid::new_v4());
+    assert!(parse_call("mesh_send", continuation).is_err());
+    // The structured task tools do not expose the old generic task API.
     assert!(parse_call("mesh_get_task", json!({"task_id":Uuid::new_v4()})).is_err());
     assert!(parse_call("mesh_submit_task", json!({})).is_err());
+    let id = Uuid::new_v4();
+    let mut task = json!({"request_id":id,"node_id":Uuid::new_v4(),"agent_id":Uuid::new_v4(),"project":"mcp-demo","goal":"Run the fixture","git_version":{"mode":"pinned","commit":"a".repeat(40)}});
+    let ToolCall::SubmitTask(request) = parse_call("mesh_submit_task", task.clone()).unwrap()
+    else {
+        panic!("expected a task submission");
+    };
+    assert_eq!(request.request_id, id);
+    assert_eq!(request.task.task_id, id);
+    assert!(parse_call("mesh_get_request", json!({"request_id":id})).is_ok());
+    assert!(parse_call("mesh_list_requests", json!({"kind":"session","limit":1})).is_ok());
+    assert!(parse_call("mesh_list_requests", json!({"limit":51})).is_err());
+    assert!(
+        parse_call(
+            "mesh_list_requests",
+            json!({"cursor":"0.task.bad&limit=500"})
+        )
+        .is_err()
+    );
+    assert!(
+        parse_call(
+            "mesh_get_artifacts",
+            json!({"request_id":id,"artifact_id":"../out"})
+        )
+        .is_err()
+    );
+    assert!(parse_call("mesh_get_artifacts", json!({"request_id":id,"offset":4})).is_err());
+    task["cwd"] = json!("/override");
+    assert!(parse_call("mesh_preflight_task", task.clone()).is_err());
+    task.as_object_mut().unwrap().remove("cwd");
+    task["expected_artifacts"] = json!(["../outside.json"]);
+    assert!(parse_call("mesh_preflight_task", task).is_err());
 }
 
 fn card(node: Uuid, name: &str) -> AgentCard {
@@ -203,6 +252,7 @@ fn card(node: Uuid, name: &str) -> AgentCard {
 fn node(name: &str, local: bool, agents: &[&str]) -> MeshNode {
     let node_id = Uuid::new_v4();
     MeshNode {
+        native_cards: vec![],
         node_id,
         name: name.into(),
         local,
@@ -211,6 +261,7 @@ fn node(name: &str, local: bool, agents: &[&str]) -> MeshNode {
         error: None,
         agents: agents.iter().map(|a| card(node_id, a)).collect(),
         projects: vec![],
+        scoped_projects: false,
         agent_kinds: vec![],
     }
 }
@@ -277,6 +328,7 @@ fn agent_references_resolve_by_node_and_name_id_or_unique_name() {
     let unknown = resolve(&nodes, "linux/pi").unwrap_err().message;
     assert!(unknown.contains("known agents"));
     nodes.push(MeshNode {
+        native_cards: vec![],
         reachable: false,
         error: Some("timeout".into()),
         ..node("linux", false, &[])

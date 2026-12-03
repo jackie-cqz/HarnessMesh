@@ -46,7 +46,9 @@ pub struct AcpConnection {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     child: tokio::sync::Mutex<Child>,
+    pid: u32,
     tree: Mutex<Option<ProcessTree>>,
+    shutdown_proven: AtomicBool,
     /// The agent's `initialize` result.
     pub initialize: Value,
 }
@@ -59,7 +61,17 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 impl AcpConnection {
     /// Spawn the agent, run `initialize`, and start routing its messages.
     pub async fn start(
+        command: Command,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AgentMessage>)> {
+        Self::start_observed(command, |_| Ok(()), std::future::pending()).await
+    }
+
+    /// Report a spawned process before ACP traffic, and clear the observation
+    /// if failed initialization leaves a confirmed stopped process tree.
+    pub async fn start_observed(
         mut command: Command,
+        observe: impl Fn(Option<u32>) -> Result<()>,
+        stopped: impl std::future::Future<Output = ()>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AgentMessage>)> {
         command
             .stdin(Stdio::piped())
@@ -70,7 +82,18 @@ impl AcpConnection {
         let mut child = command
             .spawn()
             .map_err(|e| failure(format!("the agent failed to start: {e}")))?;
-        let tree = ProcessTree::attach(&child).ok();
+        let pid = child
+            .id()
+            .ok_or_else(|| failure("the agent has no process ID"))?;
+        let mut tree = ProcessTree::attach(&child).ok();
+        if let Err(error) = observe(Some(pid)) {
+            if let Some(tree) = &mut tree
+                && super::stop_tree(tree, &mut child).await
+            {
+                let _ = observe(None);
+            }
+            return Err(error);
+        }
         let mut stdin = child
             .stdin
             .take()
@@ -157,23 +180,31 @@ impl AcpConnection {
             next_id: AtomicU64::new(1),
             alive,
             child: tokio::sync::Mutex::new(child),
+            pid,
             tree: Mutex::new(tree),
+            shutdown_proven: AtomicBool::new(false),
             initialize: Value::Null,
         };
         let id = connection.next_id.fetch_add(1, Ordering::SeqCst);
-        let result = connection
-            .call(id, acp::initialize_request(id), SETUP_TIMEOUT)
-            .await;
+        let result = tokio::select! {
+            biased;
+            () = stopped => Err(failure("agent initialization was cancelled")),
+            value = connection.call(id, acp::initialize_request(id), SETUP_TIMEOUT) => value,
+        };
         let initialize = match result {
             Ok(value) => value,
             Err(error) => {
-                connection.shutdown().await;
+                if connection.shutdown_confirmed().await {
+                    let _ = observe(None);
+                }
                 return Err(error);
             }
         };
         if initialize.get("protocolVersion").and_then(Value::as_u64) != Some(acp::PROTOCOL_VERSION)
         {
-            connection.shutdown().await;
+            if connection.shutdown_confirmed().await {
+                let _ = observe(None);
+            }
             return Err(MeshError::new(
                 ErrorCode::AdapterNotSupported,
                 "the agent does not speak ACP protocol version 1",
@@ -181,6 +212,18 @@ impl AcpConnection {
         }
         connection.initialize = initialize;
         Ok((Arc::new(connection), receiver))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn refresh_owned_processes(&self) {
+        if let Ok(tree) = self.tree.lock()
+            && let Some(tree) = tree.as_ref()
+        {
+            let _ = tree.refresh();
+        }
     }
     /// Wait until the consumer has handled every message received so far.
     /// Responses overtake the notifications queued before them, so call this
@@ -220,38 +263,39 @@ impl AcpConnection {
             .send(line)
             .map_err(|_| failure("the agent process is not running"))
     }
-    async fn call(&self, id: u64, frame: Value, timeout: Duration) -> Result<Value> {
+    fn queue(
+        &self,
+        id: u64,
+        frame: &Value,
+    ) -> Result<oneshot::Receiver<std::result::Result<Value, String>>> {
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
             .map_err(|_| failure("connection state poisoned"))?
             .insert(id, sender);
-        self.send(&frame)?;
-        let answer = if timeout.is_zero() {
-            receiver
-                .await
-                .map_err(|_| failure("the agent process exited"))
-        } else {
-            match tokio::time::timeout(timeout, receiver).await {
-                Ok(answer) => answer.map_err(|_| failure("the agent process exited")),
-                Err(_) => {
-                    if let Ok(mut pending) = self.pending.lock() {
-                        pending.remove(&id);
-                    }
-                    Err(failure(format!(
-                        "the agent did not answer {} within {} s",
-                        frame["method"].as_str().unwrap_or("a request"),
-                        timeout.as_secs()
-                    )))
-                }
+        if let Err(error) = self.send(frame) {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&id);
             }
-        }?;
-        answer.map_err(|message| {
-            failure(format!(
-                "the agent rejected {}: {message}",
-                frame["method"].as_str().unwrap_or("a request")
-            ))
-        })
+            return Err(error);
+        }
+        Ok(receiver)
+    }
+    async fn call(&self, id: u64, frame: Value, timeout: Duration) -> Result<Value> {
+        let receiver = self.queue(id, &frame)?;
+        let method = frame["method"].as_str().unwrap_or("a request");
+        match tokio::time::timeout(timeout, response(receiver, method)).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&id);
+                }
+                Err(failure(format!(
+                    "the agent did not answer {method} within {} s",
+                    timeout.as_secs()
+                )))
+            }
+        }
     }
     fn id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::SeqCst)
@@ -318,12 +362,22 @@ impl AcpConnection {
             .await?;
         Ok(result.get("configOptions").cloned().unwrap_or(Value::Null))
     }
-    /// Send one prompt and wait for the turn to end (no time limit: turns can
-    /// be long; cancel with `cancel`).
+    /// Send a prompt and wait for the turn to end.
     pub async fn prompt(&self, session: &str, text: &str) -> Result<Value> {
+        self.queue_prompt(session, text)?.await
+    }
+
+    /// Queue the prompt immediately, before returning the future for its response.
+    pub fn queue_prompt(
+        &self,
+        session: &str,
+        text: &str,
+    ) -> Result<impl Future<Output = Result<Value>> + use<>> {
         let id = self.id();
-        self.call(id, acp::prompt_request(id, session, text), Duration::ZERO)
-            .await
+        Ok(response(
+            self.queue(id, &acp::prompt_request(id, session, text))?,
+            "session/prompt",
+        ))
     }
     pub fn cancel(&self, session: &str) -> Result<()> {
         self.send(&acp::cancel_notification(session))
@@ -333,14 +387,41 @@ impl AcpConnection {
     }
     /// Stop the agent and everything it started.
     pub async fn shutdown(&self) {
-        if let Ok(tree) = self.tree.lock()
-            && let Some(tree) = tree.as_ref()
-        {
-            let _ = tree.terminate();
-        }
-        let mut child = self.child.lock().await;
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.shutdown_confirmed().await;
     }
+
+    /// Like shutdown, but report success only after the tracked tree is gone.
+    pub async fn shutdown_confirmed(&self) -> bool {
+        let mut child = self.child.lock().await;
+        if self.shutdown_proven.load(Ordering::SeqCst) {
+            return true;
+        }
+        let mut tree = self.tree.lock().ok().and_then(|mut tree| tree.take());
+        let stopped = if let Some(tree) = &mut tree {
+            super::stop_tree(tree, &mut child).await
+        } else {
+            false
+        };
+        if !stopped {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            if let Ok(mut kept) = self.tree.lock() {
+                *kept = tree;
+            }
+        } else {
+            self.shutdown_proven.store(true, Ordering::SeqCst);
+        }
+        self.alive.store(false, Ordering::SeqCst);
+        stopped
+    }
+}
+
+async fn response(
+    receiver: oneshot::Receiver<std::result::Result<Value, String>>,
+    method: &str,
+) -> Result<Value> {
+    receiver
+        .await
+        .map_err(|_| failure("the agent process exited"))?
+        .map_err(|message| failure(format!("the agent rejected {method}: {message}")))
 }

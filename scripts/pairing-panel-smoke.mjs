@@ -1,7 +1,7 @@
 // Real browser + two real TLS Nodes, a panel on each: pairing from the panel.
 // pair-asks pastes pair-approves' pairing code; pair-approves approves once with
-// the check code; pair-asks finishes by itself. Each side then lists the other's
-// Agent. No model is called; the only executable Agent is the test fixture.
+// the check code; pair-asks finishes by itself. An owner then shares a scoped Agent.
+// No model is called; the only executable Agent is the test fixture.
 import {spawn,spawnSync} from 'node:child_process';
 import {mkdtempSync,mkdirSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -22,8 +22,8 @@ async function node(name,agent,network=[],env={}){
  if(!agent)return{mesh,card,dir};
  const project=join(root,`${name}-project`),config=join(root,`${name}.toml`);mkdirSync(project);
  writeFileSync(config,['[agent]',`name="${agent}"`,'harness="acp"',`project_id="${name}"`,'[project]','root='+JSON.stringify(project),'allowed_tools=["read"]','[adapter]','executable='+JSON.stringify(fixture),'env_allowlist=[]',''].join('\n'));
- mesh.call(['agent','register','--config',config]);
- return{mesh,card,dir};
+ const registered=mesh.call(['agent','register','--config',config]);
+ return{mesh,card,dir,registered};
 }
 async function panel(node){
  const child=start(['--json','--data-dir',node.dir,'panel','--port','0'],'pipe');
@@ -92,12 +92,21 @@ try{
  await pa.locator('.pair-sent-title').filter({hasText:'已和 pair-approves 配对'}).waitFor({timeout:20000});
  await pa.locator('#pair-body .confirm-actions .button').click();
  await pa.locator('#node-list .entity-card').filter({hasText:'pair-approves'}).waitFor();
+ assert(trusted(a.mesh).includes(b.card.node_id)&&trusted(b.mesh).includes(a.card.node_id),'Pairing is not trusted on both sides');
+ assert(!sees(a.mesh,'approves-agent')&&!sees(b.mesh,'asks-agent'),'Pairing exposed a private Agent');
+ stage='grant-one-agent-and-project';
+ const grantDialog=pb.locator('#agent-access-dialog');
+ await pb.locator('.paired-card').filter({hasText:'pair-asks'}).getByRole('button',{name:'本机 Agent 权限',exact:true}).click();
+ await grantDialog.getByLabel('权限',{exact:true}).selectOption('discover');
+ await grantDialog.getByRole('button',{name:'保存权限',exact:true}).click();
+ await grantDialog.waitFor({state:'hidden'});
+ assert(sees(a.mesh,'approves-agent')&&!sees(b.mesh,'asks-agent'),'The grant did not apply exclusively to the selected Agent and direction');
+ const grant=b.mesh.call(['peers','agent-grants',a.card.node_id])[0];
+ assert(grant.agent_id===b.registered.agent_id&&grant.mode==='discover'&&grant.effective,'Panel did not save the selected grant');
  await pa.getByRole('button',{name:'查看远端 Agent',exact:true}).click();
  await pa.locator('#agents-view').getByRole('heading',{name:'approves-agent',exact:true}).waitFor();
  assert(await pa.locator('nav [data-view="agents"]').getAttribute('aria-current')==='page','Peer inventory is outside the Agents directory');
  await pa.locator('nav [data-view="nodes"]').click();
- assert(trusted(a.mesh).includes(b.card.node_id)&&trusted(b.mesh).includes(a.card.node_id),'Pairing is not trusted on both sides');
- assert(sees(a.mesh,'approves-agent')&&sees(b.mesh,'asks-agent'),'A paired computer cannot see the other side\'s Agent');
  const text=await pa.evaluate(()=>document.body.innerText);
  assert(!['{"','request_id','undefined','null'].some(word=>text.includes(word)),'Internal fields shown on the page');
  stage='direct-network-and-mcp-only';
@@ -243,6 +252,6 @@ try{
   await page.close();
  }
  assert(!errors.length,'Browser errors: '+errors.join(' | '));
- console.log(JSON.stringify({passed:true,artifacts:root,model_calls:0,scope:'isolated mTLS nodes and headless browser',checks:['pairing-code-matches-cli','bad-code-explained','check-code-is-fingerprint-tail','no-trust-before-approval','request-counted-in-inbox','no-overflow','wrong-check-rejected','asking-side-finishes-itself','trusted-both-ways','agents-visible-both-ways','no-internal-fields','direct-pairing-window','mcp-only-pairs-outbound','peer-address-shown','peer-address-refused-explained','peer-address-saved-to-daemon','peer-address-no-overflow','peer-address-cleared','peer-access-per-paired-computer','peer-access-survives-reload','mcp-only-peer-access-editable','network-untrusted-said','network-notice-no-overflow','network-trusted-from-panel','network-subnet-only-said-before','network-subnet-only-said-after','network-subnet-only-no-overflow']}));
+ console.log(JSON.stringify({passed:true,artifacts:root,model_calls:0,scope:'isolated mTLS nodes and headless browser',checks:['pairing-code-matches-cli','bad-code-explained','check-code-is-fingerprint-tail','no-trust-before-approval','request-counted-in-inbox','no-overflow','wrong-check-rejected','asking-side-finishes-itself','trusted-both-ways','agents-private-until-scoped-grant','no-internal-fields','direct-pairing-window','mcp-only-pairs-outbound','peer-address-shown','peer-address-refused-explained','peer-address-saved-to-daemon','peer-address-no-overflow','peer-address-cleared','peer-access-per-paired-computer','peer-access-survives-reload','mcp-only-peer-access-editable','network-untrusted-said','network-notice-no-overflow','network-trusted-from-panel','network-subnet-only-said-before','network-subnet-only-said-after','network-subnet-only-no-overflow']}));
 }catch(e){console.error(stage+': '+e.message+' diagnostics='+root);process.exitCode=1;}
 finally{await browser?.close();for(const p of owned.reverse()){if(p.exitCode===null){p.kill();await Promise.race([once(p,'exit'),new Promise(r=>setTimeout(r,3000))]);}}}
