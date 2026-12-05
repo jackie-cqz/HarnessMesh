@@ -1909,13 +1909,18 @@ async fn a_paired_computers_delegation_follows_its_access_mode_and_ends_with_the
         let record: SessionRecord = owner_a.get(&format!("/local/sessions/{id}")).await.unwrap();
         assert_eq!(record.status, SessionStatus::Closed, "{record:?}");
     }
-    // The agent process of the closed child is gone, so its turn cannot finish.
+    // Shutdown may record a cancelled turn, depending on when the process stops.
     let (_, events) = until(&owner_a, child2.session_id, |_, e| {
         e.iter()
             .any(|e| e.kind == "status" && e.payload["status"] == "closed")
     })
     .await;
-    assert!(!events.iter().any(|e| e.kind == "turn_end"), "{events:#?}");
+    assert!(
+        events.iter().filter(|e| e.kind == "turn_end").all(|e| {
+            e.payload["stop_reason"] == "cancelled" && e.payload["final_text"].is_null()
+        }),
+        "{events:#?}"
+    );
     daemon_a.stop().await;
     daemon_b.stop().await;
 }
