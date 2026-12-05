@@ -80,6 +80,7 @@ function acceptance(task,response=state.details.get(task.task_id)?.response){
 function acceptanceBadge(task,response){const result=acceptance(task,response),names={passed:'核验通过',failed:'核验失败',pending:'待验收',not_required:'未设置工件验收',restricted:'未授权查看核验结论',unknown:'核验状态未知'},b=el('span',`badge acceptance-state ${result.state==='passed'?'good':result.state==='failed'?'bad':['pending','unknown'].includes(result.state)?'warn':''}`,names[result.state]||names.unknown);b.dataset.state=result.state;b.title=result.unread?'尚未读取核验结果':`${result.cached?'远端最近观察；':''}${result.observed_at?fullTime(result.observed_at):'无当前核验证据'}`;return b;}
 let runtimeKey='',pendingNotificationIds=null;
 function renderRuntime(){
+  if(!state.snapshot&&!state.runtime)return;
   const r=state.runtime,key=JSON.stringify(r);if(runtimeKey===key)return;runtimeKey=key;
   const box=$('#runtime-summary');box.dataset.mode=r?.mode||'read_only';box.dataset.alert=String(!r||r.mode!=='full'||!!r.upgrade?.required);
   if(!r){box.replaceChildren(el('strong','','运行能力暂不可读取 · 只读模式'),el('p','form-note','可以查看已有状态和关闭本次面板。恢复连接后刷新，不会自动升级或启动模型。'));}
@@ -244,7 +245,7 @@ async function readRegistryDirectory(){
     }
   }));
 }
-const agentSelection={active:'',paired:''};
+const agentSelection={active:'',paired:'',detachResult:null};
 function renderAgents() {
   const legacy=state.view==='legacy-agents';
   const guided=!legacy&&guidedOnboardingAvailable();
@@ -287,6 +288,7 @@ function renderAgents() {
   const query=guided?$('#agent-search').value.trim().toLowerCase():'';
   const visible=cards.filter(card=>!query||(card.dataset.agentSearch||card.textContent).toLowerCase().includes(query));
   const inspectable=guided?visible.filter(card=>card.dataset.agentKey):[];
+  $('#new-agent').hidden=!guided||(filter==='active'&&!query&&(!cards.length||!!agentSelection.detachResult));
   renderAgentInspector(inspectable,filter,!!query,guided);
   const other=inspectable.length?visible.filter(card=>!card.dataset.agentKey):visible;
   const fallback=$('#agent-cards');
@@ -307,23 +309,27 @@ function renderAgentInspector(cards,scope,searching,guided){
   if(!guided){
     syncAgentCards(list,[]);
     syncAgentCards(detail,[]);
+    showAgentGuide();
     return;
   }
+  const result=scope==='active'&&!searching?agentSelection.detachResult:null;
   if(!cards.length){
     const local=scope==='active';
     const message=searching?'没有匹配的 Agent':local?'暂无本机 Agent':'暂无可用的远端 Agent';
-    const heading=searching?message:local?'接入第一个 Agent':message;
+    const heading=searching?message:local?'还没有接入 Agent':message;
     const emptyDetail=el('div','agent-inspector-empty');
+    if(local&&!searching)emptyDetail.append(icon('bot'));
     emptyDetail.append(el('h2','',heading));
     if(searching)emptyDetail.append(el('p','','清除搜索词可查看这个范围内的 Agent。'));
     else if(local){
       emptyDetail.append(el('p','','选择本机客户端后，可以配置发起委派或接收委派。'));
-      const add=button('选择客户端','button secondary',toggleAgentPicker);
+      const add=button('接入 Agent','button',toggleAgentPicker);
       add.disabled=!canWrite();
       emptyDetail.append(add);
     }else emptyDetail.append(el('p','','配对电脑开放的 Agent 会显示在这里。'));
     syncAgentCards(list,[el('p','agent-inspector-list-note',message)]);
-    syncAgentCards(detail,[emptyDetail]);
+    syncAgentCards(detail,[result?agentDetachResult(result):emptyDetail]);
+    showAgentGuide();
     return;
   }
   const chosen=cards.find(card=>card.dataset.agentKey===agentSelection[scope])||cards[0];
@@ -333,11 +339,12 @@ function renderAgentInspector(cards,scope,searching,guided){
     const {agentKey,agentName,agentKind,agentNode,agentStatus,agentTone}=card.dataset;
     const row=previous.get(agentKey)||button('','agent-inspector-item',()=>{
       agentSelection[scope]=agentKey;
+      agentSelection.detachResult=null;
       renderAgents();
     });
     row.dataset.agentKey=agentKey;
     row.dataset.agentKind=agentKind;
-    if(card===chosen)row.setAttribute('aria-current','true');
+    if(card===chosen&&!result)row.setAttribute('aria-current','true');
     else row.removeAttribute('aria-current');
     const signature=JSON.stringify([agentName,agentKind,agentNode,agentStatus,agentTone]);
     if(row.dataset.signature!==signature){
@@ -352,7 +359,8 @@ function renderAgentInspector(cards,scope,searching,guided){
     return row;
   });
   syncAgentCards(list,rows);
-  syncAgentCards(detail,chosen?[chosen]:[]);
+  syncAgentCards(detail,result?[agentDetachResult(result)]:chosen?[chosen]:[]);
+  showAgentGuide(result?null:chosen);
 }
 function syncAgentCards(list,visible){
   // Keep active controls attached while refreshing unrelated cards.
@@ -464,15 +472,75 @@ async function openAgentAccess(peer) {
   }
 }
 
-function peerAccessRow(peer) {
-  const row = el('div', 'peer-access-row');
-  const status = el('div', 'peer-access-status');
-  status.append(el('span', 'muted', '发到本机的请求'), el('strong', 'peer-access-mode', peerAccessLabels[peer.access]));
-  const mode = peer.access === 'auto' ? 'confirm' : 'auto';
-  const change = button('设为' + peerAccessLabels[mode], 'button secondary', () => changePeerAccess(peer, mode));
-  change.disabled = !canWrite();
-  row.append(status, change);
+const deviceGrantLabels={enabled:'已授权',disabled:'未授权',ungranted:'未授权',legacy:'旧版授权'};
+const deviceGrantWrites=new Set();
+function deviceGrantsReady(){
+  return state.runtime?.daemon?.api_features?.includes('device-grants-v1');
+}
+function settingsRow(label,...controls){
+  const row=el('div','settings-row'),actions=el('div','settings-actions');
+  actions.append(...controls);row.append(el('span','settings-label',label),actions);
   return row;
+}
+function settingsSwitch(label,enabled,status,action){
+  const control=el('span','settings-switch');
+  const value=el('span','settings-switch-value',status);
+  const toggle=button('','settings-toggle',()=>action(toggle));
+  toggle.type='button';toggle.setAttribute('role','switch');toggle.setAttribute('aria-label',label);
+  toggle.setAttribute('aria-checked',String(enabled));toggle.disabled=!canWrite();
+  control.append(value,toggle);
+  return control;
+}
+function peerGrantControl(peer){
+  const {node_id:id,display_name:name}=peer.card;
+  const control=settingsSwitch(name+' 的任务与会话授权',false,'',toggle=>changeDeviceGrant(peer,toggle));
+  const toggle=control.querySelector('button');toggle.dataset.deviceGrantPeer=id;
+  displayDeviceGrant(toggle,peer);
+  return control;
+}
+function displayDeviceGrant(toggle,peer){
+  const grant=peer.device_grant;
+  toggle.previousElementSibling.textContent=deviceGrantLabels[grant]||'暂不可用';
+  toggle.setAttribute('aria-checked',String(grant==='enabled'||grant==='legacy'));
+  toggle.disabled=!canWrite()||!Object.hasOwn(deviceGrantLabels,grant)||deviceGrantWrites.has(peer.card.node_id);
+}
+async function changeDeviceGrant(peer,toggle){
+  const {node_id:id,display_name:name}=peer.card;
+  if(deviceGrantWrites.has(id)||!canWrite())return;
+  const enabled=toggle.getAttribute('aria-checked')!=='true';
+  deviceGrantWrites.add(id);
+  function sync(){
+    const current=data('peers').find(item=>item.card.node_id===id)||peer;
+    document.querySelectorAll('[data-device-grant-peer]').forEach(control=>{
+      if(control.dataset.deviceGrantPeer===id)displayDeviceGrant(control,current);
+    });
+  }
+  sync();
+  const release=await claimAction();
+  try{
+    const saved=unwrap(await api('/peers/'+id+'/device-grant',{method:'POST',body:JSON.stringify({enabled})}));
+    peer.device_grant=saved;
+    const current=data('peers').find(item=>item.card.node_id===id);
+    if(current)current.device_grant=saved;
+    toast(enabled?'已授权 '+name+' 使用任务和会话。':'已关闭 '+name+' 的任务与会话授权。');
+    await refresh();
+  }catch(error){toast('设备授权未确认。'+problem(error));}
+  finally{deviceGrantWrites.delete(id);sync();release();}
+}
+function peerApprovalControl(peer){
+  const control=settingsSwitch(peer.card.display_name+' 的远端任务审批',peer.access==='confirm',peerAccessLabels[peer.access],
+    toggle=>changePeerAccess(peer,toggle.getAttribute('aria-checked')==='true'?'auto':'confirm'));
+  control.querySelector('button').dataset.peerApproval=peer.card.node_id;
+  return control;
+}
+function peerAccessRow(peer) {
+  return settingsRow('远端任务审批',peerApprovalControl(peer));
+}
+function openDeviceAuthorization(peer){
+  const {dialog,content}=nativePanelDialog(peer.card.display_name+' · 设备授权');
+  const done=button('完成','button',()=>dialog.close());done.type='button';
+  const footer=el('div','settings-actions');footer.append(done);
+  content.replaceChildren(settingsRow('任务与会话',peerGrantControl(peer)),peerAccessRow(peer),footer);
 }
 async function changePeerAccess(peer, mode) {
   const release = await claimAction();
@@ -487,6 +555,12 @@ async function changePeerAccess(peer, mode) {
     }));
     const current = data('peers').find(item => item.card.node_id === id);
     if (current) current.access = saved.access;
+    peer.access=saved.access;
+    document.querySelectorAll('[data-peer-approval]').forEach(control=>{
+      if(control.dataset.peerApproval!==id)return;
+      control.setAttribute('aria-checked',String(saved.access==='confirm'));
+      control.previousElementSibling.textContent=peerAccessLabels[saved.access];
+    });
     if (state.view === 'nodes') renderNodes();
     toast(name + ' 已设为' + peerAccessLabels[saved.access] + '。');
     await refresh();
@@ -523,7 +597,9 @@ function renderNodes() {
     if(nativePanelControls())actions.append(
       button('发现与连通性','button secondary',()=>openNativePeerSettings(peer)),
       button('会话共享','button secondary',()=>openSessionShares(peer)));
-    if(state.runtime?.daemon?.api_features?.includes('agent-project-access-v1')){
+    if(deviceGrantsReady()){
+      actions.append(button('管理授权','button secondary',()=>openDeviceAuthorization(peer)));
+    }else if(state.runtime?.daemon?.api_features?.includes('agent-project-access-v1')){
       actions.append(button('本机 Agent 权限','button secondary',()=>openAgentAccess(peer)));
     }
     const unpair=button('解除配对','button secondary paired-revoke',()=>act(
@@ -532,7 +608,10 @@ function renderNodes() {
     ));
     unpair.disabled=!canWrite();actions.append(unpair);
     card.append(top,inventory);
-    if(Object.hasOwn(peerAccessLabels,peer.access))card.append(peerAccessRow(peer));
+    if(Object.hasOwn(peerAccessLabels,peer.access)){
+      if(deviceGrantsReady())card.append(settingsRow('任务与会话',el('span','settings-switch-value',deviceGrantLabels[peer.device_grant]||'暂不可用')));
+      else card.append(peerAccessRow(peer));
+    }
     if(!calls&&typeof peerReachRows==='function')card.append(...peerReachRows(peer));
     if(!calls&&typeof peerAddressRow==='function'&&addressesReady())card.append(peerAddressRow(peer));
     card.append(actions);
@@ -575,16 +654,20 @@ async function refresh() {
   }catch(e){if(typeof noteInboxOverviewError==='function')noteInboxOverviewError(e);$('#sync-state').textContent='连接中断';$('#alerts').replaceChildren(el('div','alert',`读取失败：${e.message}。页面可能保留上次观察结果，未自动重试任何操作。`));}
   finally{state.refreshing=false;$('#refresh').disabled=false;if(typeof renderInbox==='function')renderInbox();if(state.view==='inbox'&&typeof refreshInbox==='function')refreshInbox();}
 }
-function confirmAction(title,description) {
+function confirmAction(title,description,{accept='确认',danger=false}={}) {
   return new Promise(resolve=>{
     const dialog=$('#confirm-dialog'),structured=description instanceof HTMLElement;
     dialog.classList.toggle('structured-confirm',structured);
+    dialog.classList.toggle('danger-confirm',danger);
+    $('#confirm-accept').textContent=accept;
     $('#confirm-title').textContent=title;
     const body=$('#confirm-description');
     body.replaceChildren(structured?description:el('p','',description));
     let accepted=false;
     const yes=()=>{accepted=true;dialog.close();},no=()=>dialog.close();
     const done=()=>{
+      dialog.classList.remove('danger-confirm');
+      $('#confirm-accept').textContent='确认';
       $('#confirm-accept').removeEventListener('click',yes);
       $('#confirm-cancel').removeEventListener('click',no);
       resolve(accepted);

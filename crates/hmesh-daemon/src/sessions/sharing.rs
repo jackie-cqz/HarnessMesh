@@ -65,8 +65,10 @@ async fn owner_save_share(
         ));
     }
     let keep = share.access.any();
-    if keep && !shared_folder(&s, &s.store.session(share.session)?) {
-        return Err(MeshError::input("share the session's project first").into());
+    if keep && !shared_folder(&s, peer, &s.store.session(share.session)?) {
+        return Err(
+            MeshError::input("the session project is not available to this computer").into(),
+        );
     }
     {
         let mut current = s.policy.write().map_err(crate::internal)?;
@@ -106,22 +108,33 @@ fn missing() -> MeshError {
     )
 }
 
-fn shared_folder(s: &AppState, record: &SessionRecord) -> bool {
+fn shared_folder(s: &AppState, peer: Uuid, record: &SessionRecord) -> bool {
     let root = record.cwd.clone().or_else(|| {
         s.store
             .agent(record.agent_id)
             .ok()
             .map(|(_, config)| config.project.root)
     });
-    root.and_then(|root| std::fs::canonicalize(root).ok())
-        .is_some_and(|root| {
-            s.store
-                .project_at(&root)
-                .ok()
-                .flatten()
-                .is_some_and(|project| {
-                    project.project_id == record.project_id && project.shared && !project.hidden
-                })
+    let Some(root) = root.and_then(|root| std::fs::canonicalize(root).ok()) else {
+        return false;
+    };
+    if s.store
+        .device_grant(peer)
+        .is_ok_and(|grant| grant == Some(true))
+    {
+        return s
+            .store
+            .agent_access_scope(peer, record.agent_id, Some(&record.project_id))
+            .is_ok_and(
+                |scope| matches!(scope, Some((_, path, AgentAccessMode::Use)) if path == root),
+            );
+    }
+    s.store
+        .project_at(&root)
+        .ok()
+        .flatten()
+        .is_some_and(|project| {
+            project.project_id == record.project_id && project.shared && !project.hidden
         })
 }
 
@@ -165,7 +178,7 @@ pub(crate) fn access(
             ..SessionAccess::default()
         };
     }
-    if !shared_folder(s, record) {
+    if !shared_folder(s, actor.node_id, record) {
         return SessionAccess::default();
     }
     grant(policy, actor, record).map_or_else(SessionAccess::default, |share| SessionAccess {
@@ -226,7 +239,7 @@ fn list(
         .filter(|share| {
             s.store
                 .session(share.session)
-                .is_ok_and(|record| shared_folder(s, &record))
+                .is_ok_and(|record| shared_folder(s, actor.node_id, &record))
         })
         .map(|share| share.session)
         .collect();

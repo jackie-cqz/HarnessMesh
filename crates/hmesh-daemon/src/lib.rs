@@ -545,7 +545,13 @@ impl AppState {
             return Decision::Allowed;
         }
         match self.store.peer(actor.node_id) {
-            Ok(peer) if peer.status == "trusted" => {
+            Ok(peer)
+                if peer.status == "trusted"
+                    && self
+                        .store
+                        .device_grant(actor.node_id)
+                        .is_ok_and(|grant| grant != Some(false)) =>
+            {
                 self.current_policy().peer_decision(actor.node_id)
             }
             _ => Decision::Denied,
@@ -1182,7 +1188,7 @@ async fn status(
         "tailscale":match (s.instance.config.node.network.as_str(), s.instance.config.outbound_only()) {("tailscale", true) => "not_checked", ("tailscale", false) => "verified_at_startup", _ => "not_required"},
         "allowed_sources":(s.instance.config.node.network == "direct" && !s.instance.config.outbound_only()).then(|| s.instance.config.allowed_sources()),
         "pairing_window":s.pairing_window(),
-        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::agent_inventory::MCP_VERIFY_FEATURE,hmesh_core::agent_inventory::MCP_DETACH_FEATURE,hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE,hmesh_core::agent_inventory::GUIDED_FEATURE,hmesh_core::native_delegation::FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1","native-panel-controls-v1","native-history-handback-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
+        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::agent_inventory::MCP_VERIFY_FEATURE,hmesh_core::agent_inventory::MCP_DETACH_FEATURE,hmesh_core::agent_inventory::DETACH_CLEANUP_FEATURE,hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE,hmesh_core::agent_inventory::GUIDED_FEATURE,hmesh_core::agent_inventory::SINGLE_AGENT_FEATURE,hmesh_core::native_delegation::FEATURE,hmesh_core::native_delegation::DEVICE_PERMISSIONS_FEATURE,hmesh_core::native_delegation::DEVICE_GRANT_FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1","native-panel-controls-v1","native-history-handback-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
     ))
 }
 async fn stop(
@@ -1205,6 +1211,7 @@ async fn peers(
     for peer in s.store.peers()? {
         let mut view = PeerView {
             access: policy.peer_access(peer.card.node_id),
+            device_grant: Some(s.store.device_grant_status(peer.card.node_id)?),
             peer: peer.clone(),
             node_connectivity: NodeConnectivity::NotProbed,
             registry_readable: false,
@@ -1772,6 +1779,24 @@ async fn mesh_agents(
         owner: inherited.is_none(),
     };
     let mut agents = agent_access::visible(&s, actor)?;
+    let mut local_projects = if native.is_some() {
+        let projects = sessions::usable_projects(&s)?;
+        for agent in &mut agents {
+            let mut ids: std::collections::HashSet<_> = agent.project_ids.iter().cloned().collect();
+            agent
+                .project_ids
+                .extend(projects.iter().filter_map(|project| {
+                    if ids.insert(project.project_id.clone()) {
+                        Some(project.project_id.clone())
+                    } else {
+                        None
+                    }
+                }));
+        }
+        projects
+    } else {
+        vec![]
+    };
     if let Some((source, profile, operation)) = managed
         .map(|(_, scope)| {
             (
@@ -1791,6 +1816,11 @@ async fn mesh_agents(
         }
         agents.retain(|agent| !agent.project_ids.is_empty());
     }
+    local_projects.retain(|project| {
+        agents
+            .iter()
+            .any(|agent| agent.project_ids.contains(&project.project_id))
+    });
     let mut kinds = s.store.agent_kind_notes()?;
     kinds.retain(|note| agents.iter().any(|agent| agent.agent_id == note.agent_id));
     let policy = s.current_policy();
@@ -1801,13 +1831,18 @@ async fn mesh_agents(
         reachable: true,
         access: None,
         error: None,
-        native_cards: if native.is_some() {
+        native_cards: if let Some(caller) = native {
             native_delegation::cards(&s, me)?
+                .into_iter()
+                .filter(|card| card.profile_id != caller)
+                .collect()
         } else {
             vec![]
         },
         agents,
-        projects: if native.is_some() || managed.is_some() {
+        projects: if native.is_some() {
+            local_projects
+        } else if managed.is_some() {
             vec![]
         } else if inherited.is_some() {
             sessions::visible_shared_projects(&s, actor)?

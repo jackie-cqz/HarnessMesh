@@ -55,9 +55,13 @@ const KNOWN_FEATURES: &[&str] = &[
     hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,
     hmesh_core::agent_inventory::MCP_VERIFY_FEATURE,
     hmesh_core::agent_inventory::MCP_DETACH_FEATURE,
+    hmesh_core::agent_inventory::DETACH_CLEANUP_FEATURE,
     hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE,
     hmesh_core::agent_inventory::GUIDED_FEATURE,
+    hmesh_core::agent_inventory::SINGLE_AGENT_FEATURE,
     native_delegation::FEATURE,
+    native_delegation::DEVICE_PERMISSIONS_FEATURE,
+    native_delegation::DEVICE_GRANT_FEATURE,
     hmesh_core::task_approval::REPLACEMENT_FEATURE,
     "peer-addresses-v1",
     "trusted-networks-v1",
@@ -288,6 +292,7 @@ pub async fn run(
         .route("/api/services/{id}/{action}", post(service_action))
         .route("/api/peers/{id}/agents", get(remote_agents))
         .route("/api/peers/{id}/access", post(set_peer_access))
+        .route("/api/peers/{id}/device-grant", post(set_device_grant))
         .route("/api/peers/{id}/revoke", post(revoke_peer))
         .route(
             "/api/peers/{id}/agent-access",
@@ -432,6 +437,10 @@ pub async fn run(
         .route("/api/native/profiles", get(read_native_profiles))
         .route("/api/native/profiles/{id}", post(save_native_profile))
         .route(
+            "/api/native/profiles/{id}/select",
+            post(select_native_profile),
+        )
+        .route(
             "/api/native/profiles/{id}/verify-mcp",
             post(verify_native_mcp),
         )
@@ -469,6 +478,7 @@ pub async fn run(
         )
         .route("/api/agents/{id}/service/test", post(test_agent_service))
         .route("/api/agents/{id}/service/check", post(check_agent_service))
+        .route("/api/agents/{id}/workspace", post(save_agent_workspace))
         .route("/api/projects", get(projects).post(add_project))
         .route("/api/projects/{id}", post(update_project))
         .route("/api/projects/{id}/remove", post(remove_project))
@@ -683,6 +693,7 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
     let session_commands = path.starts_with("/api/sessions/")
         && matches!(path.rsplit('/').next(), Some("command" | "commands"));
     let agent_access = path.starts_with("/api/peers/") && path.ends_with("/agent-access");
+    let device_grant = path.starts_with("/api/peers/") && path.ends_with("/device-grant");
     let recent_requests =
         path == "/api/recent-requests" || path.starts_with("/api/recent-requests/");
     let snapshot_delivery = recent_requests && path.ends_with("/artifacts");
@@ -698,6 +709,8 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
         Some(hmesh_core::agent_inventory::MCP_DETACH_FEATURE)
     } else if native_profiles && path.ends_with("/verify-mcp") {
         Some(hmesh_core::agent_inventory::MCP_VERIFY_FEATURE)
+    } else if native_profiles && path.ends_with("/select") {
+        Some(hmesh_core::agent_inventory::SINGLE_AGENT_FEATURE)
     } else {
         None
     };
@@ -732,6 +745,17 @@ async fn guarded_api(s: &Panel, req: Request, next: Next) -> Response {
         }
         if session_commands && view["capabilities"]["session_commands"] != true {
             return unavailable("session_commands");
+        }
+        if device_grant
+            && !view["daemon"]["api_features"]
+                .as_array()
+                .is_some_and(|features| {
+                    features.iter().any(|feature| {
+                        feature == hmesh_core::native_delegation::DEVICE_GRANT_FEATURE
+                    })
+                })
+        {
+            return unavailable("device_grants");
         }
         if agent_access
             && !view["daemon"]["api_features"]
@@ -1383,15 +1407,35 @@ async fn prepare_onboarding(
     Path(harness): Path<HarnessKind>,
     Json(body): Json<hmesh_core::agent_inventory::ReceiverPreparation>,
 ) -> Response {
-    mutation(
-        s.client
-            .post_with_timeout(
-                &format!("/local/agent-inventory/onboard/{harness}"),
-                &body,
-                35,
-            )
-            .await,
-    )
+    let result = s
+        .client
+        .post_with_timeout(
+            &format!("/local/agent-inventory/onboard/{harness}"),
+            &body,
+            35,
+        )
+        .await;
+    if let Err(failure) = &result {
+        let reason = match failure.message.as_str() {
+            "finish Agent cleanup before reconnecting" => "cleanup_pending",
+            "select which existing native Agent to keep first" => "select_primary",
+            "switch the current Agent to this client configuration before enabling reception" => {
+                "configuration_changed"
+            }
+            "select a verified MCP profile for this client" => "mcp_profile_changed",
+            "reconnect the existing native Agent before configuring its receiver" => {
+                "detached_receiver"
+            }
+            "the selected project directory is unavailable" => "directory_unavailable",
+            _ => "",
+        };
+        if !reason.is_empty() {
+            let mut shown = shown_error(failure);
+            shown["onboarding_reason"] = json!(reason);
+            return (StatusCode::BAD_GATEWAY, Json(json!({"error":shown}))).into_response();
+        }
+    }
+    mutation(result)
 }
 
 async fn verify_onboarding(
@@ -1435,7 +1479,7 @@ async fn preview_inventory_mcp(
 async fn apply_inventory_mcp(
     State(s): State<Panel>,
     Path(harness): Path<HarnessKind>,
-    Json(body): Json<hmesh_core::agent_inventory::McpInstallRequest>,
+    Json(body): Json<hmesh_core::agent_inventory::McpConnectRequest>,
 ) -> Response {
     mutation(
         s.client
@@ -1446,6 +1490,14 @@ async fn apply_inventory_mcp(
 
 async fn read_native_profiles(State(s): State<Panel>) -> Response {
     mutation(s.client.get("/local/native/profiles").await)
+}
+
+async fn select_native_profile(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/native/profiles/{id}/select"), &json!({}))
+            .await,
+    )
 }
 
 async fn verify_native_mcp(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response {
@@ -1589,6 +1641,18 @@ async fn save_session_default(
     mutation(
         s.client
             .post(&format!("/local/agents/{id}/session-default"), &body)
+            .await,
+    )
+}
+
+async fn save_agent_workspace(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<hmesh_core::projects::AgentWorkspace>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/agents/{id}/workspace"), &body)
             .await,
     )
 }
@@ -1931,6 +1995,8 @@ struct PickFolderForm {
     /// Where the dialog starts; ignored unless an existing full path.
     #[serde(default)]
     start: Option<PathBuf>,
+    #[serde(default)]
+    multiple: bool,
 }
 /// Show this computer's own folder dialog and return the folder chosen.
 async fn pick_folder(State(s): State<Panel>, Json(form): Json<PickFolderForm>) -> Response {
@@ -1961,7 +2027,7 @@ async fn pick_folder(State(s): State<Panel>, Json(form): Json<PickFolderForm>) -
     // Stopping the panel closes an open dialog instead of waiting for it.
     let mut stopping = s.stop.subscribe();
     let result = tokio::select! {
-        result = crate::folder_picker::pick(form.start.as_deref()) => result,
+        result = crate::folder_picker::pick(form.start.as_deref(), form.multiple) => result,
         _ = stopping.wait_for(|stop| *stop) => {
             return picker_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1972,8 +2038,9 @@ async fn pick_folder(State(s): State<Panel>, Json(form): Json<PickFolderForm>) -
     };
     use crate::folder_picker::PickError;
     match result {
-        Ok(Some(path)) => Json(json!({"data":{"path":path}})).into_response(),
-        Ok(None) => Json(json!({"data":{"cancelled":true}})).into_response(),
+        Ok(paths) if paths.is_empty() => Json(json!({"data":{"cancelled":true}})).into_response(),
+        Ok(paths) if form.multiple => Json(json!({"data":{"paths":paths}})).into_response(),
+        Ok(paths) => Json(json!({"data":{"path":paths[0]}})).into_response(),
         Err(PickError::Unavailable) => picker_error(
             StatusCode::CONFLICT,
             "FOLDER_PICKER_UNAVAILABLE",
@@ -2408,6 +2475,18 @@ async fn agent_access(State(s): State<Panel>, Path(id): Path<Uuid>) -> Response 
     session_reply(
         s.client
             .get::<Value>(&format!("/local/peers/{id}/agent-access"))
+            .await,
+    )
+}
+
+async fn set_device_grant(
+    State(s): State<Panel>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> Response {
+    mutation(
+        s.client
+            .post(&format!("/local/peers/{id}/device-grant"), &body)
             .await,
     )
 }

@@ -12,12 +12,15 @@ struct Args {
     /// Use the credentials of a specific native Agent profile.
     #[arg(long, conflicts_with = "session")]
     profile: Option<uuid::Uuid>,
+    #[arg(long, requires = "profile")]
+    installation: Option<uuid::Uuid>,
 }
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
     let dir = args.data_dir.unwrap_or_else(hmesh_mcp::default_data_dir);
-    match hmesh_mcp::serve_stdio_profile(&dir, args.session, args.profile).await {
+    match hmesh_mcp::serve_stdio_profile(&dir, args.session, args.profile, args.installation).await
+    {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("hmesh-mcp stopped: {error}");

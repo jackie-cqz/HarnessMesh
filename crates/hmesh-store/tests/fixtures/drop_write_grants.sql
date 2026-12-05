@@ -1,4 +1,6 @@
 DROP TRIGGER IF EXISTS native_stop_descendants;
+DROP VIEW IF EXISTS native_device_projects;
+DROP TABLE IF EXISTS device_grants;
 DROP INDEX IF EXISTS artifact_sets_expiry;
 ALTER TABLE artifact_sets DROP COLUMN expires_at;
 DROP TABLE IF EXISTS native_usage_samples;
@@ -8,6 +10,7 @@ DROP TABLE IF EXISTS native_session_owners;
 DROP TABLE IF EXISTS native_delegations;
 DROP TABLE IF EXISTS native_receiver_grants;
 DROP TABLE IF EXISTS native_receivers;
+DROP TABLE IF EXISTS native_agent_primary;
 DROP TABLE IF EXISTS native_profiles;
 DROP TRIGGER write_grant_agent_delete;
 DROP TRIGGER write_grant_agent_update;

@@ -64,6 +64,25 @@ pub struct UpdateProject {
     pub move_by: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentWorkspace {
+    pub workspace_mode: String,
+    pub git_executable: Option<PathBuf>,
+    #[serde(default)]
+    pub required_checkout_paths: Vec<String>,
+}
+
+impl From<&crate::ProjectOptions> for AgentWorkspace {
+    fn from(project: &crate::ProjectOptions) -> Self {
+        Self {
+            workspace_mode: project.workspace_mode.clone(),
+            git_executable: project.git_executable.clone(),
+            required_checkout_paths: project.required_checkout_paths.clone(),
+        }
+    }
+}
+
 /// A project as paired computers see it: never its path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

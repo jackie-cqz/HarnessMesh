@@ -673,6 +673,68 @@ pub async fn install(data_dir: &Path, harness: HarnessKind) -> Result<Installati
     Ok(installed)
 }
 
+/// Release only this node's pinned installation. Keep system and shared adapters.
+pub fn remove_managed(
+    data_dir: &Path,
+    harness: HarnessKind,
+    active_executables: &[PathBuf],
+) -> Result<()> {
+    let Some(pkg) = Recommendation::of(harness.spec()) else {
+        return Ok(());
+    };
+    let root = native_path(&fs::canonicalize(data_dir)?).join("agent-runtimes");
+    let target = pkg.destination(&root);
+    let parent = target
+        .parent()
+        .expect("managed adapter has a product directory");
+    match fs::canonicalize(parent) {
+        Ok(actual) => ensure!(
+            native_path(&actual) == parent,
+            "managed adapter directory was redirected"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    if active_executables.iter().any(|path| {
+        path.starts_with(&target)
+            || fs::canonicalize(path).is_ok_and(|path| native_path(&path).starts_with(&target))
+    }) {
+        return Ok(());
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(parent.join("install.lock"))?;
+    lock.try_lock()
+        .context("adapter installation is in progress")?;
+    // Move the installation first so retries can finish deleting even after its
+    // package manifest has been removed.
+    let staged = parent.join(format!("removing-{}", pkg.version));
+    match fs::symlink_metadata(&staged) {
+        Ok(info) => {
+            ensure!(info.is_dir(), "adapter cleanup directory was redirected");
+            fs::remove_dir_all(&staged)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(info) => {
+            ensure!(
+                info.is_dir() && pkg.detect(&target).is_some(),
+                "cannot identify the managed adapter"
+            );
+            fs::rename(&target, &staged)?;
+            fs::remove_dir_all(&staged)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

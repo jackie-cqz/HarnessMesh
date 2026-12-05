@@ -1448,6 +1448,8 @@ pub struct PeerView {
     /// What this node does with tasks sent by the peer.
     #[serde(default)]
     pub access: PeerAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_grant: Option<native_delegation::DeviceGrant>,
     /// Where this node reaches the peer besides its card.
     #[serde(default)]
     pub routes: PeerRoutes,

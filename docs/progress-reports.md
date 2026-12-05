@@ -51,7 +51,7 @@ Pi 可用 `pi -e /absolute/path/hmesh-pi-observer.ts` 试加载，也可以保�
 
 插件默认只上传执行状态和结构化指标，受管 ACP 会话继续由 Daemon 自行采集。原生用量在执行电脑按配置档、会话和事件 ID 去重；累计快照只在同序列计算增量，有重叠的逐次计数时以逐次上报为准。只有上报明确包含同口径的总输入和缓存读取量时，面板显示命中率。费用按实际报告币种显示。
 
-采集范围可在「高级设置 → 本机接入扫描 → 原生 MCP 配置档」设置，或用 `hmesh native usage-scope PROFILE_ID off|metrics|content` 调整。回复预览需要导出时指定 `--with-content`，并由本机 owner 选择 `content`。跨机分享沿用独立的进展分享授权。
+采集范围可在「Agent 接入 → 选中 Pi 或 DSH → 会话上报」设置，或用 `hmesh native usage-scope PROFILE_ID off|metrics|content` 调整。回复预览需要导出时指定 `--with-content`，并由本机 owner 开启预览。跨机分享沿用独立的进展分享授权。
 
 ### Claude Code：钩子
 
@@ -87,13 +87,20 @@ Pi 可用 `pi -e /absolute/path/hmesh-pi-observer.ts` 试加载，也可以保�
 
 ### Codex：notify
 
-加到 `~/.codex/config.toml` 的**最上面**（任何 `[...]` 小节之前）：
+接入 Codex 时，HarnessMesh 会同时配置每轮结束通知。原来的通知程序会收到同一个事件，解除接入时会恢复原通知配置。
 
-```toml
-notify = ["hmesh", "report", "--from", "codex"]
+已经接入 Codex 的本机可以单独启用。用 `hmesh native profiles` 查到 Codex 的配置档 ID，先预览，再用返回的 `confirm` 应用。
+
+```bash
+hmesh --json native codex-notifications <profile-id>
+hmesh native codex-notifications <profile-id> --confirm <confirm>
 ```
 
-Codex 的每轮结束通知记录为「完成」。如果本机 owner 要保留提示词和答复摘要，在配置数组末尾加 `"--include-content"`。这两类钩子默认没有可用的 token 和缓存数据时，面板以未上报处理。已有的钩子配置继续执行，内容采集从升级后的下一次上报按参数决定。跨机分享由本章下方的授权另行控制。
+保存后可以直接新建 Codex 对话。已经加载的对话继续使用原通知配置，切回原标签也一样。要在原对话启用上报，请完全退出并重启 Codex 桌面端，再打开原对话继续。
+
+每轮结束后，同一 Codex 会话的进展更新为「完成」。默认记录会话标识、项目归属和状态。需要看最近一条回复时，在「Agent 接入 → Codex → 会话上报」选择「完成状态与回复预览」，再保存上报范围。CLI 对应 `hmesh native usage-scope <profile-id> content`。开启后的下一轮会保存最新一条回复的预览。改回「仅完成状态」会清除已保存的预览。跨机分享需要独立授权。
+
+此通知提供状态和回复，Token、缓存和费用仍按实测来源展示。通过 HarnessMesh 执行的受管会话沿用自己的任务回执。
 
 ### 任意 MCP 客户端：`mesh_report`
 
@@ -151,5 +158,5 @@ content = true
 
 ## 已知限制
 
-- 同一个目录里同时开两个 Claude Code（或两个 Codex）对话，会合成一条工作线，显示最后说话的那个。需要分开时，手动上报加 `--thread`。
+- 旧版 `hmesh report --from` 按客户端和目录归并，同一目录的旧版钩子可能共用一条工作线。手动上报可以用 `--thread` 分开。原生 Codex 结束上报按配置档和会话归并。
 - daemon 没在运行时的上报会丢掉。

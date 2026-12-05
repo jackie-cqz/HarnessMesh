@@ -184,6 +184,8 @@ enum Commands {
         /// Use the credentials of a specific native Agent profile.
         #[arg(long, conflicts_with = "session")]
         profile: Option<uuid::Uuid>,
+        #[arg(long, requires = "profile")]
+        installation: Option<uuid::Uuid>,
     },
     /// Manage native MCP profiles, delegation consent and receive permissions.
     Native {
@@ -810,9 +812,26 @@ enum PairCommand {
 #[derive(Subcommand)]
 enum NativeCommand {
     Profiles,
+    /// Preview or enable completion reporting for a previously connected Codex profile.
+    CodexNotifications {
+        profile_id: Uuid,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    #[command(hide = true)]
+    CodexNotify {
+        profile_id: Uuid,
+        #[arg(long)]
+        installation: Option<Uuid>,
+        #[arg(long)]
+        previous: String,
+        event: String,
+    },
     /// Read one structured measurement from stdin using the native profile's credential.
     Observe {
         profile_id: Uuid,
+        #[arg(long)]
+        installation: Option<Uuid>,
     },
     /// Export the local Pi extension or DSH plugin for this profile.
     Observer {
@@ -850,11 +869,12 @@ enum NativeCommand {
         agent_id: Uuid,
         #[arg(value_parser=["enable","disable"])]
         action: String,
-        #[arg(long,requires_all=["source_profile","project"])]
+        /// Source device. With --project and no --source-profile, grant the device.
+        #[arg(long, requires = "project")]
         source_node: Option<Uuid>,
         #[arg(long,requires_all=["source_node","project"])]
         source_profile: Option<Uuid>,
-        #[arg(long,requires_all=["source_node","source_profile"])]
+        #[arg(long, requires = "source_node")]
         project: Option<String>,
         #[arg(long,value_parser=["task","session"],requires="project")]
         operation: Option<String>,
@@ -884,6 +904,13 @@ enum AgentCommand {
         harness: String,
         #[arg(long)]
         confirm: Option<String>,
+        /// Explicitly switch the current native Agent to the detected client configuration.
+        #[arg(long, requires = "confirm")]
+        switch: bool,
+    },
+    /// Choose the retained Agent if an older Node has multiple profiles for a product.
+    SelectNative {
+        profile_id: Uuid,
     },
     /// Associate a detected profile with an existing local Agent.
     BindProfile {
@@ -1379,9 +1406,14 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             "summary":thread.summary,
         })));
     }
-    if let Commands::Mcp { session, profile } = &cli.command {
+    if let Commands::Mcp {
+        session,
+        profile,
+        installation,
+    } = &cli.command
+    {
         // stdout carries only MCP frames from here on.
-        hmesh_mcp::serve_stdio_profile(&dir, *session, *profile).await?;
+        hmesh_mcp::serve_stdio_profile(&dir, *session, *profile, *installation).await?;
         return Ok(None);
     }
     if let Commands::Peers {
@@ -1631,94 +1663,135 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             }));
         }
         Commands::Native { command } => {
-            if let NativeCommand::Observe { profile_id } = command {
-                return Ok(Some(native_observer::observe(&dir, *profile_id).await?));
+            if let NativeCommand::Observe {
+                profile_id,
+                installation,
+            } = command
+            {
+                return Ok(Some(
+                    native_observer::observe(&dir, *profile_id, *installation).await?,
+                ));
+            }
+            if let NativeCommand::CodexNotify {
+                profile_id,
+                installation,
+                previous,
+                event,
+            } = command
+            {
+                native_observer::codex_notify(&dir, *profile_id, *installation, previous, event)
+                    .await?;
+                return Ok(None);
             }
             let instance = Instance::load(&dir)?;
             let client = hmesh_daemon::local_client(&instance)?;
-            let value: Value =
-                match command {
-                    NativeCommand::Profiles => client.get("/local/native/profiles").await?,
-                    NativeCommand::Observe { .. } => unreachable!(),
-                    NativeCommand::Observer {
-                        profile_id,
-                        output,
-                        with_content,
-                    } => {
-                        let profiles: Vec<hmesh_core::native_delegation::NativeProfile> =
-                            client.get("/local/native/profiles").await?;
-                        let profile = profiles
-                            .iter()
-                            .find(|profile| profile.profile_id == *profile_id)
-                            .context("native profile not found on this node")?;
-                        native_observer::export(&dir, profile, output, *with_content)?
-                    }
-                    NativeCommand::UsageScope { profile_id, scope } => {
-                        client
-                            .post(
-                                &format!("/local/native/profiles/{profile_id}/usage-scope"),
-                                &scope,
-                            )
-                            .await?
-                    }
-                    NativeCommand::Create {
-                        harness,
-                        label,
-                        agent_id,
-                    } => {
-                        client
-                            .post(
-                                "/local/native/profiles",
-                                &json!({"harness":harness,"label":label,"agent_id":agent_id}),
-                            )
-                            .await?
-                    }
-                    NativeCommand::Rotate { profile_id } => {
-                        client
-                            .post(
-                                &format!("/local/native/profiles/{profile_id}/rotate"),
-                                &json!({}),
-                            )
-                            .await?
-                    }
-                    NativeCommand::Scope {
-                        profile_id,
-                        scope,
-                        discoverable,
-                    } => client
+            let value: Value = match command {
+                NativeCommand::Profiles => client.get("/local/native/profiles").await?,
+                NativeCommand::Observe { .. } | NativeCommand::CodexNotify { .. } => unreachable!(),
+                NativeCommand::CodexNotifications {
+                    profile_id,
+                    confirm,
+                } => {
+                    let profiles: Vec<hmesh_core::native_delegation::NativeProfile> =
+                        client.get("/local/native/profiles").await?;
+                    let profile = profiles
+                        .iter()
+                        .find(|profile| {
+                            profile.profile_id == *profile_id
+                                && profile.harness.as_str() == "codex"
+                                && !profile.detached
+                        })
+                        .context("active Codex profile not found on this node")?;
+                    serde_json::to_value(
+                        hmesh_runtime::agent_inventory::enable_codex_notifications(
+                            &instance.dir,
+                            *profile_id,
+                            profile.installation,
+                            confirm.as_deref(),
+                        )?,
+                    )?
+                }
+                NativeCommand::Observer {
+                    profile_id,
+                    output,
+                    with_content,
+                } => {
+                    let profiles: Vec<hmesh_core::native_delegation::NativeProfile> =
+                        client.get("/local/native/profiles").await?;
+                    let profile = profiles
+                        .iter()
+                        .find(|profile| profile.profile_id == *profile_id)
+                        .context("native profile not found on this node")?;
+                    native_observer::export(&dir, profile, output, *with_content)?
+                }
+                NativeCommand::UsageScope { profile_id, scope } => {
+                    client
+                        .post(
+                            &format!("/local/native/profiles/{profile_id}/usage-scope"),
+                            &scope,
+                        )
+                        .await?
+                }
+                NativeCommand::Create {
+                    harness,
+                    label,
+                    agent_id,
+                } => {
+                    client
+                        .post(
+                            "/local/native/profiles",
+                            &json!({"harness":harness,"label":label,"agent_id":agent_id}),
+                        )
+                        .await?
+                }
+                NativeCommand::Rotate { profile_id } => {
+                    client
+                        .post(
+                            &format!("/local/native/profiles/{profile_id}/rotate"),
+                            &json!({}),
+                        )
+                        .await?
+                }
+                NativeCommand::Scope {
+                    profile_id,
+                    scope,
+                    discoverable,
+                } => {
+                    client
                         .post(
                             &format!("/local/native/profiles/{profile_id}"),
                             &json!({"scope":scope.replace('-',"_"),"discoverable":discoverable}),
                         )
-                        .await?,
-                    NativeCommand::Receive {
-                        agent_id,
-                        action,
-                        source_node,
-                        source_profile,
-                        project,
-                        operation,
-                    } => {
-                        client
-                            .post_with_timeout(
-                                &format!("/local/native/receivers/{agent_id}"),
-                                &json!({"enabled":action=="enable","source_node":source_node,
+                        .await?
+                }
+                NativeCommand::Receive {
+                    agent_id,
+                    action,
+                    source_node,
+                    source_profile,
+                    project,
+                    operation,
+                } => {
+                    client
+                        .post_with_timeout(
+                            &format!("/local/native/receivers/{agent_id}"),
+                            &json!({"enabled":action=="enable","source_node":source_node,
                         "source_profile":source_profile,"project":project,"operation":operation}),
-                                35,
-                            )
+                            35,
+                        )
+                        .await?
+                }
+                NativeCommand::Discovery { peer_id, action } => {
+                    let path = format!("/local/native/discovery/{peer_id}");
+                    if action == "list" {
+                        client.get(&path).await?
+                    } else {
+                        client
+                            .post(&path, &json!({"enabled":action=="enable"}))
                             .await?
                     }
-                    NativeCommand::Discovery { peer_id, action } => {
-                        let path = format!("/local/native/discovery/{peer_id}");
-                        if action == "list" {
-                            client.get(&path).await?
-                        } else {
-                            client
-                                .post(&path, &json!({"enabled":action=="enable"}))
-                                .await?
-                        }
-                    }
-                };
+                }
+            };
             return Ok(Some(value));
         }
         Commands::Maintenance { command } => {
@@ -2362,7 +2435,12 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             command: AgentCommand::Inventory,
         } => client.get("/local/agent-inventory").await?,
         Commands::Agent {
-            command: AgentCommand::ConnectMcp { harness, confirm },
+            command:
+                AgentCommand::ConnectMcp {
+                    harness,
+                    confirm,
+                    switch,
+                },
         } => {
             let route = format!("/local/agent-inventory/mcp/{harness}");
             match confirm {
@@ -2370,14 +2448,25 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
                     client
                         .post(
                             &route,
-                            &hmesh_core::agent_inventory::McpInstallRequest {
+                            &hmesh_core::agent_inventory::McpConnectRequest {
                                 confirm: confirm.clone(),
+                                switch,
                             },
                         )
                         .await?
                 }
                 None => client.get(&route).await?,
             }
+        }
+        Commands::Agent {
+            command: AgentCommand::SelectNative { profile_id },
+        } => {
+            client
+                .post(
+                    &format!("/local/native/profiles/{profile_id}/select"),
+                    &json!({}),
+                )
+                .await?
         }
         Commands::Agent {
             command: AgentCommand::Scan { project },

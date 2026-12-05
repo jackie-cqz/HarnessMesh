@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf};
 
+pub const MAX_NOTE_BYTES: usize = 4000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
@@ -59,7 +61,10 @@ impl Observation {
         if !valid_thread_key(&self.session)
             || matches!(self.state, ProgressState::Other)
             || self.folder.as_ref().is_some_and(|path| !path.is_absolute())
-            || self.note.as_ref().is_some_and(|note| note.len() > 4000)
+            || self
+                .note
+                .as_ref()
+                .is_some_and(|note| note.len() > MAX_NOTE_BYTES)
         {
             return Err(MeshError::input("invalid native progress observation"));
         }

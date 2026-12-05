@@ -60,6 +60,18 @@ pub async fn disconnect_mcp(
                     continue;
                 }
                 let after = remove_entry(profile.format, &before, &entry).ok_or_else(invalid)?;
+                let after = if harness.as_str() == "codex"
+                    && let Some(id) = profile_id
+                {
+                    super::codex_notify::restore(
+                        &after,
+                        &node,
+                        id,
+                        mcp::uuid_arg(&entry, "--installation"),
+                    )?
+                } else {
+                    after
+                };
                 if profile
                     .format
                     .entry(&after)
@@ -142,7 +154,7 @@ fn invalid() -> MeshError {
     MeshError::input("could not safely isolate the HarnessMesh MCP entry in native configuration")
 }
 
-fn remove_entry(format: mcp::Format, before: &str, entry: &Value) -> Option<String> {
+pub(super) fn remove_entry(format: mcp::Format, before: &str, entry: &Value) -> Option<String> {
     let text = before.strip_prefix('\u{FEFF}').unwrap_or(before);
     let removed = match format {
         mcp::Format::Json => remove_json(text, &["mcpServers"], entry)?,

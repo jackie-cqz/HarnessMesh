@@ -24,11 +24,18 @@ enum Layout {
     OpenCode2,
 }
 
+pub struct NativeMcpBinding {
+    pub profile_id: uuid::Uuid,
+    pub installation: Option<uuid::Uuid>,
+    pub replace_local: bool,
+    pub switch_required: bool,
+}
+
 pub async fn connect_mcp(
     node: &Path,
     harness: HarnessKind,
     confirm: Option<&str>,
-    profile_id: uuid::Uuid,
+    binding: NativeMcpBinding,
 ) -> Result<McpInstallPreview> {
     if !MCP_INSTALL_KINDS.contains(&harness.as_str()) {
         return Err(MeshError::input("unsupported native MCP client"));
@@ -53,11 +60,14 @@ pub async fn connect_mcp(
     let node = node.to_owned();
     let confirm = confirm.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        let (state, observed_path, _) = profile.evidence(&node, home.as_deref(), search.as_deref());
+        let (state, observed_path, _, _) =
+            profile.evidence(&node, home.as_deref(), search.as_deref());
         let path = match state {
             McpState::NotConfigured if matches!(layout, Layout::OpenCode1 | Layout::OpenCode2) => {
                 // Preserve the user's format. A local JSONC file wins over its JSON counterpart.
-                if profile.sources[0].is_file() && !profile.sources[1].exists() {
+                if profile.sources.len() == 3 {
+                    profile.sources[2].clone()
+                } else if profile.sources[0].is_file() && !profile.sources[1].exists() {
                     profile.sources[0].clone()
                 } else {
                     profile.sources[1].clone()
@@ -70,13 +80,16 @@ pub async fn connect_mcp(
         })?);
         let executable_text = path_text(&executable)?;
         let native_node = crate::prepare::native_path(&node);
-        let args = vec![
+        let mut args = vec![
             "mcp".into(),
             "--data-dir".into(),
             path_text(&native_node)?.to_owned(),
             "--profile".into(),
-            profile_id.to_string(),
+            binding.profile_id.to_string(),
         ];
+        if let Some(installation) = binding.installation {
+            args.extend(["--installation".into(), installation.to_string()]);
+        }
         let mut preview = McpInstallPreview {
             harness,
             state,
@@ -85,8 +98,10 @@ pub async fn connect_mcp(
             args,
             confirm: None,
             installed: false,
+            switch_required: binding.switch_required,
         };
-        if state != McpState::NotConfigured {
+        let replacing = state == McpState::Configured && binding.replace_local;
+        if state != McpState::NotConfigured && !replacing {
             if confirm.is_some() && state != McpState::Configured {
                 return Err(changed());
             }
@@ -95,7 +110,40 @@ pub async fn connect_mcp(
         let target = resolved_file(&path)?;
         let before = mcp::bounded_config(&path)
             .map_err(|_| MeshError::input("native configuration cannot be safely read"))?;
-        let after = layout.insert(before.as_deref(), executable_text, &preview.args)?;
+        let after = if replacing {
+            let original = before.as_deref().ok_or_else(changed)?;
+            let entry = profile
+                .format
+                .entry(original)
+                .ok()
+                .flatten()
+                .ok_or_else(changed)?;
+            let id = mcp::configured_profile_id(&entry).ok_or_else(|| {
+                MeshError::input("remove the unscoped HarnessMesh entry before switching")
+            })?;
+            if id == binding.profile_id
+                && mcp::uuid_arg(&entry, "--installation") == binding.installation
+            {
+                original.to_owned()
+            } else {
+                let removed = super::mcp_detach::remove_entry(profile.format, original, &entry)
+                    .ok_or_else(changed)?;
+                layout.insert(Some(&removed), executable_text, &preview.args)?
+            }
+        } else {
+            layout.insert(before.as_deref(), executable_text, &preview.args)?
+        };
+        let after = if matches!(layout, Layout::Codex) {
+            super::codex_notify::install(
+                &after,
+                &executable,
+                &node,
+                binding.profile_id,
+                binding.installation,
+            )?
+        } else {
+            after
+        };
         if !profile
             .format
             .entry(&after)

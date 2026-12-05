@@ -1067,6 +1067,115 @@ fn checker_exit_survives_rolled_back_seal_and_executor_restart() {
 }
 
 #[test]
+fn schema_31_duplicate_native_profiles_require_owner_selection() {
+    use hmesh_core::native_delegation::{DelegationScope, NativeProfile};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("legacy.sqlite3");
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let single = Uuid::new_v4();
+    let manual = Uuid::new_v4();
+    let node = Uuid::new_v4();
+    let make_profile = |id, harness| NativeProfile {
+        profile_id: id,
+        receiver_agent_id: None,
+        harness,
+        label: format!("Legacy {harness}"),
+        registered_at: Some(10),
+        last_connected_at: Some(10),
+        mcp_verified_at: None,
+        discoverable: true,
+        scope: DelegationScope::CrossComputer,
+        local_generation: 1,
+        cross_generation: 2,
+        detached: false,
+        detached_at: None,
+        detach_cleanup: None,
+        configuration_key: None,
+        installation: None,
+    };
+    drop(Store::open(&path).unwrap());
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("DROP VIEW native_device_projects; DROP TABLE device_grants; DROP TABLE native_agent_primary; PRAGMA user_version=31;")
+            .unwrap();
+        for (id, harness) in [
+            (first, HarnessKind::Pi),
+            (second, HarnessKind::Pi),
+            (single, HarnessKind::Dsh),
+            (manual, HarnessKind::Kimi),
+        ] {
+            let body = serde_json::to_string(&make_profile(id, harness)).unwrap();
+            db.execute(
+                "INSERT INTO native_profiles VALUES (?1, ?2, ?3)",
+                rusqlite::params![id.to_string(), "legacy-digest", body],
+            )
+            .unwrap();
+        }
+    }
+
+    let migrated = Store::open(&path).unwrap();
+    assert_eq!(
+        migrated
+            .primary_native_profile(HarnessKind::Kimi)
+            .unwrap()
+            .unwrap()
+            .profile_id,
+        manual
+    );
+    assert_eq!(
+        migrated
+            .primary_native_profile(HarnessKind::Dsh)
+            .unwrap()
+            .unwrap()
+            .profile_id,
+        single
+    );
+    assert!(
+        migrated
+            .primary_native_profile(HarnessKind::Pi)
+            .unwrap()
+            .is_none()
+    );
+    for id in [first, second] {
+        assert!(migrated.active_native_credential(id).unwrap().is_none());
+        assert!(migrated.native_origin(id, true).is_err());
+    }
+    assert_eq!(
+        migrated
+            .choose_native_primary(node, second)
+            .unwrap()
+            .profile_id,
+        second
+    );
+    assert!(migrated.active_native_credential(second).unwrap().is_some());
+    assert_eq!(migrated.native_origin(second, true).unwrap().generation, 2);
+    let archived = migrated.native_profile(first).unwrap();
+    assert!(archived.detached);
+    assert_eq!(archived.registered_at, Some(10));
+    assert_eq!(archived.scope, DelegationScope::Denied);
+    assert!(migrated.active_native_credential(first).unwrap().is_none());
+    assert!(migrated.choose_native_primary(node, first).is_err());
+    assert_eq!(migrated.native_profiles().unwrap().len(), 4);
+}
+
+#[test]
+fn queued_task_blocks_standalone_receiver_detach() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("node")).unwrap();
+    let receiver = agent(&store, "fixture", temp.path());
+    let task = store
+        .admit(Uuid::new_v4(), &request("fixture", receiver), false, 20)
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::Queued);
+    assert_eq!(
+        store.check_receiver_detach(receiver).unwrap_err().code,
+        ErrorCode::TaskConflict
+    );
+}
+
+#[test]
 fn native_revocation_survives_disconnect_and_fences_approval_queue_and_running() {
     use hmesh_core::native_delegation::{DelegationKind, DelegationScope, NativeProfile};
 
@@ -1093,6 +1202,9 @@ fn native_revocation_survives_disconnect_and_fences_approval_queue_and_running()
                 cross_generation: 0,
                 detached: false,
                 detached_at: None,
+                detach_cleanup: None,
+                configuration_key: None,
+                installation: None,
                 discoverable: false,
             },
             "fixture",

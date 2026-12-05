@@ -136,9 +136,12 @@ try{
  await native.getByRole('button',{name:'预览 MCP 接入',exact:true}).click();
  await confirm(page);
  await inventory.locator('#agent-inventory-install-status').filter({hasText:'MCP 握手通过'}).waitFor();
- assert(JSON.parse(readFileSync(join(clientHome,'mcp.json'),'utf8')).mcpServers.harnessmesh.args[2]===b.mesh.nodeDir,'Panel connected the wrong node');
+ const nativeArgs=JSON.parse(readFileSync(join(clientHome,'mcp.json'),'utf8')).mcpServers.harnessmesh.args;
+ assert(nativeArgs[2]===b.mesh.nodeDir,'Panel connected the wrong node');
  stage='native-profile-permissions';
- const profileId=JSON.parse(readFileSync(join(clientHome,'mcp.json'),'utf8')).mcpServers.harnessmesh.args.at(-1);
+ const profileIndex=nativeArgs.indexOf('--profile');
+ assert(profileIndex>=0&&nativeArgs[profileIndex+1],'Panel did not configure a native profile');
+ const profileId=nativeArgs[profileIndex+1];
  const nativeProfile=inventory.locator('#native-profile-list .entity-card').filter({hasText:profileId});
  const nativeScope=nativeProfile.getByRole('combobox',{name:'委派范围',exact:true});
  const nativeDiscover=nativeProfile.getByRole('checkbox',{name:'向已开启双向发现的配对电脑显示名片'});

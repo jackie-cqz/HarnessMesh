@@ -149,6 +149,7 @@ impl Store {
                 "UPDATE projects SET shared=0 WHERE shared=1;
                  DELETE FROM outbound_input_reviews;
                  DELETE FROM native_receiver_grants;
+                 DELETE FROM device_grants;
                  UPDATE native_receivers SET enabled=0;
                  UPDATE native_discovery SET enabled=0,cards_json=NULL,expires_at=NULL;
                  UPDATE native_profiles SET profile_json=json_set(profile_json,

@@ -5,7 +5,7 @@
 //! [`session_saved`], [`turn_started`] and [`turn_finished`]; other agents
 //! report with `hmesh report` or the `mesh_report` MCP tool. A paired
 //! computer reads this computer's threads, and only speaks for its own.
-use crate::{Actor, ApiResult, AppState, sessions::sharing};
+use crate::{Actor, ApiError, ApiResult, AppState, sessions::sharing};
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
@@ -32,18 +32,36 @@ const SCOPED_PEER_ROUTE: &str = "/hmesh/v1/progress/scoped";
 /// Events of a finished turn read for its digest.
 const DIGEST_EVENTS: usize = 5000;
 
+async fn native_observation_scope(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+) -> ApiResult<hmesh_core::progress::native_usage::Scope> {
+    let profile = observation_profile(&s, &headers, &c)?;
+    Ok(Json(s.store.native_usage_scope(profile)?))
+}
+
+fn observation_profile(
+    s: &AppState,
+    headers: &HeaderMap,
+    c: &ConnectionIdentity,
+) -> std::result::Result<Uuid, ApiError> {
+    crate::native_delegation::caller(s, headers, c)?.ok_or_else(|| {
+        MeshError::new(
+            ErrorCode::Unauthenticated,
+            "native observation needs a profile credential",
+        )
+        .into()
+    })
+}
+
 async fn native_observation(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
     Json(body): Json<hmesh_core::progress::native_usage::Observation>,
 ) -> ApiResult<Value> {
-    let id = crate::native_delegation::caller(&s, &headers, &c)?.ok_or_else(|| {
-        MeshError::new(
-            ErrorCode::Unauthenticated,
-            "native observation needs a profile credential",
-        )
-    })?;
+    let id = observation_profile(&s, &headers, &c)?;
     let profile = s.store.native_profile(id)?;
     let at = now();
     body.validate(at)?;
@@ -976,7 +994,10 @@ async fn peer_threads(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/local/progress", get(board).post(owner_report))
-        .route("/local/progress/native", post(native_observation))
+        .route(
+            "/local/progress/native",
+            get(native_observation_scope).post(native_observation),
+        )
         .route(
             "/local/progress/sessions/{id}/receipt",
             get(execution_receipt),

@@ -55,8 +55,8 @@ const env = {...process.env, HOME:home, USERPROFILE:home, CODEX_HOME:profiles.co
   PI_CODING_AGENT_DIR:profiles.pi, XDG_CONFIG_HOME:join(home,'.config'), CLAUDE_CONFIG_DIR:home,
   OPENCODE_CONFIG:'', OPENCODE_CONFIG_CONTENT:'', PATH:[bin,alternate].join(delimiter)};
 
-async function start(mesh) {
-  const child = spawn(binary, ['--data-dir',mesh.nodeDir,'daemon','start'], {env,stdio:'ignore',windowsHide:true});
+async function start(mesh, daemonEnv=env) {
+  const child = spawn(binary, ['--data-dir',mesh.nodeDir,'daemon','start'], {env:daemonEnv,stdio:'ignore',windowsHide:true});
   nodes.push(child);
   await until(() => {try{return mesh.call(['daemon','status']);}catch{return null;}});
   return child;
@@ -171,6 +171,7 @@ try {
     assert(saved.includes('harnessmesh')&&saved.includes(name==='dsh'?'!!js process.env.UNRELATED_TEST_KEY':'https://existing.invalid'),'An existing config entry was lost');
     if(name==='opencode')assert(saved.includes('// custom OpenCode configuration\r\n'),'JSONC comments or line endings changed');
     if(name==='pi')assert(saved.charCodeAt(0)===0xfeff&&JSON.parse(saved.slice(1)).mcpServers.existing.env.KEY==='fixture-secret','Pi entry or BOM was not preserved');
+    if(name==='codex')assert(saved.startsWith('notify = [')&&saved.includes('"codex-notify"'),'Codex onboarding did not install completion notifications');
     const replay=localMesh.call(['agent','connect-mcp',name,'--confirm',current.confirm]);
     assert(!replay.installed&&replay.state==='configured'&&readFileSync(path,'utf8')===saved,'Retry changed the applied configuration');
   }
@@ -206,7 +207,36 @@ try {
   const configuredNode=new Mesh(binary,connectedPi.harnessmesh.args[2]);
   assert(configuredNode.call(['node','show']).node_id===winningNode.call(['node','show']).node_id&&
     connectedPi.existing.env.KEY==='fixture-secret','Concurrent installation overwrote the winning target or an existing server');
-  console.log(JSON.stringify({passed:true,checks:['no-startup-scan','native-connection-registration','native-configured-target','invalid-config','configuration-secrets-omitted','private-registration','stable-rescan','owner-grants','explicit-binding','lifecycle-preserved-after-restart','outbound-only-preserved','native-install-pi-dsh-opencode-codex-claude','shared-native-acp-identity','initiator-upgrade-preserves-id-and-permissions','stale-native-preview','preserved-configuration','no-override-other-node','idempotent-native-retry','concurrent-native-confirmations'],real_model_calls:0}));
+
+  const switchDir=join(root,'switch-node');
+  mkdirSync(switchDir);
+  const switchNode=new Mesh(binary,switchDir);
+  switchNode.call(['init','--name','switch-node','--port','0']);
+  const oldConfig=join(root,'first-pi-config'),newConfig=join(root,'second-pi-config');
+  const oldDaemon=await start(switchNode,{...env,PI_CODING_AGENT_DIR:oldConfig});
+  const install=switchNode.call(['agent','connect-mcp','pi']);
+  const original=switchNode.call(['agent','connect-mcp','pi','--confirm',install.confirm]);
+  const originalFile=readFileSync(join(oldConfig,'mcp.json'),'utf8');
+  const initialize=JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',
+    params:{protocolVersion:'2025-06-18',clientInfo:{name:'switch-fixture'}}})+'\n';
+  const runMcp=args=>spawnSync(binary,args,{encoding:'utf8',input:initialize,timeout:5000});
+  assert(runMcp(original.args).status===0,'The old configuration could not connect');
+  const originalId=original.args[original.args.indexOf('--profile')+1];
+  switchNode.call(['native','scope',originalId,'local']);
+  const oldDaemonExited=once(oldDaemon,'exit');
+  switchNode.call(['daemon','stop']);
+  await oldDaemonExited;
+  await start(switchNode,{...env,PI_CODING_AGENT_DIR:newConfig});
+  const move=switchNode.call(['agent','connect-mcp','pi']);
+  assert(move.switch_required,'A different native config directory did not require owner confirmation');
+  const moved=switchNode.call(['agent','connect-mcp','pi','--confirm',move.confirm,'--switch']);
+  const [active]=switchNode.call(['native','profiles']);
+  assert(moved.installed&&active.profile_id===originalId&&active.scope==='denied'&&
+    !active.mcp_verified_at&&!active.registered_at,'The new config changed identity or inherited old authority');
+  assert(readFileSync(join(oldConfig,'mcp.json'),'utf8')===originalFile&&runMcp(original.args).status!==0,
+    'The inactive installation was modified or retained a usable credential');
+  assert(runMcp(moved.args).status===0,'The new configuration could not connect');
+  console.log(JSON.stringify({passed:true,checks:['no-startup-scan','native-connection-registration','native-configured-target','invalid-config','configuration-secrets-omitted','private-registration','stable-rescan','owner-grants','explicit-binding','lifecycle-preserved-after-restart','outbound-only-preserved','native-install-pi-dsh-opencode-codex-claude','shared-native-acp-identity','initiator-upgrade-preserves-id-and-permissions','stale-native-preview','preserved-configuration','no-override-other-node','idempotent-native-retry','concurrent-native-confirmations','switch-native-config-directory'],real_model_calls:0}));
 } finally {
   for (const child of nodes.reverse()) {
     if (child.exitCode===null&&child.signalCode===null) {

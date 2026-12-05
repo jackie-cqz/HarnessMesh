@@ -3,13 +3,13 @@
 `hmesh mcp`（或单独的 `hmesh-mcp` 二进制）是一个本机 stdio MCP 服务器。入口的授权取决于启动配置。
 
 1. **HarnessMesh 受管会话**：Daemon 经 ACP 注入 `hmesh mcp`，并为受管进程发放会话范围的凭据。受管进程加载原生配置中的 `hmesh mcp` 时也使用同一凭据。两条入口只可使用获准的目标和自己的子会话，来源电脑及工作范围由 Daemon 核对。
-2. **原生配置档**：使用 `hmesh mcp --profile PROFILE_ID` 连接已绑定的配置档，首次认证连接登记该身份。发起权限由本机 owner 设定，接单端另行授权来源、Agent 和项目。会话目录、历史、回执和进展上报使用同一个配置档身份。
+2. **原生配置档**：使用 `hmesh mcp --profile PROFILE_ID` 连接已绑定的配置档，首次认证连接登记该身份。发起权限由本机 owner 设定，接单端另行授权配对设备。每款受支持的产品在节点上使用一个主身份，会话目录、历史、回执和进展上报沿用该身份。
 3. **原有 owner 入口**：未指定配置档且未在受管会话内运行的 `hmesh mcp` 沿用本机 owner 权限。已有手动配置和旧节点仍可使用这一入口。
 
 ## 前提
 
 - 最省事的是每台电脑跑一次 `hmesh setup`：只想让本机 agent 调用别的电脑，用 `--mcp-only`；还要把本机 agent 共享出去，用 `--full`（见下面「用 hmesh setup 安装」）。手动装就是 `hmesh init` + `hmesh daemon start`。
-- 完成一次配对：面板「配对节点」→「配对新电脑」粘贴对方的配对码，对方批准一次即可（CLI 是 `hmesh pair request --code` 和对方的 `hmesh pair approve`）。配对确认电脑身份。接单端 owner 接着为对端开放具体 Agent 和项目。只装 MCP 的电脑不接受连入，配对必须从它发起。
+- 跨机使用时，在「电脑与授权 → 配对新电脑」配对（CLI 可用 `hmesh pair request --code` 和对方的 `hmesh pair approve`）。配对确认电脑身份。接单端 owner 再为该设备开启任务与会话授权。只装 MCP 的电脑从发起侧主动配对。
 - 完整安装的电脑用 `hmesh agent detect` 看本机装了哪些 ACP agent（`opencode`、`claude-agent-acp`、`codex-acp`、`pi-acp`、`dsh`），再 `hmesh agent register` 登记（`hmesh setup --full` 会替你登记）。登记只做一次 ACP `initialize` 握手，不调用模型。Codex 与 Claude Code 缺少 ACP 适配器时，可在面板的「接收委派」中安装推荐版本。
 
 ## 用 hmesh setup 安装
@@ -57,7 +57,7 @@ Pi 使用当前用户配置档，DSH 使用 `web` 配置档的 Cordis patch，Op
 
 执行端 owner 用 `hmesh native receive AGENT enable` 开启配置档限定的接单，再用 `hmesh native receive AGENT enable --source-node NODE --source-profile PROFILE --project PROJECT` 授予具体来源。可加 `--operation task` 或 `--operation session` 限定操作。远端仍须在配对策略中具备对应 Agent 和项目的使用权。启用配置档限定接单后，新来的旧版远程写请求需要改用经过认证的配置档。原有配对、项目授权和回执保留。
 
-面板可在 Agent 卡片按显示名称选择已发现的来源 Agent，并一并配置目标项目使用权。`mesh_list_agents` 通过配置档接入时，`agents` 的远端项目范围按实际授权筛选，`native_presence` 中仍可查看已共享名片。对端需要具备配置档级目录接口，旧节点的授权状态无法用这一入口确认。
+当前面板在「电脑与授权 → 管理授权」为整台配对设备开启任务与会话访问，覆盖已开启接单的 Agent 自带目录和可用项目。设备级设置优先于旧的逐来源授权；上面的 CLI 命令仍适用于按 Agent 和项目维护的兼容配置。通过配置档调用 `mesh_list_agents` 时，`agents` 按实际授权筛选可用项目，`native_presence` 可查看已交换的名片。
 
 撤回发起授权后，原回执继续可查。跨机回执的 `revocation_delivery` 区分 `pending_delivery` 和 `delivered`。待启动任务需要重新确认原授权。执行端仍等待确认时，回执显示 `execution_wait: waiting_origin_confirmation`。已经开工的执行在收到撤回后按原请求停止。
 
@@ -85,17 +85,15 @@ args = ["mcp", "--profile", "PROFILE_ID"]
 tool_timeout_sec = 660
 ```
 
+### Hermes Agent、Kimi Code CLI 和 MiniMax Code
+
+用 `hmesh native create hermes "Hermes Agent"` 创建原生配置档。Kimi Code CLI 与 MiniMax Code 分别使用 `kimi` 和 `minimax`。将返回的 `profile_id` 填入原生客户端的 stdio MCP 配置，命令使用 HarnessMesh 二进制的绝对路径，参数使用 `--data-dir NODE_DIR mcp --profile PROFILE_ID`。Hermes 在 `mcp_servers` 中配置，Kimi 在原生 `mcp.json` 的 `mcpServers` 中配置，MiniMax 可使用项目的 `.mcp.json`。
+
+客户端连接后再设置委派范围。要接单，可在面板使用同一身份登记其原生 ACP。解除时 HarnessMesh 会撤销旧连接凭据并关闭接单，请在原客户端移除手动配置的条目。再次运行 `native create` 可在已完成清理后恢复原身份，使用新凭据重新连接并授权。
+
 ### 接入与验证范围
 
-| 产品 | 原生 MCP 配置入口 | ACP 执行入口 | 本轮原生客户端连接证据 |
-| --- | --- | --- | --- |
-| Pi | Agent 接入、`agent connect-mcp pi` | `pi-acp` | macOS Pi 1.4.0 的 `pi mcp list` 确认连接 |
-| DeepSeek Harness | Agent 接入、`agent connect-mcp dsh`，适用于 Web 配置档 | `dsh --profile acp` | macOS DSH 0.2.2-rc.5 完成 Web 配置合成，实际 Web 客户端经临时 stdio 观察器读取工具列表 |
-| OpenCode | Agent 接入、`agent connect-mcp opencode` | `opencode acp` | macOS OpenCode 1.19.6 的 `opencode mcp list` 确认连接。V2 配置格式有解析回归 |
-| Claude Code | Agent 接入、`agent connect-mcp claude-code` | `claude-agent-acp` | 现有 setup 回归覆盖用户配置 |
-| Codex | Agent 接入、`agent connect-mcp codex` | `codex-acp` | 现有 setup 回归覆盖用户配置 |
-
-原生连接检查使用隔离配置和本机 Daemon。跨电脑执行、续接和用量的真机验收另行记录。 [真机验收规格](proposals/mcp-first-agent-mesh-spec.md#真实-pidsh-与服务重启)
+八款产品的 ACP 命令与 MCP 接入方式见 [README 的 Agent 表](../README_CN.md#支持的-agent)。本机验收使用 Mac 上两个独立回环节点，逐款验证原生 MCP、ACP 接单、双向委派、解除和重接。DSH 发起端用真实 headless 客户端加载 Web MCP 配置。物理双机的执行、续接和用量见 [历史验收与规格](proposals/mcp-first-agent-mesh-spec.md#真实-pidsh-与服务重启)。
 
 ## 会话和上报工具
 
@@ -332,7 +330,9 @@ Daemon 在准备好的独立工作树中调用固定脚本，不启动 ACP 模�
 
 ## 执行端的开关：直接开始 / 等确认
 
-在执行电脑的「配对节点」卡片打开「本机 Agent 权限」，选择 Agent、项目和权限。新登记的 Agent 默认私有。`discover` 开放目录，`use` 开放预检、一次性任务和新会话，`private` 撤回该范围。使用默认目录也需要该默认项目的授权。共享历史、接收 patch 和读取工件仍各自有授权。
+在执行电脑的「电脑与授权」打开对应电脑的「管理授权」。开启任务与会话授权后，可单独设置「远端任务审批」。新配对的设备需要执行端授权。共享已有会话、接收 patch 和读取受限工件各自有授权。
+
+兼容的逐 Agent CLI 使用 `discover` 开放目录、`use` 开放预检与执行、`private` 撤回对应范围。已有设备级设置时以设备级设置为准。
 
 ```bash
 hmesh peers agent-access PEER_ID --agent AGENT_ID --project PROJECT_ID use
@@ -354,7 +354,7 @@ hmesh relay forget                                           # 不再用任何�
 hmesh pair request --code                                    # 经对方的中继配对：粘贴对方 hmesh pair show 打印的中继配对码
 ```
 
-`confirm` 时，会话停在 `pending_approval`，第一条消息先不发给 agent；本机主人在面板「会话」页点批准，或 `hmesh session approve <会话ID>` 后才开始。设置保存在节点的 `policy.toml` 的 `[peers]` 段，可热加载。
+`confirm` 时，会话停在 `pending_approval`。执行端 owner 在面板「工作待办」批准，或执行 `hmesh session approve <会话ID>` 后开始。审批方式保存在节点 `policy.toml` 的 `[peers]` 段。
 
 撤销配对（`hmesh pair revoke`）立即收回对方的一切能力，并关闭对方在本机打开的会话。
 
