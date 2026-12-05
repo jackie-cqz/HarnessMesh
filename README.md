@@ -1,232 +1,136 @@
 <h1 align="center"><img src="web/panel/brand.svg" width="32" height="32" alt="" align="absmiddle"> HarnessMesh</h1>
 
-**English** | [简体中文](README_CN.md)
+<p align="center"><strong>English</strong> · <a href="README_CN.md">简体中文</a></p>
 
-> **Early and experimental (0.0.x).** Tested on real Macs, and only partly on Linux and Windows. Pair only computers you own; see [Status](#status) and [SECURITY.md](SECURITY.md).
+HarnessMesh lets coding agents delegate work across computers you own. From Pi on your laptop, you can ask DeepSeek Harness on a paired workstation to run a project's tests, then retrieve the result using the original request ID. The same workflow works between agents on one computer.
 
-HarnessMesh connects coding agents across computers you own. From their native clients, agents find authorized peers over MCP, delegate work, resume an existing session, and retrieve the original result. The receiving computer runs the agent over [ACP](https://agentclientprotocol.com). The local panel manages connections and approvals and shows progress.
+The originating agent uses MCP. The receiving computer uses [ACP](https://agentclientprotocol.com) to run its local agent. Use the panel to connect agents, pair computers, grant access, handle approvals, and follow execution.
 
-![HarnessMesh Agent setup showing two independent Pi profiles](docs/images/native-profile-onboarding.png)
+![HarnessMesh Agent onboarding showing the separate MCP and ACP setup steps](docs/images/native-profile-onboarding.png)
 
-## What you get
+## What you can do
 
-- **Connect agents.** Add MCP from the **Agent 接入** panel and restart or reload the native client to register the profile. To accept work, set up ACP for the target agent, validate execution, and grant access by source and project.
-- **Delegate from the native client.** Discover an authorized agent, send work with `mesh_send`, and wait by request ID with `mesh_wait`. You can start work in a permitted project or continue a session you are authorized to use.
-- **Review work across computers.** Select any visible Agent under **电脑与 Agent** to open its reports. **运行与进展** shows session summaries, measured usage, and original receipts. **工作待办** collects approvals you can act on.
-- **Control who can use an agent.** Pair computers, choose what each can discover and use, and require local approval or allow automatic starts. A detached profile loses its authority, while the node owner can still audit old receipts.
-- **Hand off versioned work.** Submit selected Git changes to an isolated worktree, verify which version ran, and recover sealed artifacts by their original request.
-- **Use the network you already have.** Connect over LAN or Tailscale, with an optional relay when a direct connection is unavailable. Model credentials stay on the execution computer.
+- **Delegate in an agent's native client.** Discover available agents and projects, start a new session, or continue a session you have permission to use.
+- **Control access by computer.** Pair devices over a LAN or Tailscale. On the receiving computer, grant task and session access to a paired computer and choose whether its requests require local approval.
+- **Track work and recover results.** See status, the latest authorized reply preview, measured usage, and the original task or session receipt. Use the same request ID when a connection drops.
+- **Hand off changes for testing.** Check a Git commit before execution, deliver selected uncommitted changes to an isolated worktree, and retrieve verified artifacts from the original request.
+- **Connect and disconnect an agent in one place.** MCP and ACP use one primary identity per supported product on each node. The panel shows the steps and status for each capability.
 
-## Screens
+## Quick start
 
-**Open progress by computer and Agent.** The sidebar leads to each Agent's authorized reports. The example below is from two loopback nodes on one Mac, using real Pi and DeepSeek Harness clients.
-
-![The DSH Agent reports that a required fixture is missing](docs/images/native-agent-reports.png)
-
-**Pair with a code.** On studio, open **配对新电脑 → 其他配对方式 → 粘贴对方的码** and paste laptop's pairing code. Studio displays a six-character check code. Enter it in the incoming request on laptop and click **批准**. Both computers finish pairing.
-
-| 1. Send the request | 2. Approve on the other computer |
-|---|---|
-| ![The pairing dialog showing the check code](docs/images/pair-sent.png) | ![The incoming request with the check code typed in](docs/images/pair-approve.png) |
-
-**Pairing nearby.** On a direct network, laptop shows a 6-digit passcode while its 配对新电脑 dialog is open. On studio, the same dialog lists laptop under 附近的电脑 (computers nearby); type the passcode and the two are paired, with nothing to approve.
-
-| 1. laptop shows its passcode | 2. studio chooses laptop and types it |
-|---|---|
-| ![laptop's pairing dialog showing its 6-digit passcode](docs/images/nearby-passcode.png) | ![studio's pairing dialog listing laptop nearby, with the passcode typed in](docs/images/nearby-join.png) |
-
-**Paired computers.** Laptop's card shows its address, connection status and visible agents. From studio you can open laptop's agent directory or require confirmation before its requests run on studio.
-
-![Laptop is trusted and online. Its card shows the request policy and a button to view its remote agents.](docs/images/paired.png)
-
-## How it works
-
-```mermaid
-flowchart LR
-  subgraph A["Your computer"]
-    panel["Panel in your browser<br/>127.0.0.1 only"] --> d1["hmesh daemon"]
-    d1 <-->|ACP| a1["OpenCode · Claude Code<br/>Codex · Pi · DSH · Hermes"]
-    a1 -.->|"MCP: mesh_send"| d1
-  end
-  subgraph B["A paired computer"]
-    d2["hmesh daemon"] <-->|ACP| a2["its agents"]
-  end
-  d1 <==>|"mTLS: LAN · Tailscale"| d2
-  d1 -.->|"when out of reach"| relay["hmesh relay<br/>on a server of your own"]
-  relay -.-> d2
-```
-
-- Each computer runs one **daemon** (`hmesh daemon start`). It starts the agents you registered and keeps sessions, tasks and their events in a local SQLite database.
-- A computer set up with **only MCP** runs the daemon too, but on 127.0.0.1 only: its agents call out, and nothing calls in.
-- The **panel** (`hmesh panel`) listens on 127.0.0.1 only and opens with a private link printed in the terminal. Owner credentials stay in the CLI process.
-- Computers always use TLS 1.3 with mutual authentication, and each side pins the other's certificate fingerprint. No SSH or cloud service is needed. How they find each other:
-
-| Way | When | Notes |
-|---|---|---|
-| LAN, directly | On the same network | Listens on every interface but opens only to networks you trust; a connection from any other network is dropped before TLS |
-| Tailscale | Computers in different places | Works alongside the LAN; only addresses Tailscale itself confirms count as Tailnet |
-| Host name | LAN addresses that change | Paired computers tell each other their host names (by default `<name>.local`). macOS resolves `.local` itself, Linux needs Avahi with nss-mdns, Windows is not tested yet |
-| Recognized on the LAN | The address changed and the name does not resolve | A computer that takes connections announces, on the networks it trusts, a mark only its paired computers can work out (`_hmesh-find._tcp`, a new one every 10 minutes, with no name or fingerprint) |
-| Relay | Both behind NAT, or a Wi-Fi that keeps computers apart | Run `hmesh relay serve` on a server of your own; it passes on the TLS between the two computers and cannot read it |
-| Address set by hand | None of the above | `hmesh peers address`, or 改地址 on the card in the panel |
-
-A call to a paired computer tries the address that worked last, then the card's, then those set by hand, then those it was told, and takes the first that answers. It moves on only while the request has not been sent, so a write is never carried out twice. On a direct network, a computer with pairing open also announces itself to computers nearby over mDNS (`_hmesh._tcp`).
-
-## Get started
-
-You need:
-
-- [Rust](https://rustup.rs) 1.90 or newer.
-- To connect computers: [Tailscale](https://tailscale.com), a network they already share (a LAN, ZeroTier, WireGuard), or a server both can reach (see [docs/cloud-server.md](docs/cloud-server.md)).
-- For a full install: at least one ACP agent you have installed and signed in to yourself.
-
-### Choose how to set up each computer
-
-Every computer runs the same `hmesh` program, set up one of two ways:
-
-| | Only MCP (`--mcp-only`) | Full (`--full`) |
-|---|---|---|
-| Your agents here (Claude Code, Codex, …) call agents on other computers | ✓ | ✓ |
-| Shares this computer's agents with paired computers | — | ✓ |
-| Other computers can connect to it | No | Yes: LAN, Tailscale or a relay |
-| Needs an ACP agent installed here | No | Yes |
-
-Use only MCP on a laptop that just hands work to a stronger machine; use full on the machines that do the work.
+Prebuilt macOS arm64 and Windows x64 development packages are available from the [runtime package workflow](docs/runtime-packages.md). To build from source, use Rust 1.90 or newer.
 
 ```sh
 git clone https://github.com/jackie-cqz/HarnessMesh.git
 cd HarnessMesh
 cargo build --release --locked -p hmesh-cli
-./target/release/hmesh setup --mcp-only     # or: --full
-```
-
-`hmesh setup` finds how other computers reach this one (its Tailscale IP, or with `--network direct` one of its own addresses), creates the node in `~/.harnessmesh` and starts its daemon. With `--full` it also registers each ACP agent installed there. Before it changes anything outside HarnessMesh, it asks:
-
-- whether to start the daemon at login (macOS and Windows);
-- whether to add the MCP server to Claude Code (`claude mcp add -s user harnessmesh`) and to Codex (`~/.codex/config.toml`).
-
-`--connect claude,codex` or `--connect none` answers the second question in advance, and `--startup` or `--no-startup` the first. With nobody to ask (no terminal, or `--json`), an unanswered question means no. Running setup again leaves what is already set up alone. Switching a computer from `--mcp-only` to `--full`, or to another network, later keeps its identity and its pairings.
-
-**Without Tailscale.** Computers on a network they already share can connect directly: `hmesh setup --full --network direct`.
-
-- It listens on every interface but opens only to networks you trust. Setup lists the networks the computer is on for you to pick (the one with the default route first); `--listen 192.168.1.20` trusts that address's network and `--trust 10.0.0.0/24` adds one; if Tailscale runs, it takes your Tailnet too when you agree (`--with-tailscale` answers in advance). With nobody to ask, it trusts only what those options name.
-- A network is known by its subnet and its router's hardware address. When the hardware address cannot be read, it is trusted by its subnet only, and setup, `hmesh networks` and the panel say so: another network with the same subnet would count too.
-- It accepts connections from private networks only unless you name others with `--allow-from`.
-- When the computer's LAN address changes, paired computers hear of it within seconds, with no need to run setup again. On a network it has not trusted, `hmesh networks trust <subnet>` or 信任这个网络 (trust this network) in the panel opens it; `hmesh networks list` shows what is trusted.
-- It answers pairing requests only for 10 minutes after you open 配对新电脑 on it (or run `hmesh pair show`).
-
-An only-MCP computer needs no Tailscale at all; when setup does not find it, it uses the computer's own network.
-
-`hmesh agent detect` lists available ACP executables. The panel can install the recommended Codex, Claude Code, Pi and DeepSeek Harness adapters on the execution computer, or use an existing command. Pi's adapter needs Pi itself installed; DeepSeek Harness needs Node.js 24.9+, and when the default `node` is older the panel uses a newer one it finds on this computer.
-
-| Agent | Command HarnessMesh looks for | Install |
-|---|---|---|
-| OpenCode | `opencode` (runs `opencode acp`) | [opencode.ai](https://opencode.ai) |
-| Claude Code | `claude-agent-acp` | `npm install -g @agentclientprotocol/claude-agent-acp` |
-| Codex | `codex-acp` | `npm install -g @agentclientprotocol/codex-acp` |
-| Pi | `pi-acp` | `npm install -g pi-acp` |
-| DeepSeek Harness | `dsh --profile acp` | `npm install -g @deepseek-ai/dsh@0.2.2-rc.5` (Node.js 24.9+) |
-| Hermes Agent | `hermes acp` (Windows: `hermes.exe acp`) | [Official installer for macOS, Linux and Windows](https://hermes-agent.nousresearch.com/docs/getting-started/installation) |
-| Kimi Code CLI | `kimi acp` | [Kimi Code CLI installation](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html) |
-| MiniMax Code | `mcode acp` | [MiniMax Code installation](https://github.com/MiniMax-AI/minimax-code#quick-start) |
-| Any other ACP agent | the command and arguments you give it | — |
-
-On the computer that will run Hermes, use `hermes model` to configure its provider and model, then run `hermes acp --check` before registering the agent. If the check reports missing ACP dependencies, install the `acp` extra for that Hermes installation. [Hermes ACP guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/acp)
-
-### Pair the computers
-
-Open the panel (`hmesh panel`) and go to **配对节点 → 配对新电脑** (paired computers → pair a new computer):
-
-1. On both computers, expand **其他配对方式** (other pairing methods) if the dialog lists nearby computers. On computer B, select **本机配对码** (this computer’s pairing code) and copy it. On a direct network the dialog also shows how long B keeps pairing open.
-2. On computer A, paste it in the same dialog and send the request. A shows a check code.
-3. On B, type the check code and approve. A finishes by itself.
-
-**On a direct network, computers nearby are listed.** While B has 配对新电脑 open, it shows a 6-digit passcode, and the same dialog on A lists B under **附近的电脑** (computers nearby). Choose B, type its passcode, and both computers are paired: nothing to approve. A passcode allows three tries and works once; after three wrong ones it ends, while the pairing code keeps working. Guest Wi-Fi and some routers block this lookup, and a computer on another subnet is not heard: type its IP address or host name under **其他配对方式 → 按地址配对** (other pairing methods → pair at an address) with the same passcode (without a port, 39880 is used), or use the pairing code above. On the command line: `hmesh pair nearby`, then `hmesh pair join <address>`, which asks for the passcode.
-
-**Through a relay.** When two computers cannot reach each other at all (both behind NAT, or a company Wi-Fi that keeps computers apart), run a relay on a server both can reach:
-
-1. On the server: `hmesh relay serve --listen 0.0.0.0:7443 --dir ~/hmesh-relay --public-address <public IP>:7443` prints a relay code (`hmesh relay show --dir ~/hmesh-relay` prints it again).
-2. On the computer to be reached: run `hmesh relay use` and paste the relay code when asked, so its token stays out of your shell history. It keeps a connection to the relay open, also on a network it does not trust, and its paired computers get the relay with its address list.
-3. To pair the first time: `hmesh pair show` there also prints a relay pairing code (`hmesh-relay://…`), which the panel and `hmesh pair request --code` (paste it when asked) take like any pairing code.
-
-The relay sees which computers talk, when, and how much; it cannot read what they say or pass for either of them. A computer behind the relay takes only the computers it is paired with, and others only while it is pairing. Keep relay codes to yourself: whoever has one can use the relay; after you revoke a computer that had the relay code, give the relay a new token with `hmesh relay show --rotate-token`. So far this has been tried on one computer only, not on a real server. To run it on a cloud server, and for its limits on connections, see [docs/cloud-server.md](docs/cloud-server.md) and [docs/security.md](docs/security.md).
-
-A computer set up with only MCP accepts no connections, so pairing always starts there: it is computer A. Two only-MCP computers cannot pair with each other. The [Tailscale guide](docs/quickstart-tailnet.md) has firewall notes and the command-line equivalents (`hmesh pair show`, `hmesh pair request --code`, `hmesh pair approve`).
-
-### Try it on one computer
-
-No Tailscale needed:
-
-```sh
-./target/release/hmesh agent detect
 ./target/release/hmesh panel --start-daemon
 ```
 
-1. Open the link the panel prints. In **Agent 接入**, choose **接入 Agent**, then select your product.
-2. Open **发起委派**, confirm the MCP setup and reload the native client. To add another configuration of the same product, start the daemon and the native client with the same selected configuration directory, then open the picker. For Pi, use `PI_CODING_AGENT_DIR`.
-3. On the receiving Agent, open **接收委派**, select a project, check ACP, then explicitly verify execution and open the allowed source. From your native client, call `mesh_list_agents` and `mesh_send`. Open **运行与进展** to see the result.
+On Windows, use `target\release\hmesh.exe`. Open the complete local URL printed in the terminal. A fresh node started this way uses loopback for a single-computer trial. Use `--data-dir <absolute-path>` to keep a trial in a separate data directory. The panel uses 127.0.0.1 and the launch link grants owner access to it. Keep that link private.
 
-MCP and ACP handshakes make no model request. Execution verification and delegated work can use a model. Use `--data-dir /absolute/path` for a separate node.
+### Connect a sending agent
 
-Working on HarnessMesh itself? `node scripts/start-tailnet.mjs --name studio` (Node.js 20 or newer) builds the checkout and runs a full node in the foreground; see the [Tailscale guide](docs/quickstart-tailnet.md).
+1. Open **Agent 接入 → 接入 Agent** and choose an installed product.
+2. In **委派与授权 → 发起委派**, preview and confirm the MCP configuration. For products with manual MCP setup, use a local scoped profile and add HarnessMesh in that client.
+3. Reload the native client so it connects. Once it has connected, select **仅本机** for local delegation or **允许跨电脑** for paired computers. New profiles start with delegation disabled.
 
-### Let your own agent use the mesh
+The panel checks the selected product on demand. `hmesh agent inventory` shows cached results, and `hmesh agent scan` runs an explicit scan. A working MCP connection is sufficient for a sending agent. [MCP setup and commands](docs/mcp.md)
 
-Use the panel or `hmesh agent connect-mcp <product>` to preview MCP setup for a supported client. Each new entry uses a native profile with its own delegation permissions. The current client configuration is detected separately from previously registered profiles. See [MCP setup, discovery, and permissions](docs/mcp.md).
+### Enable a receiving agent
 
-## Security in brief
+1. Open **接收委派**, then choose a project directory. You can register several local folders and choose a default session directory. On macOS, hold **⌘** to select multiple folders in the native dialog.
+2. Install the ACP adapter if the panel offers one, then run **检查 ACP 并登记**.
+3. Run **验证运行** and click **确认开启接单** after it passes. Configuration checks and handshakes use no model. Execution verification and delegated work use the receiving agent's model and credentials.
 
-- **Pairing is the trust boundary.** Only paired computers see your agents. Unpaired or revoked computers can neither see nor reach them.
-- **One approval, checked both ways.** The computer that asked trusts the other only after the other computer's owner approves and accepts its certificate.
-- **Pinned certificates.** Every connection uses TLS 1.3 with a pinned certificate. Anonymous routes exist only for the pairing handshake.
-- **Owner controls stay local.** The owner API and the panel listen on loopback only.
-- **Only-MCP computers let nothing in.** They listen on loopback only and refuse every request from another computer, pairing requests included.
-- **Direct networks open pairing on request.** A computer on a LAN or VPN of your own accepts connections only from the networks it allows, and answers pairing requests only for 10 minutes after you open 配对新电脑 on it. Only then does it announce itself nearby. A name heard on the network proves nothing; the one-time passcode on its screen does, checked with SPAKE2 so a wrong guess teaches nothing that could be tried offline.
-- **Open only to trusted networks.** On a computer listening on every interface, a connection from a network you have not trusted is dropped before TLS, and open connections close when a network stops being trusted. Carrier and hotel Wi-Fi also hand out 100.64 addresses; only those Tailscale itself confirms count as Tailnet.
-- **The finding mark gives nothing away.** Only paired computers can work it out; it changes every 10 minutes and carries no name or fingerprint. Revoking a pairing changes the key behind it.
-- **A relay cannot read anything.** Through a relay, the two computers still talk TLS to each other and the relay only passes bytes on. Relay codes and tokens stay out of logs and are read from standard input.
-- **Per-computer access mode.** Each paired computer is either `auto` (its sessions start right away) or `confirm` (you approve first): `hmesh peers access <peer> confirm`.
-- **Keys stay put.** Model keys never leave the agent's computer and are not shown again after saving. HarnessMesh does not read agents' own credential files.
+Local agents can use enabled local receivers when their sending scope allows it. With a paired computer, enable that device's task and session access on the receiving computer. Previously saved sessions can be shared with explicit permissions. [Panel onboarding](docs/local-panel.md#接入本机-agent) · [Session sharing](docs/mcp.md#共享已有会话)
 
-**Limits.** Agents run as your user. If you allow an agent to run shell commands, it can do anything you can on that computer, including using HarnessMesh as the owner. The six-character check code guards against approving the wrong request, not against a determined attacker on the same network (your tailnet or LAN): when it matters, compare the full fingerprint with `hmesh pair approve --expect-fingerprint`. Details are in [security](docs/security.md).
+### Send the first request
 
-## Documentation
+Ask the sending agent in its native client to use the HarnessMesh MCP tools.
 
-| Topic | Document |
+1. Call `mesh_list_agents` and use the target's returned `ref` and an available project.
+2. Call `mesh_send` with `agent`, `project`, and `message`. The tool returns a request ID. For a session continuation, use the permitted `node_id` and `session_id` instead of an agent and project.
+3. Call `mesh_wait` with the same `request_id`. If the receiver requires approval, approve it in **工作待办** on that computer. The original receipt is also available in **运行与进展**.
+
+For structured tasks and Git input, use the [task and artifact tools](docs/mcp.md#结构化任务与回执).
+
+## Supported agents
+
+The MCP column describes how the product connects as a sender. The ACP column describes what runs on a receiving computer.
+
+| Agent | ACP command | MCP setup |
+|---|---|---|
+| OpenCode | `opencode` (`opencode acp`) | Panel writes the native configuration |
+| Claude Code | `claude-agent-acp` | Panel writes the native configuration |
+| Codex | `codex-acp` | Panel writes the native configuration and adds completion reporting |
+| Pi | `pi-acp` | Panel writes the current Pi configuration |
+| DeepSeek Harness | `dsh` (`dsh --profile acp`) | Panel writes the Web profile's MCP patch |
+| Hermes Agent | `hermes` (`hermes acp`) | Manual stdio MCP configuration |
+| Kimi Code CLI | `kimi` (`kimi acp`) | Manual stdio MCP configuration |
+| MiniMax Code | `mcode` (`mcode acp`) | Manual stdio MCP configuration |
+| Other ACP agents | Command and arguments you provide | Depends on the client |
+
+Pi, Codex, and Claude Code use separate ACP adapters in addition to the native client. The panel can install recommended adapters for those products and an execution runtime for DeepSeek Harness. The other named products expose ACP through their own CLI. DeepSeek Harness needs Node.js 24.9 or newer. Configure model settings in the native client, or use `hmesh agent service` for supported standalone execution settings. [Adapter installation and requirements](docs/local-panel.md#安装-acp-适配器) · [Manual MCP setup](docs/mcp.md#手动接入)
+
+Switching the client configuration for a product requires confirmation and fresh grants. To disconnect an agent, open its **接入检查** tab and choose **解除接入**. HarnessMesh revokes the profile, removes managed MCP settings, and stops the receiving side. It cleans up ACP dependencies it owns when they are no longer used. Remove manually configured MCP entries in the native client. A retry runs the unfinished cleanup steps. Reconnecting the same product reuses its identity and requires a new connection and consent. The node owner can still inspect historical receipts.
+
+## Connect two computers
+
+Run `hmesh setup --full` on a computer that receives work. Use `--network direct` for an approved LAN or VPN, or `--network tailscale` for Tailnet connectivity. Use `hmesh setup --mcp-only` on a sending-only computer. That node can initiate pairing and delegation without accepting inbound connections.
+
+### Pair the computers
+
+1. Go to **电脑与授权 → 配对新电脑**. On a supported direct network you can select a nearby device and enter the one-time passcode shown on that device. You can also paste its pairing code and check the incoming approval.
+2. On the receiver, open **管理授权** for the paired device and enable task and session access. This covers enabled receivers and their eligible project directories. Pairing and device authorization are separate steps.
+3. Set the device's inbound approval policy. **工作待办** is where the receiving owner approves work in confirmation mode. Sharing existing session content, handing over patches, and retrieving restricted artifacts have their own controls.
+
+HarnessMesh uses mutual TLS with pinned certificates between peers. For two computers that cannot connect directly, an optional self-hosted relay forwards encrypted traffic. Keep pairing and relay codes private. [LAN and Tailscale](docs/quickstart-tailnet.md) · [Relay setup](docs/cloud-server.md) · [Security](docs/security.md)
+
+## Follow work in the panel
+
+| Page | Use it to |
 |---|---|
-| The panel, page by page | [docs/local-panel.md](docs/local-panel.md) |
-| Agents calling agents (MCP tools, limits, manual setup) | [docs/mcp.md](docs/mcp.md) |
-| Two computers over Tailscale, or directly on a LAN or VPN | [docs/quickstart-tailnet.md](docs/quickstart-tailnet.md) |
-| Two computers behind NAT, through a cloud server | [docs/cloud-server.md](docs/cloud-server.md) |
-| Command-line walkthrough on one computer | [docs/quickstart-v0.md](docs/quickstart-v0.md) |
-| Security model | [docs/security.md](docs/security.md) |
-| Tasks, templates, workflows, usage and budgets | [docs/development-workflows.md](docs/development-workflows.md) |
-| Backups, upgrades, worktrees and queueing | [docs/local-reliability.md](docs/local-reliability.md) |
-| Managed HTTP services and tunnels | [docs/managed-services.md](docs/managed-services.md) |
-| Prebuilt runtime packages (no Rust needed) | [docs/runtime-packages.md](docs/runtime-packages.md) |
-| Wire protocol | [docs/protocol.md](docs/protocol.md) |
-| Two-node Agent acceptance on one Mac | [Test plan](docs/local-agent-mesh-acceptance.md) · [Acceptance report](docs/evidence/local-agent-mesh-acceptance-2026-12-04.html) |
-| What is built and what has been accepted on real hardware | [docs/implementation-status.md](docs/implementation-status.md) |
+| **运行与进展** | See session summaries, the latest authorized reply preview, measured usage, and original receipts. Select an agent in the sidebar to view its reports. |
+| **工作待办** | Handle local pairing requests, task and session approvals, tool permissions, and artifact acceptance. |
+| **Agent 接入** | Connect local clients, enable reception, manage execution directories and reporting, and disconnect an agent. |
+| **电脑与授权** | Pair computers, check connectivity, grant or revoke access, and share existing sessions. |
 
-## Development
+![A DeepSeek Harness progress report from an isolated two-node test](docs/images/native-agent-reports.png)
+
+Managed sessions record progress from ACP. Native clients can also report with `mesh_report`, completion hooks, or a supported usage observer. Codex records completion status by default, and its latest reply preview is opt-in. Token totals, cache reads and writes, and costs are shown when the client reports them. Cache hit rates require comparable inputs. [Progress, usage, and privacy](docs/progress-reports.md)
+
+## More documentation
+
+| Topic | Guide |
+|---|---|
+| One-computer CLI walkthrough | [Quickstart](docs/quickstart-v0.md) |
+| Requests, shared sessions, worktrees, and artifacts | [MCP tools](docs/mcp.md) |
+| Upgrades, backup, and recovery | [Local reliability](docs/local-reliability.md) |
+| Templates, workflows, and budgets | [Development workflows](docs/development-workflows.md) |
+| Managed HTTP services and tunnels | [Managed services](docs/managed-services.md) |
+| Wire protocol and compatibility | [Protocol](docs/protocol.md) |
+| Test coverage and earlier separate-device checks | [Implementation status](docs/implementation-status.md) · [Two-node test plan](docs/local-agent-mesh-acceptance.md) |
+
+## Development and validation
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked -p hmesh-cli -p hmesh-fixture
-npm ci && npx playwright install chromium
-npm run test:panel
+npm ci --ignore-scripts
+npx playwright install chromium
 npm run test:guided-onboarding
 npm run test:progress-panel
 ```
 
-None of the checks call a model or read your agent configuration. They use `test-support/hmesh-fixture`, a scripted ACP agent; a run with it never counts as a real agent run. A real agent run needs a separate, explicit opt-in and your own credentials.
+The automated suite uses isolated nodes and protocol fixtures without model calls. Real-client acceptance on one Mac used two separate loopback nodes to check all eight named products through onboarding, bidirectional delegation, disconnection, and reconnection. The macOS native folder dialog was also checked for adding two folders at once, making zero writes on cancel, and adding a folder after reopening.
 
 ## Status
 
-Version 0.0.2. Developed on macOS; the CI workflow covers macOS, Windows and Linux. The panel's interface is in Chinese. Runtime packages are unsigned development builds without an installer or automatic updates.
+HarnessMesh is an experimental 0.0.x project. CI tests macOS, Windows, and Linux. The panel is in Chinese. Agent processes run as the execution computer's user, so pair computers you own and choose directories you intend to make available. Use the [maintenance guide](docs/local-reliability.md) to back up an existing node before upgrading it.
 
 ## License
 
-Apache License 2.0; see [LICENSE](LICENSE). Notices for code and icons from other projects are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+[Apache License 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Vulnerability reporting](SECURITY.md)

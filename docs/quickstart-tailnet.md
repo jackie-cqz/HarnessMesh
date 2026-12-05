@@ -1,6 +1,6 @@
 # Windows ↔ Mac：Tailscale 直连
 
-两台电脑各自在本机启动 HarnessMesh。会话、任务、事件、产物核验和受管 HTTP RPC 使用 Tailnet TCP + TLS 1.3/mTLS，不需要 SSH。配对之后，在任一台电脑的面板「会话」页就能直接和另一台电脑上的 agent 对话。
+两台电脑各自在本机启动 HarnessMesh。会话、任务、事件、工件核验和受管 HTTP RPC 使用 Tailnet TCP 与 TLS 1.3/mTLS。完成配对和设备授权后，从发起端的原生 Agent 通过 MCP 派活，在面板「运行与进展」核对回执。操作步骤见 [两台电脑接入方式](../README_CN.md#连接两台电脑)。
 
 下面的历史记录早于 ACP 迁移：2026-10-30 已完成 [Windows → Mac 的真实 Pi/Flash 任务](tailnet-mac-smoke.md)：本机批准、write/read、五字段 JSON/hash、同请求去重和事件补读通过。[Mac → Windows 的 DSH/Pro 执行端检查](tailnet-reverse-smoke.md) 也已通过 write/read 和独立 JSON/hash；Mac 发起端的反向读取/补读结论、完整工作区测试和前后端受管服务联调仍待独立验收。
 
@@ -68,7 +68,7 @@ node .\scripts\start-tailnet.mjs
 
 ## 配对和首条任务
 
-最简单的是用面板：Mac 打开面板「配对节点」→「配对新电脑」，复制「这台电脑的配对码」发给自己；Windows 在同一个弹窗里粘贴它、点「发出配对申请」，弹窗显示 6 位校验码；Mac 的「配对节点」页（或「工作待办」）出现这条申请，输入校验码后点「批准」。Windows 几秒内自动完成，两边就都配好了。申请 5 分钟内有效，过期重新申请。
+在 Mac 打开「电脑与授权 → 配对新电脑」，复制本机配对码。在 Windows 的同一个弹窗粘贴该配对码并提交。到 Mac 的「工作待办」打开配对申请，输入 Windows 显示的校验码后批准。申请过期时，重新发起即可。
 
 只用命令行时，先在 Mac 本机取配对码（`pair show` 的 `pair_code`，形如 `hmesh://100.80.20.12:39880/<Mac指纹>`），Windows 请求 Mac：
 
@@ -84,9 +84,9 @@ Mac 核对 Windows 的完整指纹后批准，Windows 不需要再批准：
 "$HM" --data-dir "$MAC_NODE" pair approve <Windows请求ID> --expect-fingerprint <Windows指纹>
 ```
 
-配对完成后不需要写 policy：两边都能看到对方的 agent。在 Windows 打开面板，进入「会话」→「新会话」，电脑选 Mac、Agent 选 `mac-a-opencode` 之类，写第一条消息即可。agent 要用工具时，权限请求出现在**你打开会话的那台电脑**的面板里，点「允许一次」或「拒绝」。
+在 Mac 的「Agent 接入」配置接单 Agent、验证运行并开启接单。然后在「电脑与授权 → 管理授权」为 Windows 开启任务与会话访问。在 Windows 上给发起端接入 MCP，把委派范围设为「允许跨电脑」，再用原生客户端调用 `mesh_list_agents`、`mesh_send` 和 `mesh_wait`。需要执行端处理的工具权限在 Mac 的「工作待办」里。
 
-只用命令行时：
+维护或诊断时也可用 CLI 直接查看 Agent 和开会话。以下命令使用本机 owner 身份，仍需目标项目的相应权限：
 
 ```powershell
 & $hmesh --data-dir $node agents list --all
@@ -94,7 +94,7 @@ Mac 核对 Windows 的完整指纹后批准，Windows 不需要再批准：
 & $hmesh --data-dir $node session events <Session-ID> --wait 10
 ```
 
-想让 Mac 先批准再开始，在 Mac 上执行 `hmesh peers access <Windows节点> confirm`；之后 Windows 打开的会话会停在「等待批准」，Mac 在面板或用 `hmesh session approve <Session-ID>` 批准。发出消息就会调用模型并可能产生费用。
+要先由 Mac 批准，在「管理授权」开启远端任务审批，或运行 `hmesh peers access <Windows节点> confirm`。Windows 开的会话会等待批准，Mac owner 可在「工作待办」或用 `hmesh session approve <Session-ID>` 批准。开始执行会调用模型并可能产生费用。
 
 受管服务复用 [HTTP 配置](managed-services.md)，**Tailnet 路径跳过 tunnel add**；后端继续仅在 Mac 回环监听，经 HarnessMesh mTLS 转发到 Windows 的回环 endpoint。服务租约和重启/修复预算不变。
 
