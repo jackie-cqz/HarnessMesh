@@ -1,10 +1,12 @@
 //! Passive local configuration discovery and model-free ACP initialization.
+mod codex_notify;
 mod mcp;
 mod mcp_detach;
 mod mcp_install;
 
+pub use codex_notify::enable_codex_notifications;
 pub use mcp_detach::{disconnect_mcp, legacy_mcp_clients};
-pub use mcp_install::connect_mcp;
+pub use mcp_install::{NativeMcpBinding, connect_mcp};
 
 use hmesh_core::{
     AgentConfig, ProbeReport,
@@ -150,6 +152,31 @@ pub fn selected(data_dir: &Path, harness: HarnessKind) -> Option<Candidate> {
     discover_matching(data_dir, Some(harness)).pop()
 }
 
+pub fn native_configuration_key(harness: HarnessKind) -> Option<String> {
+    let profile = mcp::profile(harness, user_home().as_deref())?;
+    Some(configuration_key(harness, &profile.identity))
+}
+
+fn configuration_key(harness: HarnessKind, identity: &Path) -> String {
+    let canonical = identity.ancestors().find_map(|parent| {
+        let root = std::fs::canonicalize(parent).ok()?;
+        let suffix = identity.strip_prefix(parent).ok()?;
+        Some(if suffix.as_os_str().is_empty() {
+            root
+        } else {
+            root.join(suffix)
+        })
+    });
+    hmesh_security::sha256_hex(
+        format!(
+            "{}\n{}",
+            harness.as_str(),
+            canonical.as_deref().unwrap_or(identity).display()
+        )
+        .as_bytes(),
+    )
+}
+
 fn discover_matching(data_dir: &Path, selected: Option<HarnessKind>) -> Vec<Candidate> {
     let search = std::env::var_os("PATH");
     let selected_catalog = selected.map(|harness| [harness.spec()]);
@@ -181,8 +208,13 @@ fn discover_matching(data_dir: &Path, selected: Option<HarnessKind>) -> Vec<Cand
                 None => adapter.as_ref().map(|value| value.executable.clone()),
             };
             let profile = mcp::profile(harness, home.as_deref());
-            let (mcp, mcp_config, native_profile_id) = profile.as_ref().map_or(
-                (hmesh_core::agent_inventory::McpState::Manual, None, None),
+            let (mcp, mcp_config, native_profile_id, mcp_installation) = profile.as_ref().map_or(
+                (
+                    hmesh_core::agent_inventory::McpState::Manual,
+                    None,
+                    None,
+                    None,
+                ),
                 |profile| profile.evidence(data_dir, home.as_deref(), search.as_deref()),
             );
             let identity = profile
@@ -190,13 +222,12 @@ fn discover_matching(data_dir: &Path, selected: Option<HarnessKind>) -> Vec<Cand
                 .map(|profile| profile.identity.as_path())
                 .or(home.as_deref())
                 .unwrap_or(data_dir);
-            let profile_id = hmesh_security::sha256_hex(
-                format!("{}\n{}", harness.as_str(), identity.display()).as_bytes(),
-            );
+            let profile_id = configuration_key(harness, identity);
             Candidate {
                 entry: AgentInventoryEntry {
                     profile_id,
                     native_profile_id,
+                    mcp_installation,
                     harness,
                     product_path,
                     adapter_path: adapter.as_ref().map(|value| value.executable.clone()),

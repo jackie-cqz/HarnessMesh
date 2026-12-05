@@ -380,7 +380,7 @@ pub fn tools() -> Value {
     let defs = [
         (
             "mesh_list_agents",
-            "List the agents registered on this computer and on every paired computer. Use an agent's `ref` (node/agent) with mesh_send.",
+            "Discover available agents on this and paired computers. Use a ready entry from agents with mesh_send. Discovery does not send work or create a result.",
             json!({"node":{"type":"string","maxLength":MAX_REFERENCE_BYTES,"description":"Only list this node (name or node ID)."}}),
             vec![],
             true,
@@ -553,13 +553,14 @@ struct BoundContext {
 
 impl OwnerBackend {
     pub fn load(directory: &Path) -> anyhow::Result<Self> {
-        Self::load_entrypoint(directory, None, None)
+        Self::load_entrypoint(directory, None, None, None)
     }
 
     fn load_entrypoint(
         directory: &Path,
         explicit: Option<Uuid>,
         native: Option<Uuid>,
+        installation: Option<Uuid>,
     ) -> anyhow::Result<Self> {
         use hmesh_core::progress::{MANAGED_MCP_ENV, MANAGED_MCP_SCHEME, SESSION_ENV};
         let inherited = std::env::var_os(SESSION_ENV);
@@ -595,8 +596,12 @@ impl OwnerBackend {
         Instance::load(directory)?;
         let profile = native.filter(|_| session.is_none());
         let credential = if let Some(profile) = profile {
-            use hmesh_core::native_delegation::{BEARER_SCHEME, PROFILE_DIRECTORY};
-            let path = directory.join(PROFILE_DIRECTORY).join(profile.to_string());
+            use hmesh_core::native_delegation::{
+                BEARER_SCHEME, PROFILE_DIRECTORY, profile_credential_name,
+            };
+            let path = directory
+                .join(PROFILE_DIRECTORY)
+                .join(profile_credential_name(profile, installation));
             let info = std::fs::symlink_metadata(&path)?;
             anyhow::ensure!(
                 info.is_file() && !info.file_type().is_symlink() && info.len() == 64,
@@ -935,7 +940,7 @@ impl OwnerBackend {
                         "last_observed_at":card.last_observed_at,"accepts_delegation":accepts,
                         "status":if accepts {"available"} else if card.stale || (!node.reachable && card.accepts_delegation) {"unreachable"} else {"not_available_to_caller"}})
                     }))
-                    .collect::<Vec<_>>(),"nodes":summary,"hint":"Pass an agent's ref to mesh_send."}),
+                    .collect::<Vec<_>>(),"nodes":summary,"hint":"Use a ready agent's ref with mesh_send to start work, then follow its receipt with mesh_wait."}),
                 )
             }
             ToolCall::Send(args) => {
@@ -1714,32 +1719,62 @@ fn empty_arguments() -> Value {
 /// Serve MCP over stdin/stdout until stdin closes. Nothing but JSON-RPC frames
 /// is written to stdout. `session` binds the tools to one HarnessMesh session.
 pub async fn serve_stdio(data_dir: &Path, session: Option<Uuid>) -> anyhow::Result<()> {
-    serve_stdio_profile(data_dir, session, None).await
+    serve_stdio_profile(data_dir, session, None, None).await
 }
 
 pub async fn observe_native(
     data_dir: &Path,
     profile: Uuid,
+    installation: Option<Uuid>,
     observation: &hmesh_core::progress::native_usage::Observation,
 ) -> anyhow::Result<Value> {
-    let backend = OwnerBackend::load_entrypoint(data_dir, None, Some(profile))?;
+    Ok(native_observer_client(data_dir, profile, installation)
+        .await?
+        .post("/local/progress/native", observation)
+        .await?)
+}
+
+pub async fn observe_native_with_note(
+    data_dir: &Path,
+    profile: Uuid,
+    installation: Option<Uuid>,
+    mut observation: hmesh_core::progress::native_usage::Observation,
+    note: impl FnOnce() -> Option<String>,
+) -> anyhow::Result<()> {
+    use hmesh_core::progress::native_usage::Scope;
+    let client = native_observer_client(data_dir, profile, installation).await?;
+    match client.get::<Scope>("/local/progress/native").await {
+        Ok(Scope::Content) => observation.note = note(),
+        Ok(Scope::Off) => return Ok(()),
+        // Older Daemons accept observations, so keep metadata reporting available.
+        _ => observation.note = None,
+    }
+    client
+        .post::<_, Value>("/local/progress/native", &observation)
+        .await?;
+    Ok(())
+}
+
+async fn native_observer_client(
+    data_dir: &Path,
+    profile: Uuid,
+    installation: Option<Uuid>,
+) -> anyhow::Result<Client> {
+    let backend = OwnerBackend::load_entrypoint(data_dir, None, Some(profile), installation)?;
     anyhow::ensure!(
         backend.profile == Some(profile),
         "native observation is unavailable inside a managed Agent"
     );
-    Ok(backend
-        .connect()
-        .await?
-        .post("/local/progress/native", observation)
-        .await?)
+    Ok(backend.connect().await?)
 }
 
 pub async fn serve_stdio_profile(
     data_dir: &Path,
     session: Option<Uuid>,
     profile: Option<Uuid>,
+    installation: Option<Uuid>,
 ) -> anyhow::Result<()> {
-    let backend = OwnerBackend::load_entrypoint(data_dir, session, profile)?;
+    let backend = OwnerBackend::load_entrypoint(data_dir, session, profile, installation)?;
     let mut protocol = Protocol::new(backend);
     let mut input = tokio::io::stdin();
     let mut output = tokio::io::stdout();

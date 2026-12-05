@@ -220,6 +220,18 @@ async fn set_session_default(
     ))
 }
 
+async fn set_agent_workspace(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(agent): Path<Uuid>,
+    Json(workspace): Json<AgentWorkspace>,
+) -> ApiResult<AgentWorkspace> {
+    s.owner(&headers, &c)?;
+    s.store.set_agent_workspace(agent, &workspace)?;
+    Ok(Json(workspace))
+}
+
 /// Start the agent in `cwd` (or its own directory) and read its sessions.
 async fn read_history(
     s: &AppState,
@@ -607,10 +619,10 @@ async fn adopt_native(
     validate_project_id(&id)?;
     validate_agent_session_id(&body.agent_session_id)?;
     let project = s.store.project(&id)?;
-    if project.hidden || !project.shared {
+    if project.hidden {
         return Err(err(
             ErrorCode::PermissionDenied,
-            "share the project's directory before adopting a conversation via this entry",
+            "make the project visible locally before adopting a conversation",
         ));
     }
     let (card, config) = s.store.agent(body.agent_id)?;
@@ -626,10 +638,10 @@ async fn adopt_native(
             )
         })?;
     let current = s.store.project(&id)?;
-    if current.hidden || !current.shared || current.path != project.path {
+    if current.hidden || current.path != project.path {
         return Err(err(
             ErrorCode::TaskConflict,
-            "the project's sharing or directory changed while reading native history",
+            "the project's visibility or directory changed while reading native history",
         ));
     }
     Ok(Json(
@@ -777,13 +789,19 @@ pub(crate) fn visible_shared_projects(
     } else {
         s.store.effective_agent_access(actor.node_id)?
     };
+    let device_projects = if actor.owner {
+        vec![]
+    } else {
+        s.store.device_receiver_projects(actor.node_id)?
+    };
     Ok(projects(s)?
         .into_iter()
         // Hidden projects are not offered, here as on this computer.
         .filter(|p| {
-            p.shared
-                && !p.hidden
-                && (actor.owner || grants.iter().any(|g| g.project_id == p.project_id))
+            !p.hidden
+                && ((p.shared
+                    && (actor.owner || grants.iter().any(|g| g.project_id == p.project_id)))
+                    || device_projects.contains(&p.project_id))
         })
         .map(|p| SharedProject {
             project_id: p.project_id,
@@ -794,6 +812,7 @@ pub(crate) fn visible_shared_projects(
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/local/agents/{id}/workspace", post(set_agent_workspace))
         .route(
             "/local/agents/{id}/session-default",
             post(set_session_default),

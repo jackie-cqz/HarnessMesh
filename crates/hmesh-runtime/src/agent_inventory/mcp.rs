@@ -49,13 +49,13 @@ pub(super) fn profile(kind: HarnessKind, home: Option<&Path>) -> Option<Profile>
         "opencode" => {
             let global = directory("XDG_CONFIG_HOME", ".config").join("opencode");
             let mut sources = vec![global.join("opencode.json"), global.join("opencode.jsonc")];
-            if let Some(path) = std::env::var_os("OPENCODE_CONFIG")
+            let explicit = std::env::var_os("OPENCODE_CONFIG")
                 .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-            {
-                sources.push(path);
+                .filter(|path| path.is_absolute());
+            if let Some(path) = &explicit {
+                sources.push(path.clone());
             }
-            (global, sources, Format::OpenCode)
+            (explicit.unwrap_or(global), sources, Format::OpenCode)
         }
         "dsh" => {
             let base = directory("DSH_HOME", ".dsh");
@@ -81,7 +81,12 @@ impl Profile {
         node: &Path,
         home: Option<&Path>,
         search: Option<&OsStr>,
-    ) -> (McpState, Option<PathBuf>, Option<uuid::Uuid>) {
+    ) -> (
+        McpState,
+        Option<PathBuf>,
+        Option<uuid::Uuid>,
+        Option<uuid::Uuid>,
+    ) {
         let mut entry = None;
         let mut source = self.sources.first().cloned();
         for file in &self.sources {
@@ -93,7 +98,7 @@ impl Profile {
                     source = Some(file.clone());
                 }
                 Ok(_) => {}
-                Err(()) => return (McpState::Unresolved, Some(file.clone()), None),
+                Err(()) => return (McpState::Unresolved, Some(file.clone()), None, None),
             }
         }
         if matches!(self.format, Format::OpenCode)
@@ -101,7 +106,7 @@ impl Profile {
             && !content.trim().is_empty()
         {
             if content.len() as u64 > LIMIT {
-                return (McpState::Unresolved, None, None);
+                return (McpState::Unresolved, None, None, None);
             }
             match self.format.entry(&content) {
                 Ok(Some(value)) => {
@@ -109,7 +114,7 @@ impl Profile {
                     source = None;
                 }
                 Ok(None) => {}
-                Err(()) => return (McpState::Unresolved, None, None),
+                Err(()) => return (McpState::Unresolved, None, None, None),
             }
         }
         let state = entry.as_ref().map_or(McpState::NotConfigured, |entry| {
@@ -118,16 +123,23 @@ impl Profile {
         let identity = (state == McpState::Configured)
             .then(|| entry.as_ref().and_then(configured_profile_id))
             .flatten();
-        (state, source, identity)
+        let installation = identity
+            .and(entry.as_ref())
+            .and_then(|entry| uuid_arg(entry, "--installation"));
+        (state, source, identity, installation)
     }
 }
 
 pub(super) fn configured_profile_id(entry: &Value) -> Option<uuid::Uuid> {
+    uuid_arg(entry, "--profile")
+}
+
+pub(super) fn uuid_arg(entry: &Value, flag: &str) -> Option<uuid::Uuid> {
     let argv = entry["args"]
         .as_array()
         .or_else(|| entry["command"].as_array())?;
     argv.windows(2)
-        .find(|pair| pair[0] == "--profile")
+        .find(|pair| pair[0] == flag)
         .and_then(|pair| uuid::Uuid::parse_str(pair[1].as_str()?).ok())
 }
 
@@ -323,6 +335,26 @@ pub(super) fn stdio_target(
         | ["--data-dir", path, "mcp", "--profile", id]
             if uuid::Uuid::parse_str(id).is_ok() =>
         {
+            Some(PathBuf::from(path))
+        }
+        [
+            "mcp",
+            "--data-dir",
+            path,
+            "--profile",
+            id,
+            "--installation",
+            installation,
+        ]
+        | [
+            "--data-dir",
+            path,
+            "mcp",
+            "--profile",
+            id,
+            "--installation",
+            installation,
+        ] if uuid::Uuid::parse_str(id).is_ok() && uuid::Uuid::parse_str(installation).is_ok() => {
             Some(PathBuf::from(path))
         }
         ["mcp", flag] | [flag, "mcp"] => flag.strip_prefix("--data-dir=").map(PathBuf::from),

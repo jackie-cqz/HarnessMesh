@@ -14,6 +14,7 @@ mod addresses;
 mod agent_access;
 mod agent_inventory;
 mod development;
+mod device_grants;
 mod execution_ledger;
 mod input_patches;
 pub mod native_delegation;
@@ -47,7 +48,7 @@ pub struct Store {
     artifact_retention_seconds: u32,
 }
 /// The database schema this build creates and reads (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 34;
 /// Event kind of a message sent while a session's earlier history is not
 /// loaded yet. Stored at once; shown as a `user_message` after the history
 /// (see `Store::release_queued_messages`).
@@ -151,6 +152,9 @@ impl Store {
                 include_str!("../migrations/029_evidence_retention.sql"),
                 include_str!("../migrations/030_native_children.sql"),
                 include_str!("../migrations/031_native_usage.sql"),
+                include_str!("../migrations/032_native_primary.sql"),
+                include_str!("../migrations/033_device_grants.sql"),
+                include_str!("../migrations/034_manual_native_primary.sql"),
             ];
             for migration in migrations.iter().skip(version as usize) {
                 tx.execute_batch(migration).map_err(internal)?;
@@ -340,6 +344,11 @@ impl Store {
     /// must not quietly trust that computer again.
     pub fn revoke_peer(&self, node_id: Uuid) -> Result<()> {
         self.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM device_grants WHERE peer_id=?1",
+                [node_id.to_string()],
+            )
+            .map_err(internal)?;
             tx.execute(
                 "DELETE FROM outbound_input_reviews WHERE target_node_id=?1",
                 [node_id.to_string()],
@@ -682,6 +691,29 @@ impl Store {
                 Uuid::new_v4(),
             )?;
             Ok(())
+        })
+    }
+    pub fn set_agent_workspace(
+        &self,
+        id: Uuid,
+        workspace: &hmesh_core::projects::AgentWorkspace,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            let text: String = tx.query_row(
+                "SELECT config_json FROM agents WHERE agent_id=?1 AND NOT EXISTS(SELECT 1 FROM retired_agents WHERE agent_id=?1)",
+                [id.to_string()], |row| row.get(0),
+            ).optional().map_err(internal)?.ok_or_else(|| MeshError::input("select an active Agent"))?;
+            let mut config: AgentConfig = decode(&text)?;
+            if hmesh_core::projects::AgentWorkspace::from(&config.project) == *workspace {
+                return Ok(());
+            }
+            ensure_agent_tasks_idle(tx, id)?;
+            config.project.workspace_mode = workspace.workspace_mode.clone();
+            config.project.git_executable = workspace.git_executable.clone();
+            config.project.required_checkout_paths = workspace.required_checkout_paths.clone();
+            config.validate()?;
+            tx.execute("UPDATE agents SET config_json=?1 WHERE agent_id=?2", params![encode(&config)?, id.to_string()]).map_err(internal)?;
+            audit_in(tx,None,"agent.workspace",&id.to_string(),&workspace.workspace_mode,Uuid::new_v4())
         })
     }
     pub fn request_cancel(&self, id: Uuid) -> Result<TaskRecord> {

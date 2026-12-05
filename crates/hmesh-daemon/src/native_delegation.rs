@@ -1,8 +1,9 @@
 //! Keeps native profile credentials and peer control exchange outside owner RPCs.
 use super::*;
 use hmesh_core::native_delegation::{
-    BEARER_SCHEME, DelegationKind, DelegationScope, NativeProfile, OriginAuthorization,
-    PROFILE_DIRECTORY, PresenceCard, RequestBinding, StartCheck,
+    BEARER_SCHEME, DelegationKind, DelegationScope, DeviceDirectoryChange, DeviceGrant,
+    NativeProfile, OriginAuthorization, PROFILE_DIRECTORY, PresenceCard, RequestBinding,
+    StartCheck, profile_credential_name,
 };
 use ring::hmac;
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/local/native/receivers/{id}",
             get(receiver_settings).post(set_receiver),
         )
+        .route("/local/peers/{id}/device-grant", post(set_device_grant))
         .route(
             "/local/native/discovery/{id}",
             get(cached_cards).post(set_discovery),
@@ -35,6 +37,26 @@ pub(super) fn routes() -> Router<AppState> {
             "/hmesh/v1/native/requests/{kind}/{id}/waiting-origin",
             get(waiting_origin),
         )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceGrantChange {
+    enabled: bool,
+}
+
+async fn set_device_grant(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(peer): Path<Uuid>,
+    Json(change): Json<DeviceGrantChange>,
+) -> ApiResult<DeviceGrant> {
+    s.owner(&headers, &c)?;
+    s.store.set_device_grant(peer, change.enabled)?;
+    s.store.expire_revoked_tasks()?;
+    reap(&s)?;
+    Ok(Json(s.store.device_grant_status(peer)?))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -74,14 +96,11 @@ pub(super) fn caller(
     }
     let expected = s
         .store
-        .native_profile_credential(id)?
+        .active_native_credential(id)?
         .ok_or_else(unauthorized)?;
     let expected = hex::decode(expected).map_err(internal)?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     hmac::verify(&key, id.as_bytes(), &expected).map_err(|_| unauthorized())?;
-    if s.store.native_profile(id)?.detached {
-        return Err(unauthorized());
-    }
     Ok(Some(id))
 }
 
@@ -159,7 +178,8 @@ pub(super) fn require_receiver(
         ));
     }
     let (card, _) = s.store.agent(agent)?;
-    if !card.probe.version_supported
+    if !receiver_configuration_current(s, card.harness, agent)?
+        || !card.probe.version_supported
         || card.probe.managed_run != "passed"
         || !matches!(card.availability.as_str(), "idle" | "busy")
     {
@@ -169,6 +189,18 @@ pub(super) fn require_receiver(
         ));
     }
     Ok(())
+}
+
+fn receiver_configuration_current(s: &AppState, harness: HarnessKind, agent: Uuid) -> Result<bool> {
+    let profile = s.store.primary_native_profile(harness)?;
+    let key = profile.as_ref().and_then(|profile| {
+        (profile.receiver_agent_id.unwrap_or(profile.profile_id) == agent)
+            .then_some(profile.configuration_key.as_ref())
+            .flatten()
+    });
+    Ok(key.is_none_or(|key| {
+        hmesh_runtime::agent_inventory::native_configuration_key(harness).as_ref() == Some(key)
+    }))
 }
 
 pub(super) fn check_execution(
@@ -214,10 +246,22 @@ async fn profiles(
     };
     let mut profiles = Vec::new();
     for profile in s.store.native_profiles()? {
+        let selected = s.store.native_profile_selected(&profile)?;
         let mut value = json!(profile);
+        value["selected"] = json!(selected);
+        value["needs_selection"] =
+            json!(!selected && s.store.primary_native_profile(profile.harness)?.is_none());
         value["usage_scope"] = json!(s.store.native_usage_scope(profile.profile_id)?);
         value["connection_state"] = json!(if profile.detached {
             "detached"
+        } else if !selected {
+            "needs_selection"
+        } else if s
+            .store
+            .active_native_credential(profile.profile_id)?
+            .is_none()
+        {
+            "not_configured"
         } else if online.contains(&profile.profile_id) {
             "online"
         } else if profile.registered_at.is_some() {
@@ -257,6 +301,17 @@ async fn create_profile(
     Json(request): Json<NewProfile>,
 ) -> ApiResult<NativeProfile> {
     s.owner(&h, &c)?;
+    let _guard = crate::agent_inventory::local_config_change(&s)?;
+    if request.harness != HarnessKind::Acp
+        && !hmesh_core::agent_inventory::MCP_INSTALL_KINDS.contains(&request.harness.as_str())
+        && let Some(profile) = s.store.primary_native_profile(request.harness)?
+        && profile.detached
+        && request
+            .agent_id
+            .is_none_or(|id| id == profile.profile_id || Some(id) == profile.receiver_agent_id)
+    {
+        return Ok(Json(reactivate_profile(&s, profile)?));
+    }
     let id = if let Some(id) = request.agent_id {
         let (card, _) = s.store.agent(id)?;
         if card.harness != request.harness {
@@ -292,7 +347,18 @@ pub(super) fn provision(
         )
         .into());
     }
-    let profile = NativeProfile {
+    let profile = new_profile(id, harness, label);
+    let (secret, digest, path) = profile_credential(s, profile.profile_id, None)?;
+    hmesh_security::write_private_new(&path, secret.as_bytes()).map_err(internal)?;
+    if let Err(error) = s.store.add_native_profile(&profile, &digest) {
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
+    Ok(profile)
+}
+
+pub(super) fn new_profile(id: Uuid, harness: HarnessKind, label: String) -> NativeProfile {
+    NativeProfile {
         profile_id: id,
         receiver_agent_id: None,
         harness,
@@ -306,19 +372,16 @@ pub(super) fn provision(
         cross_generation: 0,
         detached: false,
         detached_at: None,
-    };
-    let (secret, digest, path) = profile_credential(s, profile.profile_id)?;
-    hmesh_security::write_private_new(&path, secret.as_bytes()).map_err(internal)?;
-    if let Err(error) = s.store.add_native_profile(&profile, &digest) {
-        let _ = fs::remove_file(path);
-        return Err(error.into());
+        detach_cleanup: None,
+        configuration_key: None,
+        installation: None,
     }
-    Ok(profile)
 }
 
-fn profile_credential(
+pub(super) fn profile_credential(
     s: &AppState,
     id: Uuid,
+    installation: Option<Uuid>,
 ) -> std::result::Result<(String, String, PathBuf), ApiError> {
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
@@ -326,17 +389,28 @@ fn profile_credential(
     let dir = s.instance.dir.join(PROFILE_DIRECTORY);
     fs::create_dir_all(&dir).map_err(internal)?;
     hmesh_security::secure_directory(&dir).map_err(internal)?;
-    Ok((secret, digest, dir.join(id.to_string())))
+    Ok((
+        secret,
+        digest,
+        dir.join(profile_credential_name(id, installation)),
+    ))
 }
 
 pub(super) fn reactivate_profile(
     s: &AppState,
     profile: NativeProfile,
 ) -> std::result::Result<NativeProfile, ApiError> {
+    if profile.detach_pending() {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "finish Agent cleanup before reconnecting",
+        )
+        .into());
+    }
     if !profile.detached {
         return Ok(profile);
     }
-    let (secret, digest, path) = profile_credential(s, profile.profile_id)?;
+    let (secret, digest, path) = profile_credential(s, profile.profile_id, profile.installation)?;
     atomic_write(&path, secret.as_bytes()).map_err(internal)?;
     s.store
         .reactivate_native_profile(profile.profile_id, &digest)
@@ -351,19 +425,15 @@ async fn rotate_profile(
     Json(_): Json<Value>,
 ) -> ApiResult<NativeProfile> {
     s.owner(&h, &c)?;
-    let _guard = s.integration_slots.try_acquire().map_err(|_| {
-        MeshError::new(
-            ErrorCode::TaskConflict,
-            "a local Agent configuration change is already in progress",
-        )
-    })?;
-    if s.store.native_profile(id)?.detached {
+    let _guard = crate::agent_inventory::local_config_change(&s)?;
+    let profile = s.store.native_profile(id)?;
+    if profile.detached || !s.store.native_profile_selected(&profile)? {
         return Err(MeshError::input(
             "reconnect the detached profile before rotating its credential",
         )
         .into());
     }
-    let (secret, digest, path) = profile_credential(&s, id)?;
+    let (secret, digest, path) = profile_credential(&s, id, profile.installation)?;
     atomic_write(&path, secret.as_bytes()).map_err(internal)?;
     let profile = s.store.replace_native_profile_credential(id, &digest)?;
     s.native_connections
@@ -462,7 +532,27 @@ struct ReceiverChange {
     source_node: Option<Uuid>,
     source_profile: Option<Uuid>,
     project: Option<String>,
+    projects: Option<Vec<String>>,
     operation: Option<DelegationKind>,
+    directories: Option<Vec<DeviceDirectoryChange>>,
+}
+
+fn check_receiver_project(s: &AppState, config: &AgentConfig, project: &str) -> Result<()> {
+    let available = if project == config.agent.project_id {
+        config.project.root.is_dir()
+    } else {
+        s.store
+            .project(project)
+            .is_ok_and(|value| !value.hidden && value.path.is_dir())
+    };
+    if available {
+        Ok(())
+    } else {
+        Err(MeshError::new(
+            ErrorCode::ProjectNotFound,
+            "the selected project's directory is unavailable",
+        ))
+    }
 }
 
 async fn set_receiver(
@@ -474,8 +564,25 @@ async fn set_receiver(
 ) -> ApiResult<Value> {
     s.owner(&h, &c)?;
     let (card, mut config) = s.store.agent(id)?;
-    match (change.source_node, change.source_profile, change.project) {
-        (None, None, None) if change.operation.is_none() => {
+    if change.enabled && !receiver_configuration_current(&s, card.harness, id)? {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "switch the current Agent to this client configuration before enabling reception",
+        )
+        .into());
+    }
+    let projects = match (change.project, change.projects) {
+        (Some(project), None) => Some(vec![project]),
+        (None, projects) => projects,
+        _ => return Err(MeshError::input("provide either project or projects").into()),
+    };
+    match (
+        change.source_node,
+        change.source_profile,
+        projects,
+        change.directories,
+    ) {
+        (None, None, None, None) if change.operation.is_none() => {
             if change.enabled {
                 config.project.root = std::fs::canonicalize(&config.project.root)
                     .ok()
@@ -535,42 +642,95 @@ async fn set_receiver(
             }
             s.store.set_native_receiver(id, change.enabled)?
         }
-        (Some(node), Some(profile), Some(project)) => {
-            require_trusted(&s, node)?;
+        (Some(node), None, None, Some(directories))
+            if change.enabled && change.operation.is_none() =>
+        {
             if node == s.card().node_id {
-                s.store.native_profile(profile)?;
+                return Err(MeshError::input(
+                    "native Agents on this computer already have local access",
+                )
+                .into());
             }
-            hmesh_core::projects::validate_project_id(&project)?;
-            if change.enabled {
-                let available = if project == config.agent.project_id {
-                    config.project.root.is_dir()
-                } else {
-                    s.store
-                        .project(&project)
-                        .is_ok_and(|value| !value.hidden && value.path.is_dir())
-                };
-                if !available {
-                    return Err(MeshError::new(
-                        ErrorCode::ProjectNotFound,
-                        "the selected project's directory is unavailable",
+            require_trusted(&s, node)?;
+            if !(1..=128).contains(&directories.len()) {
+                return Err(MeshError::input("select between 1 and 128 projects").into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            for directory in &directories {
+                hmesh_core::projects::validate_project_id(&directory.project)?;
+                if !seen.insert(&directory.project)
+                    || [&directory.expected, &directory.operations]
+                        .iter()
+                        .any(|ops| ops.len() > 2 || ops.len() == 2 && ops[0] == ops[1])
+                {
+                    return Err(MeshError::input(
+                        "directory permissions must not contain duplicate entries",
                     )
                     .into());
                 }
+                if directory.operations.contains(&DelegationKind::Task)
+                    && directory.project != config.agent.project_id
+                {
+                    return Err(MeshError::input(
+                        "one-shot task permissions apply only to the Agent's registered directory",
+                    )
+                    .into());
+                }
+                if directory
+                    .operations
+                    .iter()
+                    .any(|kind| !directory.expected.contains(kind))
+                {
+                    check_receiver_project(&s, &config, &directory.project)?;
+                }
             }
-            s.store.set_native_receiver_grant(
+            s.store
+                .update_native_device_directories(node, id, &directories)?;
+        }
+        (Some(node), profile, Some(mut projects), None) => {
+            require_trusted(&s, node)?;
+            if node == s.card().node_id {
+                let profile = profile.ok_or_else(|| {
+                    MeshError::input("native Agents on this computer already have local access")
+                })?;
+                s.store.native_profile(profile)?;
+            } else if profile.is_some_and(|id| id.is_nil()) {
+                return Err(MeshError::input("omit source_profile to authorize a device").into());
+            }
+            if projects.is_empty() || projects.len() > 128 {
+                return Err(MeshError::input("select between 1 and 128 projects").into());
+            }
+            projects.sort_unstable();
+            projects.dedup();
+            for project in &projects {
+                hmesh_core::projects::validate_project_id(project)?;
+                if !change.enabled {
+                    continue;
+                }
+                if profile.is_none()
+                    && project != &config.agent.project_id
+                    && change.operation != Some(DelegationKind::Session)
+                {
+                    return Err(MeshError::input(
+                        "one-shot task permissions apply only to the Agent's registered directory",
+                    )
+                    .into());
+                }
+                check_receiver_project(&s, &config, project)?;
+            }
+            s.store.set_native_receiver_grants(
                 node,
-                profile,
+                profile.unwrap_or(Uuid::nil()),
                 id,
-                &project,
+                &projects,
                 change.operation,
                 change.enabled,
             )?;
         }
         _ => {
-            return Err(MeshError::input(
-                "specify all of source_node, source_profile and project for a source grant",
-            )
-            .into());
+            return Err(
+                MeshError::input("specify source_node and project for a device grant").into(),
+            );
         }
     }
     s.store.audit(
@@ -593,15 +753,17 @@ async fn receiver_settings(
     s.owner(&headers, &c)?;
     let (card, config) = s.store.agent(id)?;
     let local = s.card().node_id;
+    let enabled = s.store.native_receiver_enabled(id)?;
     let mut sources = vec![
-        json!({"node_id":local,"cards":s.store.native_profiles()?.into_iter().filter(|p| !p.detached && p.registered_at.is_some()).map(|p| json!({"profile_id":p.profile_id,"label":p.label})).collect::<Vec<_>>()}),
+        json!({"node_id":local,"cards":s.store.selected_native_profiles()?.into_iter().filter(|p| p.registered_at.is_some()).map(|p| json!({"profile_id":p.profile_id,"label":p.label})).collect::<Vec<_>>()}),
     ];
-    for peer in s
-        .store
-        .peers()?
-        .into_iter()
+    let peers = s.store.peers()?;
+    let devices: Vec<_> = peers
+        .iter()
         .filter(|peer| peer.status == "trusted")
-    {
+        .map(|peer| json!({"node_id":peer.card.node_id,"name":peer.card.display_name}))
+        .collect();
+    for peer in peers.iter().filter(|peer| peer.status == "trusted") {
         let id = peer.card.node_id;
         sources.push(json!({"node_id":id,"cards":s.store.native_cards(id)?}));
     }
@@ -609,24 +771,22 @@ async fn receiver_settings(
     for grant in &mut grants {
         let node =
             serde_json::from_value::<Uuid>(grant["source_node"].clone()).map_err(internal)?;
-        let profile =
-            serde_json::from_value::<Uuid>(grant["source_profile"].clone()).map_err(internal)?;
+        let profile = serde_json::from_value::<Option<Uuid>>(grant["source_profile"].clone())
+            .map_err(internal)?
+            .unwrap_or(Uuid::nil());
         let operation = serde_json::from_value::<DelegationKind>(grant["operation"].clone())
             .map_err(internal)?;
         let project = grant["project"].as_str().unwrap_or_default();
-        let reason = if node != local
-            && !crate::agent_access::can_use(
-                &s,
-                Actor {
-                    node_id: node,
-                    owner: false,
-                },
-                id,
-                project,
-            ) {
-            Some("peer_project_denied")
-        } else if !s.store.native_receiver_enabled(id)? {
+        let actor = Actor {
+            node_id: node,
+            owner: node == local,
+        };
+        let reason = if !enabled {
             Some("receiver_disabled")
+        } else if !actor.owner && s.task_decision(actor) == Decision::Denied {
+            Some("device_denied")
+        } else if node != local && !crate::agent_access::can_use(&s, actor, id, project) {
+            Some("peer_project_denied")
         } else if card.probe.managed_run != "passed"
             || !matches!(card.availability.as_str(), "idle" | "busy")
         {
@@ -642,11 +802,13 @@ async fn receiver_settings(
         grant["blocked_by"] = json!(reason);
     }
     Ok(Json(json!({
-        "enabled":s.store.native_receiver_enabled(id)?,
+        "enabled":enabled,
         "configured":s.store.native_receiver_configured(id)?,
         "own_project_id":config.agent.project_id,
+        "own_project_path":config.project.root,
+        "workspace":hmesh_core::projects::AgentWorkspace::from(&config.project),
         "default_project_id":config.agent.session_project_id(),
-        "grants":grants,"sources":sources,
+        "grants":grants,"sources":sources,"devices":devices,"directory_editor":true,
     })))
 }
 
@@ -744,10 +906,10 @@ async fn discovery_settings(
 }
 
 pub(super) fn cards(s: &AppState, peer: Uuid) -> Result<Vec<PresenceCard>> {
+    let device_grant = s.store.device_grant(peer)?;
     Ok(s.store
-        .native_profiles()?
+        .selected_native_profiles()?
         .into_iter()
-        .filter(|profile| !profile.detached)
         .filter_map(|profile| {
             let agent = profile.receiver_agent_id.unwrap_or(profile.profile_id);
             Some(PresenceCard {
@@ -755,36 +917,48 @@ pub(super) fn cards(s: &AppState, peer: Uuid) -> Result<Vec<PresenceCard>> {
                 receiver_agent_id: profile.receiver_agent_id,
                 harness: profile.harness,
                 label: profile.label,
-                last_connected_at: profile.last_connected_at.filter(|_| profile.discoverable)?,
+                last_connected_at: profile
+                    .last_connected_at
+                    .filter(|_| profile.discoverable || profile.installation.is_some())?,
                 last_observed_at: None,
                 stale: false,
-                accepts_delegation: s.store.native_receiver_enabled(agent).unwrap_or(false)
+                accepts_delegation: receiver_configuration_current(s, profile.harness, agent)
+                    .unwrap_or(false)
+                    && s.store.native_receiver_enabled(agent).unwrap_or(false)
                     && s.store.agent(agent).is_ok_and(|(card, _)| {
                         card.probe.version_supported
                             && card.probe.managed_run == "passed"
                             && matches!(card.availability.as_str(), "idle" | "busy")
                     })
-                    && s.store.native_receiver_grants(agent).is_ok_and(|grants| {
-                        grants.into_iter().any(|grant| {
-                            let project = grant["project"].as_str().unwrap_or_default();
-                            let Ok(source) =
-                                serde_json::from_value::<Uuid>(grant["source_profile"].clone())
-                            else {
-                                return false;
-                            };
-                            grant["source_node"] == json!(peer)
-                                && crate::agent_access::can_use(
-                                    s,
-                                    Actor {
-                                        node_id: peer,
-                                        owner: peer == s.card().node_id,
-                                    },
-                                    agent,
-                                    project,
-                                )
-                                && s.store
-                                    .native_receiver_allowed(peer, source, agent, project, None)
-                                    .unwrap_or(false)
+                    && device_grant.unwrap_or_else(|| {
+                        s.store.native_receiver_grants(agent).is_ok_and(|grants| {
+                            grants.into_iter().any(|grant| {
+                                let project = grant["project"].as_str().unwrap_or_default();
+                                let Ok(source) = serde_json::from_value::<Option<Uuid>>(
+                                    grant["source_profile"].clone(),
+                                ) else {
+                                    return false;
+                                };
+                                grant["source_node"] == json!(peer)
+                                    && crate::agent_access::can_use(
+                                        s,
+                                        Actor {
+                                            node_id: peer,
+                                            owner: peer == s.card().node_id,
+                                        },
+                                        agent,
+                                        project,
+                                    )
+                                    && s.store
+                                        .native_receiver_allowed(
+                                            peer,
+                                            source.unwrap_or(Uuid::nil()),
+                                            agent,
+                                            project,
+                                            None,
+                                        )
+                                        .unwrap_or(false)
+                            })
                         })
                     }),
             })
@@ -815,7 +989,7 @@ pub(super) fn reap(s: &AppState) -> Result<()> {
     s.store.reap_native_tasks()?;
     sessions::reap_shared_pending(s);
     sessions::reap_native_pending(s);
-    sessions::reap_running_native_children(s);
+    sessions::reap_running_native_sessions(s);
     Ok(())
 }
 
@@ -945,7 +1119,7 @@ pub(super) async fn run(s: AppState) {
             _ = stop.changed() => break,
             _ = tick.tick() => {
                 sessions::reap_native_pending(&s);
-                sessions::reap_running_native_children(&s);
+                sessions::reap_running_native_sessions(&s);
                 let Ok(peers)=s.store.peers() else { continue; };
                 let peers=peers.into_iter().filter(|peer| peer.status=="trusted" && s.reaches(peer));
                 use futures_util::{StreamExt,stream};
@@ -1066,7 +1240,7 @@ mod tests {
         let second = provision(
             &origin,
             Uuid::new_v4(),
-            HarnessKind::Pi,
+            HarnessKind::Codex,
             "same label".into(),
         )
         .unwrap();

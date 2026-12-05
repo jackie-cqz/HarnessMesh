@@ -18,7 +18,9 @@ function emit(session, state, folder, sample, note) {
 function pump() {
   if (writing || !queue.length) return;
   writing = true;
-  const child = spawn(config.binary, ['--data-dir', config.node, '--json', 'native', 'observe', config.profile], {
+  const args = ['--data-dir', config.node, '--json', 'native', 'observe', config.profile];
+  if (config.installation) args.push('--installation', config.installation);
+  const child = spawn(config.binary, args, {
     stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, timeout: 15000,
   });
   child.on('error', () => {});

@@ -53,7 +53,7 @@ function sidebarComputers(){
   const add=(id,entry)=>entries.set(id,{...entry,key:JSON.stringify([nodeId,id]),nodeId,nodeName:card.display_name,local:isLocal});
   if(isLocal&&guidedOnboardingAvailable())for(const profile of guidedProfiles){
    const receiver=managed.get(profile.receiver_agent_id||profile.profile_id);
-   if(profile.detached){if(receiver)managed.delete(receiver.agent_id);continue;}
+   if(profile.detached||profile.selected===false){if(receiver)managed.delete(receiver.agent_id);continue;}
    if(!profile.registered_at&&!profile.mcp_verified_at&&!receiver)continue;
    const name=profile.label===profile.harness?productName(profile.harness):profile.label;
    add(profile.profile_id,{name:name||receiver?.name||productName(profile.harness),kind:profile.harness,agentId:receiver?.agent_id,profileId:profile.profile_id});
@@ -304,7 +304,9 @@ function renderProgress(){
  history.id='task-history';actions.append(history);
  if(!progressAvailable()){
   toolbar.append(el('span'),actions);
-  box.replaceChildren(toolbar,empty(state.runtime?'这台电脑的 HarnessMesh 还没有进展功能':'正在读取运行状态','更新并重启 daemon 后，这里会列出每个 Agent 在做什么。'));return;
+  box.replaceChildren(toolbar,state.runtime
+   ?empty('这台电脑的 HarnessMesh 还没有进展功能','更新并重启 Daemon 后，这里会列出每个 Agent 在做什么。')
+   :empty('正在读取运行状态'));return;
  }
  if(progressState.agent){renderAgentReports(box,refresh);return;}
  actions.append(refresh);

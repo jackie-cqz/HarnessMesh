@@ -200,7 +200,7 @@ async fn advertised(
     headers: HeaderMap,
 ) -> ApiResult<Capabilities> {
     let actor = s.actor(&headers, &c)?;
-    if s.task_decision(actor) == Decision::Denied {
+    if !actor.owner && s.store.peer(actor.node_id)?.status != "trusted" {
         return Err(
             MeshError::new(ErrorCode::PermissionDenied, "peer is not currently trusted").into(),
         );

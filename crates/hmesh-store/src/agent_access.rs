@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_delegation::{DEVICE_PROFILE, remove_device_receiver_grants};
 use std::path::PathBuf;
 
 /// Name reuse cannot redirect a grant to a different directory. A catalog
@@ -10,16 +11,27 @@ CASE WHEN ?2=a.project_id THEN json_extract(a.config_json,'$.project.root')
 END";
 
 const SCOPES: &str = "
-FROM agent_access g
+FROM (
+    SELECT peer_id,agent_id,project_id,project_root,mode,source FROM agent_access
+    UNION
+    SELECT n.node_id,n.agent_id,n.project_id,n.project_root,'use','native_device'
+    FROM native_receiver_grants n JOIN native_receivers r USING(agent_id)
+    WHERE n.profile_id=:device AND r.enabled
+      AND NOT EXISTS (SELECT 1 FROM device_grants d WHERE d.peer_id=n.node_id)
+    UNION ALL
+    SELECT peer_id,agent_id,project_id,project_root,'use','native_device' FROM native_device_projects
+) g
 JOIN trusted_peers p ON p.peer_node_id=g.peer_id
 JOIN agents a ON a.agent_id=g.agent_id
 LEFT JOIN retired_agents r ON r.agent_id=g.agent_id
 LEFT JOIN projects f ON f.project_id=g.project_id
-WHERE g.peer_id=?1";
+WHERE g.peer_id=:peer
+  AND NOT EXISTS (SELECT 1 FROM device_grants d WHERE d.peer_id=g.peer_id
+                  AND (NOT d.enabled OR (g.source<>'native_device' AND g.mode='use')))";
 
 const SCOPED_ROOT: &str = "CASE
     WHEN g.project_id=a.project_id THEN json_extract(a.config_json,'$.project.root')
-    WHEN f.hidden=0 AND (f.shared=1 OR f.path=json_extract(a.config_json,'$.project.root')) THEN f.path
+    WHEN f.hidden=0 AND (g.source='native_device' OR f.shared=1 OR f.path=json_extract(a.config_json,'$.project.root')) THEN f.path
 END";
 
 const ACTIVE_AGENT: &str = "p.status='trusted' AND r.agent_id IS NULL";
@@ -73,6 +85,9 @@ impl Store {
                     ON CONFLICT(peer_id,agent_id,project_id) DO UPDATE SET project_root=excluded.project_root,mode=excluded.mode,source=excluded.source",
                     params![peer, agent, project, root, mode]).map_err(internal)?;
             }
+            if grant.mode != AgentAccessMode::Use {
+                remove_device_receiver_grants(tx, grant.peer_id, grant.agent_id, project)?;
+            }
             audit_in(tx, None, "agent.access", &format!("{peer}/{agent}/{project}"),
                 &format!("{} -> {mode}", previous.as_deref().unwrap_or("private")), Uuid::new_v4())
         })
@@ -89,10 +104,11 @@ impl Store {
                              WHEN ({SCOPED_ROOT}) IS NULL THEN 'project_unavailable'
                              WHEN g.project_root<>({SCOPED_ROOT}) THEN 'project_changed'
                         END
-                 {SCOPES} ORDER BY a.name,g.project_id"
+                 {SCOPES} ORDER BY a.name,g.agent_id,g.project_id,(CASE WHEN {ACTIVE_AGENT} AND g.project_root=({SCOPED_ROOT}) THEN 0 ELSE 1 END),g.mode DESC,(g.source='native_device')",
                 ))
                 .map_err(internal)?;
-            q.query_map([peer.to_string()], |r| {
+            let mut seen = std::collections::HashSet::new();
+            q.query_map(rusqlite::named_params!{":peer":peer.to_string(),":device":DEVICE_PROFILE}, |r| {
                 let reason: Option<String> = r.get(5)?;
                 Ok(json!({"peer_id":peer,"agent_id":r.get::<_,String>(0)?,
                     "agent_name":r.get::<_,String>(1)?,"project_id":r.get::<_,String>(2)?,
@@ -100,6 +116,9 @@ impl Store {
                     "effective":reason.is_none(),"reason":reason}))
             })
             .map_err(internal)?
+            .filter(|row| row.as_ref().map_or(true, |row| {
+                seen.insert((row["agent_id"].to_string(), row["project_id"].to_string()))
+            }))
             .map(|row| row.map_err(internal))
             .collect()
         })
@@ -109,14 +128,16 @@ impl Store {
         self.read(|c| {
             let mut q = c
                 .prepare(&format!(
-                    "SELECT g.agent_id,g.project_id,g.mode {SCOPES}
+                    "SELECT g.agent_id,g.project_id,max(g.mode) {SCOPES}
                 AND {ACTIVE_AGENT} AND g.project_root=({SCOPED_ROOT})
+                GROUP BY g.agent_id,g.project_id
                 ORDER BY g.agent_id,g.project_id"
                 ))
                 .map_err(internal)?;
-            q.query_map([peer.to_string()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?))
-            })
+            q.query_map(
+                rusqlite::named_params! {":peer":peer.to_string(),":device":DEVICE_PROFILE},
+                |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?)),
+            )
             .map_err(internal)?
             .map(|row| {
                 let (agent, project_id, mode) = row.map_err(internal)?;
@@ -143,14 +164,33 @@ impl Store {
                     &format!(
                         "SELECT g.project_id,g.project_root,g.mode {SCOPES}
                     AND {ACTIVE_AGENT} AND g.project_root=({SCOPED_ROOT})
-                    AND g.agent_id=?2 AND g.project_id=coalesce(?3,a.project_id)"
+                    AND g.agent_id=:agent AND g.project_id=coalesce(:project,a.project_id)
+                    ORDER BY g.mode DESC LIMIT 1"
                     ),
-                    params![peer.to_string(), agent.to_string(), project],
+                    rusqlite::named_params!{":peer":peer.to_string(),":device":DEVICE_PROFILE,":agent":agent.to_string(),":project":project},
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(internal)?;
             Ok(row.map(|(project, root, mode)| (project, PathBuf::from(root), access_mode(&mode))))
+        })
+    }
+
+    pub fn device_receiver_projects(&self, peer: Uuid) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                "SELECT DISTINCT g.project_id {SCOPES}
+                 AND {ACTIVE_AGENT} AND g.project_root=({SCOPED_ROOT}) AND g.source='native_device'"
+            ))
+                .map_err(internal)?;
+            stmt.query_map(
+                rusqlite::named_params! {":peer":peer.to_string(),":device":DEVICE_PROFILE},
+                |row| row.get(0),
+            )
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)
         })
     }
 }

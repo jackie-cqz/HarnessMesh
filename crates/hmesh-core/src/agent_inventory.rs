@@ -8,8 +8,10 @@ pub const FEATURE: &str = "agent-inventory-v1";
 pub const MCP_INSTALL_FEATURE: &str = "native-mcp-install-v1";
 pub const MCP_VERIFY_FEATURE: &str = "native-mcp-verify-v1";
 pub const MCP_DETACH_FEATURE: &str = "native-mcp-detach-v1";
+pub const DETACH_CLEANUP_FEATURE: &str = "native-detach-cleanup-v1";
 pub const LEGACY_MCP_DETACH_FEATURE: &str = "legacy-mcp-detach-v1";
 pub const GUIDED_FEATURE: &str = "guided-agent-onboarding-v1";
+pub const SINGLE_AGENT_FEATURE: &str = "single-native-agent-v1";
 
 pub const MCP_INSTALL_KINDS: &[&str] = &["pi", "dsh", "opencode", "codex", "claude-code"];
 
@@ -27,6 +29,14 @@ pub struct McpInstallRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConnectRequest {
+    pub confirm: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub switch: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct McpDetachPreview {
     pub paths: Vec<PathBuf>,
     pub confirm: String,
@@ -41,6 +51,8 @@ pub struct McpInstallPreview {
     pub args: Vec<String>,
     pub confirm: Option<String>,
     pub installed: bool,
+    #[serde(default)]
+    pub switch_required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +103,8 @@ pub struct AgentInventoryEntry {
     pub profile_id: String,
     #[serde(default)]
     pub native_profile_id: Option<Uuid>,
+    #[serde(default)]
+    pub mcp_installation: Option<Uuid>,
     pub harness: HarnessKind,
     pub product_path: Option<PathBuf>,
     pub adapter_path: Option<PathBuf>,

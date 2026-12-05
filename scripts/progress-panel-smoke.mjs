@@ -99,10 +99,48 @@ try{
  studio.mesh.call(['native','usage-scope',profile.profile_id,'metrics']);
  assert(!(await readNative()).summary,'Disabling text collection left the prior preview visible');
  checks.push('native-metrics-scope-and-deduplication');
+ stage='Codex completion notifications use the native session identity';
+ const codex=studio.mesh.call(['native','create','codex','Codex notifications']);
+ const codexMcp=spawnSync(binary,['--data-dir',studio.dir,'mcp','--profile',codex.profile_id],{input:JSON.stringify(initialize)+'\n',encoding:'utf8'});
+ assert(codexMcp.status===0&&JSON.parse(codexMcp.stdout).result?.serverInfo,'Codex profile could not connect');
+ const previous=JSON.stringify([process.execPath,'-e','process.stdout.write(JSON.stringify(process.argv.slice(1)))','--','original arg']);
+ const event={'type':'agent-turn-complete','thread-id':'native-codex-test','cwd':shop,'input-messages':['PRIVATE_CODEX_INPUT'],'last-assistant-message':'PRIVATE_CODEX_REPLY'};
+ const notify=(body,env=process.env,dir=studio.dir)=>{
+  const payload=JSON.stringify(body);
+  const run=spawnSync(binary,['--data-dir',dir,'native','codex-notify',codex.profile_id,'--previous',previous,'--',payload],{encoding:'utf8',env,windowsHide:true});
+  assert(run.status===0&&run.stdout===JSON.stringify(['original arg',payload]),'The original Codex notifier did not receive the unchanged event');
+ };
+ notify(event);
+ notify({...event,'turn-id':'another-turn'});
+ notify({...event,'thread-id':'a-managed-thread'},{...process.env,HMESH_SESSION_ID:randomUUID()});
+ notify({...event,type:'unrelated-event'});
+ notify(event,process.env,join(root,'offline-codex-node'));
+ const readCodex=()=>page.evaluate(async()=>(await api('/progress')).progress.data.threads.filter(t=>t.agent==='Codex notifications'));
+ const completed=await readCodex();
+ assert(completed.length===1&&completed[0].state==='done'&&!completed[0].detail?.usage&&!JSON.stringify(completed).includes('PRIVATE_CODEX_'),'Codex completion was duplicated, attached to the wrong state, or included unmeasured data');
+ notify({...event,'thread-id':'a-second-codex-thread'});
+ assert((await readCodex()).length===2,'Codex merged distinct sessions in the same project');
+ checks.push('scoped-codex-completion-notifications');
+ stage='Codex reply preview follows the owner collection scope';
+ studio.mesh.call(['native','usage-scope',codex.profile_id,'content']);
+ notify({...event,'last-assistant-message':'First Codex reply.'});
+ notify({...event,'last-assistant-message':'最新回复。'+'多'.repeat(2000)});
+ const replies=await readCodex();
+ assert(replies.length===2&&replies.some(t=>t.summary.startsWith('最新回复。')&&[...t.summary].length<=400)&&
+  !JSON.stringify(replies).includes('PRIVATE_CODEX_INPUT')&&!JSON.stringify(replies).includes('First Codex reply.'),
+  'Codex preview must keep a bounded copy of only the latest reply');
+ await page.evaluate(()=>refreshProgress(true));
+ await view(page).locator('.progress-summary').filter({hasText:'最新回复。'}).waitFor();
+ studio.mesh.call(['native','usage-scope',codex.profile_id,'metrics']);
+ assert((await readCodex()).every(t=>!t.summary),'Changing the Codex scope left its saved reply visible');
+ studio.mesh.call(['native','usage-scope',codex.profile_id,'off']);
+ notify({...event,'thread-id':'codex-off'});
+ assert((await readCodex()).length===2,'A disabled Codex profile still reported a turn');
+ checks.push('codex-owner-opt-in-reply-preview');
  stage='exported Pi and DSH hooks use the scoped measurement entry';
  for(const harness of ['pi','dsh']){
   const name=`${harness} observer fixture`;
-  const observer=studio.mesh.call(['native','create',harness,name]);
+  const observer=harness==='pi'?profile:studio.mesh.call(['native','create',harness,name]);
   const connected=spawnSync(binary,['--data-dir',studio.dir,'mcp','--profile',observer.profile_id],{input:JSON.stringify(initialize)+'\n',encoding:'utf8'});
   assert(connected.status===0,'Observer MCP handshake failed');
   const output=join(root,`${harness}-observer.mjs`);
@@ -117,7 +155,8 @@ try{
    plugin.apply(api);
    callbacks.get('session/event')({id:name,header:{cwd:shop}},{type:'assistant/message',seq:5,time:Date.now(),data:{message:{content:[{type:'text',text:'PRIVATE_DSH_TEXT'}]},usage:{inputTokens:60,outputTokens:10,cacheReadTokens:25,cacheWriteTokens:15,totalTokens:110}}});
   }
-  const line=await until(()=>page.evaluate(async name=>(await api('/progress')).progress.data.threads.find(t=>t.agent===name),name),15,'Exported hook did not report');
+  const line=await until(()=>page.evaluate(async label=>(await api('/progress')).progress.data.threads.find(t=>
+   t.agent===label&&t.detail?.usage?.turn?.cached_write_tokens===15),observer.label),15,'Exported hook did not report');
   assert(line.detail.usage.turn.input_tokens===100&&line.detail.usage.cache_rate.read_tokens===25&&!line.summary,'Hook lost cache attribution or included text');
  }
  checks.push('exported-pi-and-dsh-observers');
@@ -312,8 +351,7 @@ try{
  await page.locator('nav [data-view="agents"]').click();
  await page.locator('#agent-inspector-list').getByText('helper',{exact:true}).click();
  const localAgent=page.locator('#agent-inspector-detail .entity-card');
- await localAgent.getByRole('button',{name:'接收委派',exact:true}).click();
- await localAgent.getByLabel('默认会话项目',{exact:true}).waitFor();
+ await localAgent.getByLabel('默认会话目录',{exact:true}).waitFor();
  const settings=page.locator('#native-settings-dialog');
  await page.locator('nav [data-view="nodes"]').click();
  await page.locator('.paired-card').filter({hasText:'laptop'}).getByRole('button',{name:'发现与连通性'}).click();

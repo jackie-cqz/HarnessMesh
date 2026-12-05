@@ -2387,7 +2387,7 @@ pub(crate) fn cancel_turn(
     Ok(record)
 }
 
-fn close_session(s: &AppState, id: Uuid, why: &str) -> hmesh_core::Result<SessionRecord> {
+fn mark_session_closed(s: &AppState, id: Uuid, why: &str) -> hmesh_core::Result<SessionRecord> {
     // Mark it closed before taking its process: an agent that is still
     // starting sees the closed status once it is registered (see ensure_live).
     cancel_delegations(s, id);
@@ -2426,6 +2426,11 @@ fn close_session(s: &AppState, id: Uuid, why: &str) -> hmesh_core::Result<Sessio
         }
         record
     };
+    Ok(record)
+}
+
+fn close_session(s: &AppState, id: Uuid, why: &str) -> hmesh_core::Result<SessionRecord> {
+    let record = mark_session_closed(s, id, why)?;
     let live = s
         .sessions
         .live
@@ -2816,8 +2821,12 @@ fn check_native_turn(
     Ok(())
 }
 
-pub(crate) fn reap_running_native_children(s: &AppState) {
-    for (session, turn) in s.store.revoked_running_children().unwrap_or_default() {
+pub(crate) fn reap_running_native_sessions(s: &AppState) {
+    for (session, turn) in s
+        .store
+        .revoked_running_native_sessions()
+        .unwrap_or_default()
+    {
         let _ = cancel_turn(s, session, Some(turn), None);
     }
 }
@@ -3476,10 +3485,41 @@ pub fn close_for_peer(s: &AppState, peer: Uuid) {
     }
 }
 
-pub(super) fn close_for_detached_agent(s: &AppState, agent: Uuid) {
+pub(super) async fn close_for_detached_agent(s: &AppState, agent: Uuid) -> hmesh_core::Result<()> {
+    let mut ids: std::collections::HashSet<_> = s
+        .store
+        .open_agent_sessions(agent)?
+        .into_iter()
+        .map(|record| record.session_id)
+        .collect();
+    let live_ids: Vec<_> = s.sessions.live.lock().unwrap().keys().copied().collect();
+    for id in live_ids {
+        if s.store.session(id)?.agent_id == agent {
+            ids.insert(id);
+        }
+    }
+    for id in ids {
+        let live = s.sessions.live.lock().unwrap().get(&id).cloned();
+        mark_session_closed(s, id, "Agent was detached")?;
+        if let Some(live) = live {
+            if !live.conn.shutdown_confirmed().await {
+                s.sessions.live.lock().unwrap().insert(id, live);
+                return Err(MeshError::new(
+                    ErrorCode::AgentUnavailable,
+                    "could not confirm the ACP process stopped",
+                ));
+            }
+            s.sessions.live.lock().unwrap().remove(&id);
+        }
+        hmesh_runtime::mcp_bridge::remove(&s.instance.dir, id);
+    }
+    crate::native_delegation::reap(s)
+}
+
+pub(super) fn close_agent_sessions(s: &AppState, agent: Uuid, reason: &str) {
     for record in s.store.sessions(10_000).unwrap_or_default() {
         if record.agent_id == agent && record.status.is_open() {
-            let _ = close_session(s, record.session_id, "Agent was detached");
+            let _ = close_session(s, record.session_id, reason);
         }
     }
 }

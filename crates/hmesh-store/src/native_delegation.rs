@@ -1,9 +1,13 @@
 //! Durable profile consent, request binding, delivery acknowledgements and start permits.
 use super::*;
 use hmesh_core::native_delegation::{
-    DelegationKind, DelegationScope, NativeProfile, OriginAuthorization, PresenceCard,
-    RequestBinding, StartCheck,
+    DelegationKind, DelegationScope, DetachCleanup, DeviceDirectoryChange, NativeProfile,
+    OriginAuthorization, PresenceCard, RequestBinding, StartCheck,
 };
+
+// Reserve the nil profile for rules explicitly granted to a paired device.
+// Legacy rules retain their exact source profile and directory binding.
+pub(super) const DEVICE_PROFILE: &str = "00000000-0000-0000-0000-000000000000";
 
 fn denied() -> MeshError {
     MeshError::new(
@@ -31,6 +35,101 @@ fn write_profile(tx: &Connection, profile: &NativeProfile) -> Result<()> {
     )
     .map_err(internal)?;
     Ok(())
+}
+
+fn single_product(harness: HarnessKind) -> bool {
+    harness != HarnessKind::Acp
+}
+
+fn primary_in(c: &Connection, harness: HarnessKind) -> Result<Option<NativeProfile>> {
+    c.query_row(
+        "SELECT n.profile_json FROM native_agent_primary p JOIN native_profiles n USING(profile_id) WHERE p.harness=?1",
+        [harness.as_str()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(internal)?
+    .map(|body| decode(&body))
+    .transpose()
+}
+
+fn profile_selected(c: &Connection, profile: &NativeProfile) -> Result<bool> {
+    if !single_product(profile.harness) {
+        return Ok(true);
+    }
+    Ok(primary_in(c, profile.harness)?
+        .is_some_and(|primary| primary.profile_id == profile.profile_id))
+}
+
+fn native_profiles_in(c: &Connection) -> Result<Vec<NativeProfile>> {
+    let mut query = c
+        .prepare("SELECT profile_json FROM native_profiles ORDER BY profile_id")
+        .map_err(internal)?;
+    query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(internal)?
+        .map(|row| decode(&row.map_err(internal)?))
+        .collect()
+}
+
+fn receiver_idle(c: &Connection, agent: Uuid) -> Result<()> {
+    super::ensure_agent_tasks_idle(c, agent)?;
+    let busy: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE agent_id=?1 AND status IN ('pending_approval','running','waiting_permission','cancelling'))",
+        [agent.to_string()], |row| row.get(0),
+    ).map_err(internal)?;
+    if busy {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "finish or stop the Agent's active sessions first",
+        ));
+    }
+    Ok(())
+}
+
+fn receiver_selected(c: &Connection, agent: Uuid) -> Result<bool> {
+    let product = c
+        .query_row(
+            "SELECT json_extract(config_json,'$.agent.harness') FROM agents WHERE agent_id=?1",
+            [agent.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(kind) = product
+        .as_deref()
+        .and_then(|name| HarnessKind::find(hmesh_core::agents::CATALOG, name))
+        .filter(|kind| single_product(*kind))
+    else {
+        return Ok(true);
+    };
+    if let Some(profile) = primary_in(c, kind)? {
+        if profile.receiver_agent_id.unwrap_or(profile.profile_id) == agent {
+            return Ok(!profile.detached);
+        }
+        // Before an initiating profile has acquired an ACP receiver, an
+        // already configured standalone receiver remains usable.
+        if profile.detached
+            || profile.receiver_agent_id.is_some()
+            || c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1)",
+                [profile.profile_id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(internal)?
+        {
+            return Ok(false);
+        }
+    }
+    c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM native_profiles n
+              WHERE json_extract(n.profile_json,'$.harness')=?1
+                AND NOT coalesce(json_extract(n.profile_json,'$.detached'),0)
+                AND NOT EXISTS(SELECT 1 FROM native_agent_primary p WHERE p.profile_id=n.profile_id))
+         AND NOT EXISTS(SELECT 1 FROM native_receivers r JOIN agents a USING(agent_id)
+              WHERE r.enabled AND a.agent_id<>?2 AND json_extract(a.config_json,'$.agent.harness')=?1)",
+        params![kind.as_str(), agent.to_string()], |row| row.get(0),
+    ).map_err(internal)
 }
 
 fn change_scope(
@@ -113,11 +212,20 @@ fn generation(profile: &NativeProfile, cross: bool) -> i64 {
     }
 }
 
-fn origin_in(c: &Connection, id: Uuid, cross: bool) -> Result<OriginAuthorization> {
+fn authorized_origin_profile(c: &Connection, id: Uuid, cross: bool) -> Result<NativeProfile> {
     let profile = profile_in(c, id)?;
-    if profile.detached || profile.registered_at.is_none() || !profile.scope.permits(cross) {
+    if profile.detached
+        || !profile_selected(c, &profile)?
+        || profile.registered_at.is_none()
+        || !profile.scope.permits(cross)
+    {
         return Err(denied());
     }
+    Ok(profile)
+}
+
+fn origin_in(c: &Connection, id: Uuid, cross: bool) -> Result<OriginAuthorization> {
+    let profile = authorized_origin_profile(c, id, cross)?;
     Ok(OriginAuthorization {
         profile_id: id,
         generation: generation(&profile, cross),
@@ -334,20 +442,30 @@ fn binding(row: (String, String, String, i64)) -> Result<RequestBinding> {
 fn revoke_receiver_in(
     tx: &Transaction<'_>,
     agent: Uuid,
-    scope: Option<(Uuid, Uuid, &str)>,
+    scope: Option<(Uuid, Option<Uuid>, &str)>,
     kind: Option<DelegationKind>,
 ) -> Result<()> {
     let (node, profile, project) = scope.map_or((None, None, None), |(node, profile, project)| {
         (
             Some(node.to_string()),
-            Some(profile.to_string()),
+            profile.map(|profile| profile.to_string()),
             Some(project),
         )
     });
     tx.execute(
         "UPDATE native_delegations AS d SET revoked=1,permitted=0,nonce=NULL
-        WHERE d.execution_id IS NOT NULL AND (?2 IS NULL OR (d.sender=?2 AND d.profile_id=?3))
+        WHERE d.execution_id IS NOT NULL AND (?2 IS NULL OR d.sender=?2)
+        AND (?3 IS NULL OR d.profile_id=?3)
         AND (?5 IS NULL OR d.kind=?5)
+        AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM device_grants b WHERE b.peer_id=?2 AND b.enabled))
+        AND (?2 IS NULL OR NOT EXISTS (
+            SELECT 1 FROM native_receiver_grants g
+            JOIN agents a ON a.agent_id=g.agent_id
+            LEFT JOIN projects p ON p.project_id=g.project_id AND p.hidden=0
+            WHERE g.node_id=d.sender AND g.profile_id IN (d.profile_id,?6)
+              AND g.agent_id=?1 AND g.project_id=?4 AND g.kind=d.kind
+              AND g.project_root=CASE WHEN a.project_id=g.project_id THEN json_extract(a.config_json,'$.project.root') ELSE p.path END
+        ))
         AND ((d.kind='task' AND d.input_agent=?1 AND (?4 IS NULL OR d.input_project=?4))
           OR (d.kind='task' AND EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=d.execution_id
                   AND json_extract(t.record_json,'$.agent_id')=?1
@@ -360,7 +478,8 @@ fn revoke_receiver_in(
             node,
             profile,
             project,
-            kind.map(DelegationKind::as_str)
+            kind.map(DelegationKind::as_str),
+            DEVICE_PROFILE
         ],
     )
     .map_err(internal)?;
@@ -375,13 +494,109 @@ fn receiver_allowed_in(
     project: &str,
     kind: Option<DelegationKind>,
 ) -> Result<bool> {
+    if !receiver_selected(c, agent)? {
+        return Ok(false);
+    }
+    let local: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1 AND json_extract(card_json,'$.node_id')=?2)",
+        params![agent.to_string(), node.to_string()],
+        |r| r.get(0),
+    ).map_err(internal)?;
+    if local {
+        let caller = match authorized_origin_profile(c, profile, false) {
+            Ok(caller) => caller,
+            Err(error) if error.code == ErrorCode::PermissionDenied => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if caller.receiver_agent_id.unwrap_or(caller.profile_id) == agent {
+            return Ok(false);
+        }
+        return c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_receivers r JOIN agents a USING(agent_id)
+             WHERE r.enabled AND a.agent_id=?1
+             AND (a.project_id=?2 OR EXISTS(SELECT 1 FROM projects p WHERE p.project_id=?2 AND NOT p.hidden)))",
+            params![agent.to_string(), project], |r| r.get(0),
+        ).map_err(internal);
+    }
     c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM native_receiver_grants g JOIN native_receivers r USING(agent_id)
+            "SELECT EXISTS(SELECT 1 FROM native_device_projects d JOIN agents a USING(agent_id)
+             WHERE d.peer_id=?1 AND d.agent_id=?3 AND d.project_id=?4
+             AND (?5 IS NULL OR ?5='session' OR a.project_id=d.project_id))
+             OR (NOT EXISTS(SELECT 1 FROM device_grants WHERE peer_id=?1)
+             AND EXISTS(SELECT 1 FROM native_receiver_grants g JOIN native_receivers r USING(agent_id)
              JOIN agents a USING(agent_id) LEFT JOIN projects p ON p.project_id=g.project_id AND p.hidden=0
-             WHERE r.enabled AND g.node_id=?1 AND g.profile_id=?2 AND g.agent_id=?3 AND g.project_id=?4 AND (?5 IS NULL OR g.kind=?5)
-               AND g.project_root=CASE WHEN a.project_id=g.project_id THEN json_extract(a.config_json,'$.project.root') ELSE p.path END)",
-            params![node.to_string(),profile.to_string(),agent.to_string(),project,kind.map(DelegationKind::as_str)], |row| row.get(0),
+             WHERE r.enabled AND g.node_id=?1 AND g.profile_id IN (?2,?6) AND g.agent_id=?3 AND g.project_id=?4 AND (?5 IS NULL OR g.kind=?5)
+               AND g.project_root=CASE WHEN a.project_id=g.project_id THEN json_extract(a.config_json,'$.project.root') ELSE p.path END))",
+            params![node.to_string(),profile.to_string(),agent.to_string(),project,kind.map(DelegationKind::as_str),DEVICE_PROFILE], |row| row.get(0),
         ).map_err(internal)
+}
+
+pub(super) fn remove_device_receiver_grants(
+    tx: &Transaction<'_>,
+    node: Uuid,
+    agent: Uuid,
+    project: &str,
+) -> Result<()> {
+    let changed = tx.execute(
+        "DELETE FROM native_receiver_grants WHERE node_id=?1 AND agent_id=?2 AND project_id=?3 AND profile_id=?4",
+        params![node.to_string(),agent.to_string(),project,DEVICE_PROFILE],
+    ).map_err(internal)?;
+    if changed > 0 {
+        revoke_receiver_in(tx, agent, Some((node, None, project)), None)?;
+    }
+    Ok(())
+}
+
+fn check_device_grant(c: &Connection, node: Uuid, agent: Uuid) -> Result<()> {
+    let eligible: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_receivers WHERE agent_id=?1 AND enabled)
+         AND EXISTS(SELECT 1 FROM trusted_peers WHERE peer_node_id=?2 AND status='trusted')",
+            params![agent.to_string(), node.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(internal)?;
+    if !eligible || !receiver_selected(c, agent)? {
+        return Err(MeshError::new(
+            ErrorCode::PermissionDenied,
+            "enable reception and select a paired computer before granting access",
+        ));
+    }
+    Ok(())
+}
+
+fn write_receiver_grant(
+    tx: &Transaction<'_>,
+    node: Uuid,
+    profile: Uuid,
+    agent: Uuid,
+    project: &str,
+    kind: DelegationKind,
+    enabled: bool,
+) -> Result<()> {
+    let key = params![
+        node.to_string(),
+        profile.to_string(),
+        agent.to_string(),
+        project,
+        kind.as_str()
+    ];
+    if enabled {
+        let updates=tx.execute("INSERT INTO native_receiver_grants
+            SELECT ?1,?2,?3,?4,CASE WHEN a.project_id=?4 THEN json_extract(a.config_json,'$.project.root') ELSE p.path END,?5
+            FROM agents a LEFT JOIN projects p ON p.project_id=?4 AND p.hidden=0
+            WHERE a.agent_id=?3 AND (a.project_id=?4 OR p.path IS NOT NULL)
+            ON CONFLICT(node_id,profile_id,agent_id,project_id,kind) DO UPDATE SET project_root=excluded.project_root",key).map_err(internal)?;
+        if updates == 0 {
+            return Err(MeshError::new(
+                ErrorCode::ProjectNotFound,
+                "the chosen Agent project is unavailable",
+            ));
+        }
+    } else {
+        tx.execute("DELETE FROM native_receiver_grants WHERE node_id=?1 AND profile_id=?2 AND agent_id=?3 AND project_id=?4 AND kind=?5",key).map_err(internal)?;
+    }
+    Ok(())
 }
 
 pub(super) fn require_receiver_in(
@@ -616,25 +831,214 @@ impl Store {
 
     pub fn add_native_profile(&self, profile: &NativeProfile, digest: &str) -> Result<()> {
         self.transaction(|tx| {
+            if single_product(profile.harness) && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_profiles WHERE json_extract(profile_json,'$.harness')=?1)",
+                [profile.harness.as_str()], |row| row.get::<_, bool>(0),
+            ).map_err(internal)? {
+                return Err(MeshError::new(ErrorCode::TaskConflict, "this product already has a native Agent; use or switch its current connection"));
+            }
             tx.execute(
                 "INSERT INTO native_profiles VALUES(?1,?2,?3)",
                 params![profile.profile_id.to_string(), digest, encode(profile)?],
             )
             .map_err(internal)?;
+            if single_product(profile.harness) {
+                tx.execute("INSERT INTO native_agent_primary VALUES (?1,?2)",
+                    params![profile.harness.as_str(), profile.profile_id.to_string()]).map_err(internal)?;
+            }
             Ok(())
         })
     }
 
     pub fn native_profiles(&self) -> Result<Vec<NativeProfile>> {
+        self.read(native_profiles_in)
+    }
+
+    pub fn primary_native_profile(&self, harness: HarnessKind) -> Result<Option<NativeProfile>> {
+        self.read(|c| primary_in(c, harness))
+    }
+
+    pub fn native_profile_selected(&self, profile: &NativeProfile) -> Result<bool> {
+        self.read(|c| profile_selected(c, profile))
+    }
+
+    pub fn selected_native_profiles(&self) -> Result<Vec<NativeProfile>> {
         self.read(|c| {
-            let mut query = c
-                .prepare("SELECT profile_json FROM native_profiles ORDER BY profile_id")
+            let mut selected = Vec::new();
+            for profile in native_profiles_in(c)? {
+                if !profile.detached && profile_selected(c, &profile)? {
+                    selected.push(profile);
+                }
+            }
+            Ok(selected)
+        })
+    }
+
+    pub fn active_native_credential(&self, id: Uuid) -> Result<Option<String>> {
+        self.read(|c| {
+            let Ok(profile) = profile_in(c, id) else {
+                return Ok(None);
+            };
+            if profile.detached || !profile_selected(c, &profile)? {
+                return Ok(None);
+            }
+            c.query_row(
+                "SELECT credential_sha256 FROM native_profiles WHERE profile_id=?1 AND credential_sha256<>''",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(internal)
+        })
+    }
+
+    pub fn choose_native_primary(&self, node: Uuid, id: Uuid) -> Result<NativeProfile> {
+        self.transaction(|tx| {
+            let winner = profile_in(tx, id)?;
+            if !single_product(winner.harness) {
+                return Err(MeshError::input(
+                    "this client does not use a named product registration",
+                ));
+            }
+            if let Some(current) = primary_in(tx, winner.harness)? {
+                return if current.profile_id == id {
+                    Ok(current)
+                } else {
+                    Err(MeshError::new(
+                        ErrorCode::TaskConflict,
+                        "the product Agent has already been selected",
+                    ))
+                };
+            }
+            let winner_agent = winner.receiver_agent_id.unwrap_or(id);
+            for mut other in native_profiles_in(tx)?
+                .into_iter()
+                .filter(|profile| profile.harness == winner.harness && profile.profile_id != id)
+            {
+                let agent = other.receiver_agent_id.unwrap_or(other.profile_id);
+                if agent != winner_agent
+                    && tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1)",
+                            [agent.to_string()],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .map_err(internal)?
+                {
+                    receiver_idle(tx, agent)?;
+                    super::retire_agent_in(tx, agent, false)?;
+                    change_receiver(tx, agent, false)?;
+                }
+                change_scope(tx, node, &mut other, DelegationScope::Denied, false)?;
+                other.detached = true;
+                write_profile(tx, &other)?;
+                tx.execute(
+                    "UPDATE native_profiles SET credential_sha256='' WHERE profile_id=?1",
+                    [other.profile_id.to_string()],
+                )
                 .map_err(internal)?;
-            query
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(internal)?
-                .map(|row| decode(&row.map_err(internal)?))
-                .collect()
+            }
+            tx.execute(
+                "INSERT INTO native_agent_primary VALUES (?1,?2)",
+                params![winner.harness.as_str(), id.to_string()],
+            )
+            .map_err(internal)?;
+            audit_in(
+                tx,
+                Some(node),
+                "native.primary.select",
+                &id.to_string(),
+                "owner-approved",
+                Uuid::new_v4(),
+            )?;
+            Ok(winner)
+        })
+    }
+
+    pub fn check_native_configuration_switch(&self, profile: &NativeProfile) -> Result<()> {
+        self.read(|c| receiver_idle(c, profile.receiver_agent_id.unwrap_or(profile.profile_id)))
+    }
+
+    pub fn install_native_configuration(
+        &self,
+        node: Uuid,
+        expected: &NativeProfile,
+        key: String,
+        installation: Uuid,
+        digest: &str,
+    ) -> Result<NativeProfile> {
+        self.transaction(|tx| {
+            let mut profile = profile_in(tx, expected.profile_id)?;
+            if !profile_selected(tx, &profile)?
+                || profile.detach_pending()
+                || profile.installation != expected.installation
+                || profile.configuration_key != expected.configuration_key
+                || profile.detached != expected.detached
+            {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "the native Agent changed; preview again",
+                ));
+            }
+            if !profile.detached
+                && profile.configuration_key.as_ref().map_or(
+                    profile.registered_at.is_some() || profile.mcp_verified_at.is_some(),
+                    |previous| previous != &key,
+                )
+            {
+                let agent = profile.receiver_agent_id.unwrap_or(profile.profile_id);
+                receiver_idle(tx, agent)?;
+                change_scope(tx, node, &mut profile, DelegationScope::Denied, false)?;
+                if let Some(body) = tx
+                    .query_row(
+                        "SELECT card_json FROM agents WHERE agent_id=?1",
+                        [agent.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(internal)?
+                {
+                    let mut card: AgentCard = decode(&body)?;
+                    if card.availability != "retired" && card.availability != "disabled" {
+                        card.availability = "unverified".into();
+                    }
+                    card.probe.managed_run = "not_checked".into();
+                    card.probe.authentication = "not_checked".into();
+                    tx.execute(
+                        "UPDATE agents SET card_json=?2 WHERE agent_id=?1",
+                        params![agent.to_string(), encode(&card)?],
+                    )
+                    .map_err(internal)?;
+                    change_receiver(tx, agent, false)?;
+                    tx.execute(
+                        "DELETE FROM native_receiver_grants WHERE agent_id=?1",
+                        [agent.to_string()],
+                    )
+                    .map_err(internal)?;
+                }
+            }
+            profile.detached = false;
+            profile.detach_cleanup = None;
+            profile.registered_at = None;
+            profile.last_connected_at = None;
+            profile.mcp_verified_at = None;
+            profile.configuration_key = Some(key);
+            profile.installation = Some(installation);
+            write_profile(tx, &profile)?;
+            tx.execute(
+                "UPDATE native_profiles SET credential_sha256=?2 WHERE profile_id=?1",
+                params![profile.profile_id.to_string(), digest],
+            )
+            .map_err(internal)?;
+            audit_in(
+                tx,
+                Some(node),
+                "native.configuration.install",
+                &profile.profile_id.to_string(),
+                "owner-approved",
+                Uuid::new_v4(),
+            )?;
+            Ok(profile)
         })
     }
 
@@ -671,7 +1075,7 @@ impl Store {
     pub fn note_native_connection(&self, id: Uuid) -> Result<NativeProfile> {
         self.transaction(|tx| {
             let mut profile = profile_in(tx, id)?;
-            if profile.detached {
+            if profile.detached || !profile_selected(tx, &profile)? {
                 return Err(denied());
             }
             let time = now();
@@ -689,7 +1093,7 @@ impl Store {
     pub fn note_native_mcp_verification(&self, id: Uuid) -> Result<NativeProfile> {
         self.transaction(|tx| {
             let mut profile = profile_in(tx, id)?;
-            if profile.detached {
+            if profile.detached || !profile_selected(tx, &profile)? {
                 return Err(denied());
             }
             profile.mcp_verified_at = Some(now());
@@ -701,6 +1105,9 @@ impl Store {
     pub fn bind_native_receiver_identity(&self, id: Uuid, agent: Uuid) -> Result<()> {
         self.transaction(|tx| {
             let mut profile = profile_in(tx, id)?;
+            if !profile_selected(tx, &profile)? {
+                return Err(denied());
+            }
             if profile
                 .receiver_agent_id
                 .is_some_and(|existing| existing != agent)
@@ -730,8 +1137,18 @@ impl Store {
     ) -> Result<NativeProfile> {
         self.transaction(|tx| {
             let mut profile = profile_in(tx, id)?;
-            if profile.detached {
+            if profile.detached || !profile_selected(tx, &profile)? {
                 return Err(denied());
+            }
+            if profile.installation.is_some()
+                && profile.registered_at.is_none()
+                && profile.mcp_verified_at.is_none()
+                && (scope != DelegationScope::Denied || discoverable)
+            {
+                return Err(MeshError::new(
+                    ErrorCode::AgentUnavailable,
+                    "verify the installed native MCP configuration before authorizing this Agent",
+                ));
             }
             change_scope(tx, node, &mut profile, scope, discoverable)?;
             write_profile(tx, &profile)?;
@@ -742,8 +1159,18 @@ impl Store {
     pub fn reactivate_native_profile(&self, id: Uuid, digest: &str) -> Result<NativeProfile> {
         self.transaction(|tx| {
             let mut profile = profile_in(tx, id)?;
+            if !profile_selected(tx, &profile)? {
+                return Err(denied());
+            }
+            if profile.detach_pending() {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "finish Agent cleanup before reconnecting",
+                ));
+            }
             if profile.detached {
                 profile.detached = false;
+                profile.detach_cleanup = None;
                 profile.registered_at = None;
                 profile.last_connected_at = None;
                 profile.mcp_verified_at = None;
@@ -758,9 +1185,47 @@ impl Store {
         })
     }
 
+    /// Reopen only the receiver lane after cleanup. Keep the previous MCP installation
+    /// ID so a subsequent install rotates it, and leave the old credential revoked.
+    pub fn reattach_receiver_only(&self, id: Uuid) -> Result<NativeProfile> {
+        self.transaction(|tx| {
+            let mut profile = profile_in(tx, id)?;
+            if !profile_selected(tx, &profile)? || !profile.detached {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "native Agent changed; reload its settings",
+                ));
+            }
+            if profile.detach_pending() {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "finish Agent cleanup before reconnecting",
+                ));
+            }
+            profile.detached = false;
+            profile.detach_cleanup = None;
+            profile.configuration_key = None;
+            profile.registered_at = None;
+            profile.last_connected_at = None;
+            profile.mcp_verified_at = None;
+            profile.scope = DelegationScope::Denied;
+            profile.discoverable = false;
+            write_profile(tx, &profile)?;
+            tx.execute(
+                "UPDATE native_profiles SET credential_sha256='' WHERE profile_id=?1",
+                [id.to_string()],
+            )
+            .map_err(internal)?;
+            Ok(profile)
+        })
+    }
+
     pub fn check_native_detach(&self, id: Uuid) -> Result<NativeProfile> {
         self.read(|c| {
             let profile = profile_in(c, id)?;
+            if !profile_selected(c, &profile)? {
+                return Err(denied());
+            }
             if !profile.detached
                 && let Some(agent) = detached_receiver(c, &profile)?
             {
@@ -770,13 +1235,38 @@ impl Store {
         })
     }
 
-    pub fn detach_native_profile(&self, node: Uuid, id: Uuid) -> Result<NativeProfile> {
+    pub fn check_receiver_detach(&self, agent: Uuid) -> Result<()> {
+        self.read(|c| receiver_idle(c, agent))
+    }
+
+    pub fn detach_native_profile(
+        &self,
+        node: Uuid,
+        expected: &NativeProfile,
+        standalone: bool,
+    ) -> Result<NativeProfile> {
+        let id = expected.profile_id;
         self.transaction(|tx| {
+            if standalone {
+                receiver_idle(tx, id)?;
+                tx.execute(
+                    "INSERT INTO native_profiles VALUES(?1,'',?2)",
+                    params![id.to_string(), encode(expected)?],
+                ).map_err(internal)?;
+                if single_product(expected.harness) {
+                    tx.execute("INSERT INTO native_agent_primary VALUES (?1,?2)",
+                        params![expected.harness.as_str(), id.to_string()]).map_err(internal)?;
+                }
+            }
             let mut profile = profile_in(tx, id)?;
+            if !profile_selected(tx, &profile)? {
+                return Err(denied());
+            }
             if profile.detached {
                 return Ok(profile);
             }
-            if let Some(agent_id) = detached_receiver(tx, &profile)? {
+            let receiver = detached_receiver(tx, &profile)?;
+            if let Some(agent_id) = receiver {
                 super::retire_agent_in(tx, agent_id, false)?;
                 change_receiver(tx, agent_id, false)?;
                 tx.execute(
@@ -790,6 +1280,12 @@ impl Store {
             change_scope(tx, node, &mut profile, DelegationScope::Denied, false)?;
             profile.detached = true;
             profile.detached_at = Some(now());
+            profile.detach_cleanup = Some(DetachCleanup {
+                receiver,
+                legacy_mcp: standalone,
+                mcp: Default::default(),
+                acp: Default::default(),
+            });
             write_profile(tx, &profile)?;
             tx.execute(
                 "UPDATE native_profiles SET credential_sha256='' WHERE profile_id=?1",
@@ -808,12 +1304,34 @@ impl Store {
         })
     }
 
+    pub fn save_native_detach_cleanup(&self, id: Uuid, cleanup: &DetachCleanup) -> Result<()> {
+        self.transaction(|tx| {
+            let mut profile = profile_in(tx, id)?;
+            if !profile.detach_pending() {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "Agent cleanup is no longer pending",
+                ));
+            }
+            profile.detach_cleanup = Some(cleanup.clone());
+            write_profile(tx, &profile)
+        })
+    }
+
     pub fn native_origin(&self, id: Uuid, cross: bool) -> Result<OriginAuthorization> {
         self.read(|c| origin_in(c, id, cross))
     }
 
     pub fn set_native_receiver(&self, agent: Uuid, enabled: bool) -> Result<()> {
-        self.transaction(|tx| change_receiver(tx, agent, enabled))
+        self.transaction(|tx| {
+            if enabled && !receiver_selected(tx, agent)? {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "this product already has another Agent selected for reception",
+                ));
+            }
+            change_receiver(tx, agent, enabled)
+        })
     }
 
     pub fn set_native_receiver_grant(
@@ -825,28 +1343,116 @@ impl Store {
         kind: Option<DelegationKind>,
         enabled: bool,
     ) -> Result<()> {
+        self.set_native_receiver_grants(node, profile, agent, &[project.to_owned()], kind, enabled)
+    }
+
+    pub fn set_native_receiver_grants(
+        &self,
+        node: Uuid,
+        profile: Uuid,
+        agent: Uuid,
+        projects: &[String],
+        kind: Option<DelegationKind>,
+        enabled: bool,
+    ) -> Result<()> {
         self.transaction(|tx| {
-            let operations=[DelegationKind::Task,DelegationKind::Session];
-            for operation in operations.into_iter().filter(|operation|kind.is_none_or(|kind|kind==*operation)) {
-                let key=params![node.to_string(),profile.to_string(),agent.to_string(),project,operation.as_str()];
-                if enabled {
-                    let updates=tx.execute("INSERT INTO native_receiver_grants
-                        SELECT ?1,?2,?3,?4,CASE WHEN a.project_id=?4 THEN json_extract(a.config_json,'$.project.root') ELSE p.path END,?5
-                        FROM agents a LEFT JOIN projects p ON p.project_id=?4 AND p.hidden=0
-                        WHERE a.agent_id=?3 AND (a.project_id=?4 OR p.path IS NOT NULL)
-                        ON CONFLICT(node_id,profile_id,agent_id,project_id,kind) DO UPDATE SET project_root=excluded.project_root",key).map_err(internal)?;
-                    if updates==0 { return Err(MeshError::new(ErrorCode::ProjectNotFound,"the chosen Agent project is unavailable")); }
-                } else {
-                    tx.execute("DELETE FROM native_receiver_grants WHERE node_id=?1 AND profile_id=?2 AND agent_id=?3 AND project_id=?4 AND kind=?5",key).map_err(internal)?;
+            if profile.is_nil() && enabled {
+                check_device_grant(tx, node, agent)?;
+            }
+            let operations = [DelegationKind::Task, DelegationKind::Session];
+            let local = !enabled && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1 AND json_extract(card_json,'$.node_id')=?2)",
+                params![agent.to_string(), node.to_string()], |row| row.get::<_,bool>(0),
+            ).map_err(internal)?;
+            for project in projects {
+                for operation in operations.into_iter().filter(|operation|kind.is_none_or(|kind|kind==*operation)) {
+                    write_receiver_grant(tx,node,profile,agent,project,operation,enabled)?;
+                }
+                if !enabled && !local {
+                    let profile = (!profile.is_nil()).then_some(profile);
+                    revoke_receiver_in(tx,agent,Some((node,profile,project)),kind)?;
                 }
             }
-            if !enabled { revoke_receiver_in(tx,agent,Some((node,profile,project)),kind)?; }
+            Ok(())
+        })
+    }
+
+    pub fn update_native_device_directories(
+        &self,
+        node: Uuid,
+        agent: Uuid,
+        changes: &[DeviceDirectoryChange],
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            check_device_grant(tx, node, agent)?;
+            let mut query = tx
+                .prepare(
+                    "SELECT kind FROM native_receiver_grants WHERE node_id=?1 AND profile_id=?2
+                 AND agent_id=?3 AND project_id=?4",
+                )
+                .map_err(internal)?;
+            for change in changes {
+                let current = query
+                    .query_map(
+                        params![
+                            node.to_string(),
+                            DEVICE_PROFILE,
+                            agent.to_string(),
+                            change.project
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(internal)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(internal)?;
+                let matches = |operations: &[DelegationKind]| {
+                    current.len() == operations.len()
+                        && operations
+                            .iter()
+                            .all(|kind| current.iter().any(|saved| saved == kind.as_str()))
+                };
+                if matches(&change.operations) {
+                    continue;
+                }
+                if !matches(&change.expected) {
+                    return Err(MeshError::new(
+                        ErrorCode::TaskConflict,
+                        "directory permissions changed; refresh and review them before saving",
+                    ));
+                }
+                for kind in [DelegationKind::Task, DelegationKind::Session] {
+                    let was_enabled = change.expected.contains(&kind);
+                    let enable = change.operations.contains(&kind);
+                    if was_enabled != enable {
+                        write_receiver_grant(
+                            tx,
+                            node,
+                            Uuid::nil(),
+                            agent,
+                            &change.project,
+                            kind,
+                            enable,
+                        )?;
+                        if !enable {
+                            revoke_receiver_in(
+                                tx,
+                                agent,
+                                Some((node, None, &change.project)),
+                                Some(kind),
+                            )?;
+                        }
+                    }
+                }
+            }
             Ok(())
         })
     }
 
     pub fn native_receiver_enabled(&self, agent: Uuid) -> Result<bool> {
         self.read(|c| {
+            if !receiver_selected(c, agent)? {
+                return Ok(false);
+            }
             c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_receivers WHERE agent_id=?1 AND enabled)",
                 [agent.to_string()],
@@ -860,18 +1466,20 @@ impl Store {
         self.read(|c| {
             let mut q = c
                 .prepare(
-                    "SELECT node_id,profile_id,project_id,kind
+                    "SELECT node_id,profile_id,project_id,kind,project_root
                 FROM native_receiver_grants WHERE agent_id=?1
                 ORDER BY node_id,profile_id,project_id,kind",
                 )
                 .map_err(internal)?;
             let rows = q
                 .query_map([agent.to_string()], |row| {
+                    let profile: String = row.get(1)?;
                     Ok(serde_json::json!({
                         "source_node": row.get::<_, String>(0)?,
-                        "source_profile": row.get::<_, String>(1)?,
+                        "source_profile": (profile != DEVICE_PROFILE).then_some(profile),
                         "project": row.get::<_, String>(2)?,
                         "operation": row.get::<_, String>(3)?,
+                        "path": row.get::<_, String>(4)?,
                     }))
                 })
                 .map_err(internal)?;
@@ -1056,11 +1664,15 @@ impl Store {
         })
     }
 
-    pub fn revoked_running_children(&self) -> Result<Vec<(Uuid, Uuid)>> {
+    pub fn revoked_running_native_sessions(&self) -> Result<Vec<(Uuid, Uuid)>> {
         self.read(|c| {
             let mut q=c.prepare("SELECT s.session_id,d.execution_id FROM sessions s
                 JOIN native_delegations d ON d.execution_id=json_extract(s.record_json,'$.active_turn_id')
-                WHERE d.kind='session' AND d.parent_turn_id IS NOT NULL AND d.revoked
+                WHERE d.kind='session' AND d.revoked AND (d.parent_turn_id IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM session_write_fences f JOIN write_grant_losses lost
+                      ON lost.scope='peer:'||d.sender AND lost.epoch>f.epoch
+                    WHERE f.session_id=s.session_id
+                ))
                   AND s.status IN ('running','waiting_permission')
                   AND json_extract(s.record_json,'$.stop_requested') IS NULL").map_err(internal)?;
             q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(internal)?

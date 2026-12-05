@@ -1012,9 +1012,19 @@ async fn the_folder_dialog_is_this_computers_own_one_at_a_time() {
     // The folder chosen, without the trailing slash; a cancel; the start.
     let chosen: Value = pick(json!({})).send().await.unwrap().json().await.unwrap();
     assert_eq!(chosen["data"]["path"], folder.to_str().unwrap(), "{chosen}");
+    let multiple: Value = pick(json!({"multiple":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(multiple["data"]["paths"], json!([folder]), "{multiple}");
     std::fs::write(&mode, "cancel").unwrap();
-    let cancelled: Value = pick(json!({})).send().await.unwrap().json().await.unwrap();
-    assert_eq!(cancelled["data"]["cancelled"], true, "{cancelled}");
+    for mode in [json!({}), json!({"multiple":true})] {
+        let cancelled: Value = pick(mode).send().await.unwrap().json().await.unwrap();
+        assert_eq!(cancelled["data"], json!({"cancelled":true}), "{cancelled}");
+    }
     std::fs::write(&mode, "echo").unwrap();
     let started: Value = pick(json!({"start":folder}))
         .send()

@@ -197,6 +197,9 @@ async fn native_mcp_only_source_previews_an_explicit_local_project() {
         cross_generation: 1,
         detached: false,
         detached_at: None,
+        detach_cleanup: None,
+        configuration_key: None,
+        installation: None,
     };
     store
         .add_native_profile(&profile, "test-only credential digest")

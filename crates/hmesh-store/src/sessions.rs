@@ -169,6 +169,17 @@ impl Store {
             rows.map(|row| decode(&row.map_err(internal)?)).collect()
         })
     }
+    pub fn open_agent_sessions(&self, agent: Uuid) -> Result<Vec<SessionRecord>> {
+        self.read(|c| {
+            let mut q = c
+                .prepare("SELECT record_json FROM sessions WHERE agent_id=?1 AND status<>'closed'")
+                .map_err(internal)?;
+            let rows = q
+                .query_map([agent.to_string()], |r| r.get::<_, String>(0))
+                .map_err(internal)?;
+            rows.map(|row| decode(&row.map_err(internal)?)).collect()
+        })
+    }
     pub fn pending_shared_sessions(&self) -> Result<Vec<SessionRecord>> {
         self.read(|c| {
             let mut q = c.prepare("SELECT record_json FROM sessions WHERE status='pending_approval' AND json_extract(record_json,'$.shared_turn_from') IS NOT NULL").map_err(internal)?;
@@ -220,21 +231,28 @@ impl Store {
                     (json_extract(s.record_json,'$.origin.node_id')=?6 AND (
                         json_extract(s.record_json,'$.cwd') IS NULL OR EXISTS (
                             SELECT 1 FROM projects p WHERE p.path=json_extract(s.record_json,'$.cwd') AND p.shared=1 AND p.hidden=0
+                        ) OR EXISTS (
+                            SELECT 1 FROM native_device_projects d WHERE d.peer_id=?6 AND d.agent_id=s.agent_id
+                            AND d.project_id=json_extract(s.record_json,'$.project_id') AND d.project_root=json_extract(s.record_json,'$.cwd')
                         )
                     )) OR s.session_id IN (SELECT value FROM json_each(?7))
                 )))
                 AND (
                     (?9 IS NULL AND (?6 IS NULL OR n.session_id IS NULL))
                     OR (?9 IS NOT NULL AND ((?6 IS NOT NULL AND n.session_id IS NULL) OR (n.profile_id=?9 AND n.node_id=?10))
-                        AND EXISTS (SELECT 1 FROM native_receiver_grants g JOIN native_receivers r USING(agent_id)
-                            WHERE g.node_id=?10 AND g.profile_id=?9 AND g.agent_id=s.agent_id AND r.enabled
-                            AND g.kind='session' AND g.project_id=json_extract(s.record_json,'$.project_id')))
+                        AND (EXISTS (SELECT 1 FROM native_device_projects d WHERE d.peer_id=?10 AND d.agent_id=s.agent_id
+                            AND d.project_id=json_extract(s.record_json,'$.project_id'))
+                            OR (NOT EXISTS(SELECT 1 FROM device_grants WHERE peer_id=?10)
+                            AND EXISTS (SELECT 1 FROM native_receiver_grants g JOIN native_receivers r USING(agent_id)
+                                WHERE g.node_id=?10 AND g.profile_id IN (?9,?11) AND g.agent_id=s.agent_id AND r.enabled
+                                AND g.kind='session' AND g.project_id=json_extract(s.record_json,'$.project_id')))))
                 ) ORDER BY s.updated_at DESC,s.session_id DESC LIMIT ?8").map_err(internal)?;
             let rows = q.query_map(params![
                 filter.agent_id.map(|id|id.to_string()),&filter.project_id,status.as_deref().map(|s|s.trim_matches('"')),
                 filter.cursor.as_ref().map(|c|c.updated_at),filter.cursor.as_ref().map(|c|c.session_id.to_string()),
                 origin.map(|id|id.to_string()),encode(&shared)?,filter.limit.unwrap_or(30)+1,
-                native_scope.map(|(_,profile)|profile.to_string()),native_scope.map(|(node,_)|node.to_string())
+                native_scope.map(|(_,profile)|profile.to_string()),native_scope.map(|(node,_)|node.to_string()),
+                crate::native_delegation::DEVICE_PROFILE,
             ],|row|row.get::<_,String>(0)).map_err(internal)?;
             rows.map(|row|decode(&row.map_err(internal)?)).collect()
         })

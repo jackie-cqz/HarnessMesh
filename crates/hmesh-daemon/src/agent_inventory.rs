@@ -2,10 +2,13 @@
 use super::*;
 use futures_util::{StreamExt, stream};
 use hmesh_core::agent_inventory::{
-    AcpState, AgentInventory, AgentInventoryEntry, AgentScan, McpDetachPreview, McpInstallPreview,
-    McpInstallRequest, McpState, ReceiverPreparation, Registration,
+    AcpState, AgentInventory, AgentInventoryEntry, AgentScan, McpConnectRequest, McpDetachPreview,
+    McpInstallPreview, McpInstallRequest, McpState, ReceiverPreparation, Registration,
 };
-use hmesh_runtime::agent_inventory::Candidate;
+use hmesh_core::native_delegation::{
+    DetachStep, NativeProfile, PROFILE_DIRECTORY, profile_credential_name,
+};
+use hmesh_runtime::agent_inventory::{Candidate, NativeMcpBinding};
 use hmesh_store::{InventoryBinding, InventoryRegistration};
 use std::{collections::HashSet, path::PathBuf, process::Stdio, sync::atomic::Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +29,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/local/agent-inventory/mcp/{harness}",
             get(preview_mcp).post(apply_mcp),
         )
+        .route("/local/native/profiles/{id}/select", post(select_primary))
         .route(
             "/local/native/profiles/{id}/detach",
             get(preview_detach).post(detach),
@@ -45,6 +49,7 @@ async fn setup_profile(
     Path(harness): Path<HarnessKind>,
 ) -> ApiResult<hmesh_core::native_delegation::NativeProfile> {
     s.owner(&headers, &c)?;
+    let _guard = local_config_change(&s)?;
     let id = install_profile(&s, harness)?;
     if s.store.native_profile_credential(id)?.is_some() {
         let profile = s.store.native_profile(id)?;
@@ -52,6 +57,17 @@ async fn setup_profile(
             return Err(
                 MeshError::input("the existing MCP profile belongs to another client").into(),
             );
+        }
+        let entry = selected(&s, harness)?.entry;
+        if profile.installation.is_some()
+            || (!profile.detached
+                && (profile.registered_at.is_some() || profile.mcp_verified_at.is_some())
+                && !configuration_matches(&profile, &entry))
+        {
+            return Err(MeshError::input(
+                "use agent connect-mcp to review or switch the current Agent configuration",
+            )
+            .into());
         }
         return Ok(Json(native_delegation::reactivate_profile(&s, profile)?));
     }
@@ -64,6 +80,25 @@ async fn setup_profile(
 }
 
 fn install_profile(s: &AppState, harness: HarnessKind) -> Result<Uuid> {
+    if let Some(profile) = s.store.primary_native_profile(harness)? {
+        if profile.detach_pending() {
+            return Err(MeshError::new(
+                ErrorCode::TaskConflict,
+                "finish Agent cleanup before reconnecting",
+            ));
+        }
+        return Ok(profile.profile_id);
+    }
+    if s.store
+        .native_profiles()?
+        .iter()
+        .any(|profile| profile.harness == harness)
+    {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "select which existing native Agent to keep first",
+        ));
+    }
     let entry = hmesh_runtime::agent_inventory::selected(&s.instance.dir, harness)
         .ok_or_else(|| MeshError::input("unsupported native client"))?
         .entry;
@@ -77,11 +112,7 @@ fn install_profile(s: &AppState, harness: HarnessKind) -> Result<Uuid> {
         return Ok(binding.card.agent_id);
     }
     let digest = hmesh_security::sha256_hex(
-        format!(
-            "native-mcp-v2:{}:{}",
-            s.instance.card.node_id, entry.profile_id
-        )
-        .as_bytes(),
+        format!("native-product-v1:{}:{}", s.instance.card.node_id, harness).as_bytes(),
     );
     let mut bytes = [0; 16];
     hex::decode_to_slice(&digest[..32], &mut bytes).expect("sha256 hex");
@@ -96,9 +127,33 @@ async fn inspect_selected(
 ) -> ApiResult<Value> {
     s.owner(&headers, &c)?;
     let candidate = selected(&s, harness)?;
+    let profile = s.store.primary_native_profile(harness)?;
+    let current_configuration = match profile {
+        Some(profile) => {
+            !hmesh_core::agent_inventory::MCP_INSTALL_KINDS.contains(&harness.as_str())
+                || configuration_matches(&profile, &candidate.entry)
+                || s.store
+                    .active_native_credential(profile.profile_id)?
+                    .is_none()
+        }
+        None => true,
+    };
     Ok(Json(
-        json!({"entry":candidate.entry,"has_default_directory":default_project(&s)?.is_some()}),
+        json!({"entry":candidate.entry,"has_default_directory":default_project(&s)?.is_some(),
+        "current_configuration":current_configuration}),
     ))
+}
+
+fn configuration_matches(
+    profile: &hmesh_core::native_delegation::NativeProfile,
+    entry: &AgentInventoryEntry,
+) -> bool {
+    profile
+        .configuration_key
+        .as_ref()
+        .is_none_or(|key| key == &entry.profile_id)
+        && entry.native_profile_id == Some(profile.profile_id)
+        && entry.mcp_installation == profile.installation
 }
 
 fn selected(s: &AppState, harness: HarnessKind) -> Result<Candidate> {
@@ -122,15 +177,58 @@ async fn prepare_receiver(
         .into());
     }
     let mut candidate = selected(&s, harness)?;
+    let _guard = local_config_change(&s)?;
+    let primary = s.store.primary_native_profile(harness)?;
+    if primary.is_none()
+        && s.store
+            .native_profiles()?
+            .iter()
+            .any(|p| p.harness == harness)
+    {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "select which existing native Agent to keep first",
+        )
+        .into());
+    }
+    if primary.as_ref().is_some_and(NativeProfile::detach_pending) {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "finish Agent cleanup before reconnecting",
+        )
+        .into());
+    }
+    if primary
+        .as_ref()
+        .filter(|profile| !profile.detached)
+        .is_some_and(|profile| {
+            profile
+                .configuration_key
+                .as_ref()
+                .is_some_and(|key| key != &candidate.entry.profile_id)
+        })
+    {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "switch the current Agent to this client configuration before enabling reception",
+        )
+        .into());
+    }
+    let reattach = primary.as_ref().filter(|profile| profile.detached);
     if let Some(id) = request.profile_id {
         let profile = s.store.native_profile(id)?;
         if profile.harness != harness
             || profile.detached
+            || !s.store.native_profile_selected(&profile)?
             || (profile.registered_at.is_none() && profile.mcp_verified_at.is_none())
         {
             return Err(MeshError::input("select a verified MCP profile for this client").into());
         }
         candidate.entry.native_profile_id = Some(id);
+        candidate.entry.mcp_installation = profile.installation;
+    } else if let Some(profile) = primary.as_ref() {
+        candidate.entry.native_profile_id = Some(profile.profile_id);
+        candidate.entry.mcp_installation = profile.installation;
     }
     let project = match request.project_id {
         Some(id) => {
@@ -152,6 +250,14 @@ async fn prepare_receiver(
     if candidate.entry.acp != AcpState::InitializePassed {
         return Ok(Json(candidate.entry));
     }
+    if let Some(profile) = reattach {
+        if project.is_none() {
+            let mut entry = candidate.entry;
+            entry.registration = Registration::NeedsProject;
+            return Ok(Json(entry));
+        }
+        s.store.reattach_receiver_only(profile.profile_id)?;
+    }
     let entry = reconcile(
         &s,
         candidate,
@@ -161,6 +267,16 @@ async fn prepare_receiver(
         &shared_agents(&s)?,
         true,
     );
+    if reattach.is_some()
+        && let Some(agent) = entry.agent_id
+        && matches!(
+            entry.registration,
+            Registration::Local | Registration::Shared
+        )
+        && let Some((_, Some(id))) = project
+    {
+        s.store.set_session_default_project(agent, Some(&id))?;
+    }
     Ok(Json(entry))
 }
 
@@ -171,14 +287,55 @@ async fn preview_mcp(
     Path(harness): Path<HarnessKind>,
 ) -> ApiResult<McpInstallPreview> {
     s.owner(&headers, &c)?;
+    let (_, binding) = mcp_binding(&s, harness)?;
     Ok(Json(
-        hmesh_runtime::agent_inventory::connect_mcp(
-            &s.instance.dir,
-            harness,
-            None,
-            install_profile(&s, harness)?,
-        )
-        .await?,
+        hmesh_runtime::agent_inventory::connect_mcp(&s.instance.dir, harness, None, binding)
+            .await?,
+    ))
+}
+
+fn mcp_binding(s: &AppState, harness: HarnessKind) -> Result<(String, NativeMcpBinding)> {
+    let id = install_profile(s, harness)?;
+    let entry = selected(s, harness)?.entry;
+    let profile = s.store.primary_native_profile(harness)?;
+    let has_credential = s.store.active_native_credential(id)?.is_some();
+    let current = profile
+        .as_ref()
+        .is_some_and(|profile| has_credential && configuration_matches(profile, &entry));
+    let switch_required = !current
+        && profile.as_ref().is_some_and(|profile| {
+            !profile.detached
+                && (profile
+                    .configuration_key
+                    .as_ref()
+                    .is_some_and(|key| key != &entry.profile_id)
+                    || (profile.configuration_key.is_none()
+                        && (profile.registered_at.is_some() || profile.mcp_verified_at.is_some())))
+        });
+    let previous = profile.as_ref().and_then(|profile| profile.installation);
+    let installation = if current {
+        previous
+    } else {
+        let digest = hmesh_security::sha256_hex(
+            format!(
+                "native-installation-v1:{id}:{}:{}",
+                entry.profile_id,
+                previous.unwrap_or_default()
+            )
+            .as_bytes(),
+        );
+        let mut bytes = [0; 16];
+        hex::decode_to_slice(&digest[..32], &mut bytes).expect("sha256 hex");
+        Some(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+    };
+    Ok((
+        entry.profile_id,
+        NativeMcpBinding {
+            profile_id: id,
+            installation,
+            replace_local: !current && entry.native_profile_id.is_some(),
+            switch_required,
+        },
     ))
 }
 
@@ -187,50 +344,89 @@ async fn apply_mcp(
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
     Path(harness): Path<HarnessKind>,
-    Json(request): Json<McpInstallRequest>,
+    Json(request): Json<McpConnectRequest>,
 ) -> ApiResult<McpInstallPreview> {
     s.owner(&headers, &c)?;
-    if *s.shutdown.borrow() {
-        return Err(MeshError::new(ErrorCode::TaskConflict, "node is stopping").into());
-    }
     if request.confirm.len() != 64 || !request.confirm.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return Err(MeshError::input("expected a confirmation from the native MCP preview").into());
     }
-    let _guard = s.integration_slots.try_acquire().map_err(|_| {
-        MeshError::new(
-            ErrorCode::TaskConflict,
-            "a local Agent configuration change is already in progress",
-        )
-    })?;
-    let profile_id = install_profile(&s, harness)?;
-    let preview =
-        hmesh_runtime::agent_inventory::connect_mcp(&s.instance.dir, harness, None, profile_id)
-            .await?;
-    if preview.state == McpState::NotConfigured {
-        if preview.confirm.as_deref() != Some(&request.confirm) {
+    let _guard = local_config_change(&s)?;
+    let (key, binding) = mcp_binding(&s, harness)?;
+    let profile_id = binding.profile_id;
+    let switching = binding.switch_required;
+    let installation = binding.installation;
+    let profile = s.store.primary_native_profile(harness)?;
+    if switching {
+        if !request.switch {
             return Err(MeshError::new(
                 ErrorCode::TaskConflict,
-                "the native MCP entry changed; request a fresh preview",
+                "explicitly confirm switching the active Agent configuration",
             )
             .into());
         }
-        if s.store.native_profile_credential(profile_id)?.is_none() {
-            native_delegation::provision(&s, profile_id, harness, harness.to_string())?;
-        }
+        s.store.check_native_configuration_switch(
+            profile.as_ref().expect("switching requires a profile"),
+        )?;
     }
     let result = hmesh_runtime::agent_inventory::connect_mcp(
         &s.instance.dir,
         harness,
         Some(&request.confirm),
-        profile_id,
+        binding,
     )
     .await?;
     if result.installed {
-        let profile = s.store.native_profile(profile_id)?;
-        native_delegation::reactivate_profile(&s, profile)?;
+        let previous = match profile {
+            Some(profile) => profile,
+            None => native_delegation::provision(&s, profile_id, harness, harness.to_string())?,
+        };
+        let installation = installation.expect("configuration writes have an installation ID");
+        let (secret, digest, path) =
+            native_delegation::profile_credential(&s, profile_id, Some(installation))?;
+        atomic_write(&path, secret.as_bytes()).map_err(internal)?;
+        s.store.install_native_configuration(
+            s.card().node_id,
+            &previous,
+            key,
+            installation,
+            &digest,
+        )?;
+        if switching {
+            sessions::close_agent_sessions(
+                &s,
+                previous.receiver_agent_id.unwrap_or(profile_id),
+                "Agent switched its native client configuration",
+            );
+        }
+        let old_path = path.with_file_name(hmesh_core::native_delegation::profile_credential_name(
+            profile_id,
+            previous.installation,
+        ));
+        if old_path != path {
+            let _ = fs::remove_file(old_path);
+        }
+        s.native_connections
+            .lock()
+            .unwrap()
+            .retain(|(id, _), _| *id != profile_id);
+        native_delegation::reap(&s)?;
     }
     Ok(Json(result))
+}
+
+async fn select_primary(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(_): Json<Value>,
+) -> ApiResult<hmesh_core::native_delegation::NativeProfile> {
+    s.owner(&headers, &c)?;
+    let _guard = local_config_change(&s)?;
+    let profile = s.store.choose_native_primary(s.card().node_id, id)?;
+    native_delegation::reap(&s)?;
+    Ok(Json(profile))
 }
 
 async fn preview_detach(
@@ -238,18 +434,84 @@ async fn preview_detach(
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> ApiResult<McpDetachPreview> {
+) -> ApiResult<Value> {
     s.owner(&headers, &c)?;
-    let profile = s.store.check_native_detach(id)?;
-    Ok(Json(
-        hmesh_runtime::agent_inventory::disconnect_mcp(
-            &s.instance.dir,
-            profile.harness,
-            Some(id),
-            None,
+    let (profile, standalone) = detach_profile(&s, id)?;
+    let (plan, confirm) = plan_detach(&s, &profile, standalone).await;
+    let paths = plan
+        .as_ref()
+        .and_then(|plan| plan.as_ref().ok())
+        .map(|plan| &plan.paths);
+    let problem = plan
+        .as_ref()
+        .and_then(|plan| plan.as_ref().err())
+        .map(|error| &error.message);
+    Ok(Json(json!({
+        "paths": paths.map_or(&[][..], Vec::as_slice),
+        "mcp_problem": problem,
+        "confirm": confirm,
+        "cleanup": profile.detach_cleanup,
+    })))
+}
+
+fn detach_profile(s: &AppState, id: Uuid) -> Result<(NativeProfile, bool)> {
+    if s.store.native_profile_credential(id)?.is_some() {
+        return Ok((s.store.check_native_detach(id)?, false));
+    }
+    let (card, config) = s.store.agent(id)?;
+    let harness = config.agent.harness;
+    if s.store.primary_native_profile(harness)?.is_some() {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "detach the selected Agent profile instead",
+        ));
+    }
+    s.store.check_receiver_detach(id)?;
+    Ok((native_delegation::new_profile(id, harness, card.name), true))
+}
+
+async fn plan_detach(
+    s: &AppState,
+    profile: &NativeProfile,
+    standalone: bool,
+) -> (Option<Result<McpDetachPreview>>, String) {
+    let legacy = standalone
+        || profile
+            .detach_cleanup
+            .as_ref()
+            .is_some_and(|state| state.legacy_mcp);
+    let mcp_done = profile.detached
+        && profile
+            .detach_cleanup
+            .as_ref()
+            .is_none_or(|state| state.mcp.complete());
+    let plan = if mcp_done {
+        None
+    } else {
+        Some(
+            hmesh_runtime::agent_inventory::disconnect_mcp(
+                &s.instance.dir,
+                profile.harness,
+                (!legacy).then_some(profile.profile_id),
+                None,
+            )
+            .await,
         )
-        .await?,
-    ))
+    };
+    let configuration = match &plan {
+        Some(Ok(preview)) => preview.confirm.as_str(),
+        Some(Err(error)) => error.message.as_str(),
+        None => "already cleaned",
+    };
+    let confirm = hmesh_security::sha256_hex(
+        format!(
+            "native-detach-v2:{}:{}:{legacy}:{configuration}",
+            profile.profile_id,
+            profile.installation.unwrap_or_default(),
+        )
+        .as_bytes(),
+    );
+    (plan, confirm)
 }
 
 async fn verify_mcp(
@@ -261,18 +523,18 @@ async fn verify_mcp(
     s.owner(&headers, &c)?;
     let _guard = local_config_change(&s)?;
     let profile = s.store.native_profile(id)?;
-    if profile.detached {
+    if profile.detached || !s.store.native_profile_selected(&profile)? {
         return Err(MeshError::input("reconnect this native MCP profile first").into());
     }
     let entry = selected(&s, profile.harness)?.entry;
-    if entry.mcp != McpState::Configured || entry.native_profile_id != Some(id) {
+    if entry.mcp != McpState::Configured || !configuration_matches(&profile, &entry) {
         return Err(
             MeshError::input("native MCP configuration no longer matches this profile").into(),
         );
     }
     let checked = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        initialize_mcp(&s.instance.dir, id),
+        initialize_mcp(&s.instance.dir, id, profile.installation),
     )
     .await;
     if !matches!(checked, Ok(Ok(()))) {
@@ -283,11 +545,20 @@ async fn verify_mcp(
     Ok(Json(s.store.note_native_mcp_verification(id)?))
 }
 
-async fn initialize_mcp(dir: &std::path::Path, id: Uuid) -> anyhow::Result<()> {
-    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+async fn initialize_mcp(
+    dir: &std::path::Path,
+    id: Uuid,
+    installation: Option<Uuid>,
+) -> anyhow::Result<()> {
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command
         .arg("--data-dir")
         .arg(dir)
-        .args(["mcp", "--profile", &id.to_string()])
+        .args(["mcp", "--profile", &id.to_string()]);
+    if let Some(installation) = installation {
+        command.args(["--installation", &installation.to_string()]);
+    }
+    let mut child = command
         .env_remove(hmesh_core::progress::MANAGED_MCP_ENV)
         .env_remove(hmesh_core::progress::SESSION_ENV)
         .stdin(Stdio::piped())
@@ -332,7 +603,7 @@ fn detach_guard<'a>(
     local_config_change(s)
 }
 
-fn local_config_change(
+pub(super) fn local_config_change(
     s: &AppState,
 ) -> std::result::Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
     if s.restore_review.is_some() || *s.shutdown.borrow() {
@@ -360,27 +631,116 @@ async fn detach(
 ) -> ApiResult<Value> {
     s.owner(&headers, &c)?;
     let _guard = detach_guard(&s, &request)?;
-    let profile = s.store.check_native_detach(id)?;
-    let removed = hmesh_runtime::agent_inventory::disconnect_mcp(
-        &s.instance.dir,
-        profile.harness,
-        Some(id),
-        Some(&request.confirm),
-    )
-    .await?;
-    let profile = s.store.detach_native_profile(s.card().node_id, id)?;
+    let (profile, standalone) = detach_profile(&s, id)?;
+    let (plan, confirm) = plan_detach(&s, &profile, standalone).await;
+    if confirm != request.confirm {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "native MCP configuration changed; preview again",
+        )
+        .into());
+    }
+    let profile = s
+        .store
+        .detach_native_profile(s.card().node_id, &profile, standalone)?;
     s.native_connections
         .lock()
         .unwrap()
         .retain(|(profile, _), _| *profile != id);
-    let receiver = profile.receiver_agent_id.unwrap_or(id);
-    if s.store.agent_retired(receiver)? {
-        sessions::close_for_detached_agent(&s, receiver);
+    let mut removed = Vec::new();
+    if let Some(mut cleanup) = profile.detach_cleanup.clone() {
+        if let Some(plan) = plan {
+            cleanup.mcp = match plan {
+                Ok(plan) => match detach_mcp(&s, &profile, cleanup.legacy_mcp, &plan.confirm).await
+                {
+                    Ok(paths) => {
+                        removed = paths;
+                        DetachStep::Complete
+                    }
+                    Err(error) => DetachStep::Failed {
+                        error: error.message,
+                    },
+                },
+                Err(error) => DetachStep::Failed {
+                    error: error.message,
+                },
+            };
+            s.store.save_native_detach_cleanup(id, &cleanup)?;
+        }
+        if !cleanup.acp.complete() {
+            cleanup.acp = match detach_acp(&s, profile.harness, cleanup.receiver).await {
+                Ok(()) => DetachStep::Complete,
+                Err(error) => DetachStep::Failed {
+                    error: error.message,
+                },
+            };
+            s.store.save_native_detach_cleanup(id, &cleanup)?;
+        }
+        return Ok(Json(
+            json!({"profile_id":id,"detached":cleanup.complete(),"cleanup":cleanup,"removed_paths":removed}),
+        ));
     }
-    native_delegation::reap(&s)?;
     Ok(Json(
-        json!({"profile_id":id,"detached":true,"removed_paths":removed.paths}),
+        json!({"profile_id":id,"detached":true,"removed_paths":removed}),
     ))
+}
+
+async fn detach_mcp(
+    s: &AppState,
+    profile: &NativeProfile,
+    legacy: bool,
+    confirm: &str,
+) -> Result<Vec<PathBuf>> {
+    let removed = hmesh_runtime::agent_inventory::disconnect_mcp(
+        &s.instance.dir,
+        profile.harness,
+        (!legacy).then_some(profile.profile_id),
+        Some(confirm),
+    )
+    .await?;
+    let path = s
+        .instance
+        .dir
+        .join(PROFILE_DIRECTORY)
+        .join(profile_credential_name(
+            profile.profile_id,
+            profile.installation,
+        ));
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(MeshError::input(
+                "could not remove the local MCP credential file",
+            ));
+        }
+    }
+    Ok(removed.paths)
+}
+
+async fn detach_acp(s: &AppState, harness: HarnessKind, receiver: Option<Uuid>) -> Result<()> {
+    if let Some(receiver) = receiver {
+        sessions::close_for_detached_agent(s, receiver).await?;
+    } else {
+        native_delegation::reap(s)?;
+    }
+    let active = s
+        .store
+        .agents()?
+        .into_iter()
+        .map(|agent| {
+            s.store
+                .agent(agent.agent_id)
+                .map(|(_, config)| config.adapter.executable)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let dir = s.instance.dir.clone();
+    tokio::task::spawn_blocking(move || {
+        hmesh_runtime::agent_install::remove_managed(&dir, harness, &active)
+    })
+    .await
+    .map_err(|_| MeshError::input("managed ACP cleanup did not complete"))?
+    .map_err(|error| MeshError::input(error.to_string()))
 }
 
 async fn legacy_mcp(
@@ -504,7 +864,11 @@ fn registration(s: &AppState, entry: &AgentInventoryEntry) -> Result<InventoryRe
             return Ok(InventoryRegistration::NeedsBinding);
         }
         let profile = s.store.native_profile(id)?;
-        if profile.harness != entry.harness || profile.detached {
+        if profile.harness != entry.harness
+            || profile.detached
+            || !s.store.native_profile_selected(&profile)?
+            || !configuration_matches(&profile, entry)
+        {
             return Ok(InventoryRegistration::NeedsBinding);
         }
         s.store.scoped_inventory_registration(
