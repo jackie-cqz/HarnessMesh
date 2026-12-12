@@ -568,7 +568,9 @@ impl Client {
                 .send(http, origin, owner_token.as_deref())
                 .await
                 .map_err(transport_error)?,
-            Dial::Routed(routed) => routed.call(&call).await?,
+            // Keep the route/relay state machine off every caller's stack, including
+            // local MCP calls that only ever use Dial::One.
+            Dial::Routed(routed) => Box::pin(routed.call(&call)).await?,
         };
         read(response).await
     }
