@@ -165,6 +165,7 @@ async fn register(
     hmesh_runtime::test_recipe::validate_files(&recipe, &config.project.root)
         .map_err(|e| MeshError::input(e.to_string()))?;
     s.store.register_test_recipe(&recipe)?;
+    s.agent_network.changed.notify_one();
     s.store.audit(
         Some(s.instance.card.node_id),
         "test_recipe.register",

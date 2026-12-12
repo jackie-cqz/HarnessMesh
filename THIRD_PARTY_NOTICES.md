@@ -11,6 +11,9 @@ The desktop panel bundles the product marks in `web/panel/agent-icons/` so they 
 | DeepSeek Harness | [Web UI favicon](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/web/public/favicon.svg) |
 | Codex | The light and dark Codex icons bundled with the [OpenAI desktop app](https://help.openai.com/en/articles/20001276-moving-to-the-new-chatgpt-desktop-app) |
 | Claude Code | The icon from [Anthropic’s Claude Code extension](https://marketplace.visualstudio.com/items?itemName=Anthropic.claude-code) |
+| Hermes Agent | [Nous Research’s documentation site icon](https://github.com/NousResearch/hermes-agent/blob/main/website/static/img/apple-touch-icon.png) |
+| Kimi Code CLI | [Moonshot AI’s Kimi Code extension icon](https://github.com/MoonshotAI/kimi-agent-sdk/blob/main/node/vscode_extension/resources/kimi-icon-storefront.png) |
+| MiniMax Code | [MiniMax Code website favicon](https://code.minimax.io/assets/logo/favicon_v2.png?v=7) |
 
 ## DeepSeek-Reasonix provider presets
 

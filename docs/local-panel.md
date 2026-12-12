@@ -36,6 +36,10 @@ cargo +stable build --locked -p hmesh-cli
 
 模型验证会调用模型。接入检查、配置预览和 ACP 握手均为本机检查。选择某个 Agent 时只检查它。全量扫描用 `hmesh agent scan`，手动绑定用 `hmesh agent bind-profile`。 [CLI 接入状态](mcp.md#查看本机接入状态)
 
+## 电脑显示名
+
+新节点默认在本机面板显示「用户名@设备名」，例如 `apple@MacBook Air`。初始化时设置的 `--name` 优先。已有节点可用 `hmesh --data-dir NODE node rename "apple@MacBook Air"` 更新本机显示名，刷新面板即可看到。配对协议继续使用初始化时的简短节点名，证书和节点 ID 保持原样。
+
 ## 安装 ACP 适配器
 
 ![在「接入 Agent」选择产品，查看本机检测或安装状态](images/agent-onboarding.png)

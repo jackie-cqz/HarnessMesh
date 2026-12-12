@@ -39,6 +39,8 @@ const FEATURES: &[&str] = &[
     TASK_REPLACEMENT,
     AGENT_PROJECT_ACCESS,
     NATIVE_AGENT_DIRECTORY,
+    hmesh_core::executor_capability::FEATURE,
+    hmesh_core::agent_network::FEATURE,
 ];
 
 #[derive(Deserialize, Serialize)]
@@ -190,6 +192,13 @@ pub(crate) fn for_task(task: &TaskSubmit) -> Vec<&'static str> {
     }
     if task.replaces_request_id.is_some() {
         features.push(TASK_REPLACEMENT);
+    }
+    if task.network.is_some() {
+        features.extend([
+            hmesh_core::executor_capability::FEATURE,
+            EXECUTION_LEDGER,
+            RECEIPT_LEDGER,
+        ]);
     }
     features
 }

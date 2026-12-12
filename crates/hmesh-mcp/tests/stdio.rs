@@ -84,7 +84,13 @@ async fn server_starts_before_the_daemon_and_stdout_carries_only_json_rpc() {
     let records = records(&result);
     assert_eq!(records.len(), 4);
     assert_eq!(records[0]["error"]["code"], -32700);
-    assert_eq!(records[2]["result"]["tools"].as_array().unwrap().len(), 15);
+    let tools = records[2]["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "mesh_find_candidates")
+    );
+    assert!(tools.iter().any(|tool| tool["name"] == "mesh_list_agents"));
     let listed = &records[3]["result"];
     assert_eq!(listed["isError"], true);
     assert_eq!(
@@ -107,6 +113,38 @@ async fn session_mode_refuses_to_start_without_an_open_session() {
     let result = run(&dir, &["--session", &session], handshake().as_bytes()).await;
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
+}
+#[tokio::test]
+async fn managed_send_reports_an_unavailable_daemon_without_closing_stdio() {
+    // Exercise the actual tool dispatcher on the executable's main stack.
+    // In particular, Windows debug builds must fit without a larger test thread.
+    let (_root, dir) = fixture(false);
+    let session = Uuid::new_v4().to_string();
+    let credential = format!("managed-session:{session}:{}", "0".repeat(64));
+    let input = format!(
+        "{}{}\n{}\n",
+        handshake(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"mesh_send","arguments":{"agent":"other/fixture","message":"test"}
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"ping"})
+    );
+    let output = run_with_env(
+        &dir,
+        &["--session", &session],
+        input.as_bytes(),
+        &[(hmesh_core::progress::MANAGED_MCP_ENV, &credential)],
+    )
+    .await;
+    assert!(output.status.success(), "MCP exited with {}", output.status);
+    let frames = records(&output);
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames[1]["result"]["structuredContent"]["error"]["code"],
+        "PEER_UNREACHABLE"
+    );
+    assert_eq!(frames[2]["id"], 3);
+    assert_eq!(frames[2]["result"], json!({}));
 }
 #[tokio::test]
 async fn a_managed_native_entrypoint_never_falls_back_to_owner() {

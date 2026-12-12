@@ -2,6 +2,7 @@
 pub mod acp_conn;
 pub mod agent_install;
 pub mod agent_inventory;
+pub mod executor_capability;
 mod prepare;
 pub use prepare::{RedactedStream, inspect_references, redact_text};
 pub use prepare::{agent_command, agent_launch, apply_env, run_secrets};

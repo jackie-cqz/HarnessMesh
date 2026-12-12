@@ -10,6 +10,29 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[test]
+fn renaming_a_node_keeps_its_pairing_card_and_identity() {
+    let home = Home::new();
+    let read = |args: &[&str]| -> Value {
+        let output = home.hmesh(args, None);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let original = read(&["--json", "init", "--name", "my-mac"]);
+    let rename = read(&["--json", "node", "rename", "apple@MacBook Air"]);
+    assert_eq!(rename["node_id"], original["node_id"]);
+    let local = read(&["--json", "node", "show"]);
+    assert_eq!(local["display_name"], "apple@MacBook Air");
+    assert_eq!(local["fingerprint"], original["fingerprint"]);
+    let card = read(&["--json", "pair", "show"]);
+    assert_eq!(card["display_name"], "my-mac");
+    assert_eq!(card["fingerprint"], original["fingerprint"]);
+}
+
 /// A home directory with Codex's folder and a fake `claude` that records
 /// what it is asked and knows whether HarnessMesh was added.
 struct Home {

@@ -160,6 +160,11 @@ pub(super) fn validate_replacement_in(
         return Err(invalid());
     }
     let prior = original.request;
+    if prior.network.is_some() {
+        return Err(MeshError::input(
+            "a capability-selected task requires fresh discovery and a new unlinked request",
+        ));
+    }
     if prior.input_patch.is_some() && task.input_patch.is_none()
         || prior.git_version.is_some() && task.git_version.is_none()
         || prior.test_recipe.is_some() && task.test_recipe.is_none()

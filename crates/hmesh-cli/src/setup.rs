@@ -243,7 +243,8 @@ pub async fn run(dir: &Path, options: Options, json_output: bool) -> Result<Valu
             );
         }
     } else {
-        Instance::init(dir, target)?;
+        let label = options.name.is_none().then(default_display_name);
+        Instance::init_named(dir, target, label.as_deref())?;
         report.step(
             true,
             format!("Created node {} ({})", dir.display(), describe(mode)),
@@ -729,6 +730,61 @@ fn host_name() -> Option<String> {
         .next()?
         .to_owned();
     (output.status.success() && !name.is_empty()).then_some(name)
+}
+
+pub(crate) fn default_display_name() -> String {
+    let user = ["USER", "USERNAME", "LOGNAME"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|name| !name.trim().is_empty());
+    #[cfg(target_os = "macos")]
+    let computer = Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+    #[cfg(target_os = "windows")]
+    let computer = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let computer: Option<String> = None;
+    let computer = computer.or_else(host_name);
+    display_name(
+        user.as_deref().unwrap_or_default(),
+        computer.as_deref().unwrap_or_default(),
+    )
+}
+
+fn display_name(user: &str, computer: &str) -> String {
+    let user = user.trim();
+    let computer = computer.trim();
+    // macOS often includes the account name in its default ComputerName.
+    let device = computer
+        .strip_prefix(user)
+        .and_then(|rest| {
+            rest.strip_prefix("的")
+                .or_else(|| rest.strip_prefix("’s "))
+                .or_else(|| rest.strip_prefix("'s "))
+        })
+        .unwrap_or(computer);
+    let user: String = user.chars().filter(|c| !c.is_control()).take(48).collect();
+    let device: String = device
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(79)
+        .collect();
+    let device = device.trim();
+    let device = if device.is_empty() {
+        "Computer"
+    } else {
+        device
+    };
+    let user = user.trim();
+    if user.is_empty() {
+        device.to_owned()
+    } else {
+        format!("{user}@{device}")
+    }
 }
 
 /// What the owner may need to allow for a direct network.
@@ -1304,5 +1360,16 @@ mod tests {
     fn host_names_become_node_names() {
         assert_eq!(node_name("Sam's MacBook Pro"), "sam-s-macbook-pro");
         assert_eq!(node_name("..."), "my-computer");
+    }
+
+    #[test]
+    fn default_labels_combine_the_account_and_device() {
+        assert_eq!(
+            display_name("apple", "apple的MacBook Air\n"),
+            "apple@MacBook Air"
+        );
+        assert_eq!(display_name("Sam", "Sam’s MacBook Pro"), "Sam@MacBook Pro");
+        assert_eq!(display_name("lee", "LAB-PC"), "lee@LAB-PC");
+        assert_eq!(display_name("", "studio"), "studio");
     }
 }

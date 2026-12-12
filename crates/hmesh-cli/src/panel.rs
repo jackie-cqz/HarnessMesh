@@ -93,7 +93,7 @@ pub async fn run(
     let instance = if start_daemon && !dir.join("identity.json").exists() {
         let mut config = NodeConfig::default();
         config.node.listen_port = 0;
-        Instance::init(dir, config)?
+        Instance::init_named(dir, config, Some(&crate::setup::default_display_name()))?
     } else {
         Instance::load(dir)?
     };
@@ -942,7 +942,7 @@ fn resources(value: Result<Value, MeshError>) -> Value {
     }).collect())))
 }
 async fn overview(State(s): State<Panel>) -> Json<Value> {
-    let (node, peers, pairs, agents, retired, tasks, services, connections, tunnels, queue) = tokio::join!(
+    let (mut node, peers, pairs, agents, retired, tasks, services, connections, tunnels, queue) = tokio::join!(
         s.client.get::<Value>("/local/status"),
         s.client.get::<Value>("/local/peers"),
         s.client.get::<Value>("/local/pairs"),
@@ -954,6 +954,12 @@ async fn overview(State(s): State<Panel>) -> Json<Value> {
         s.client.get::<Value>("/local/tunnels"),
         s.client.get::<Value>("/local/queue"),
     );
+    if let Ok(status) = &mut node
+        && let Some(card) = status.get_mut("node").and_then(Value::as_object_mut)
+        && let Some(label) = hmesh_security::local_display_name(&s.data_dir)
+    {
+        card.insert("display_name".into(), Value::String(label));
+    }
     Json(
         json!({"observed_at":now(),"node":result(node),"peers":result(peers),"pairs":result(pairs.map(recent_pairs)),"agents":result(agents),
         "retired":result(retired),"tasks":result(tasks),"services":resources(services),"connections":resources(connections),"tunnels":resources(tunnels),"queue":result(queue)}),
@@ -1780,6 +1786,9 @@ async fn agent_icon(Path(name): Path<String>) -> Response {
         "codex.png" => artwork!("codex.png"),
         "codex-dark.png" => artwork!("codex-dark.png"),
         "claude-code.png" => artwork!("claude-code.png"),
+        "hermes.png" => artwork!("hermes.png"),
+        "kimi.png" => artwork!("kimi.png"),
+        "minimax.png" => artwork!("minimax.png"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let mime = if name.ends_with(".svg") {

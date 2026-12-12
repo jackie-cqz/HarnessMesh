@@ -23,6 +23,8 @@ pub struct Report {
     pub exportable_artifacts: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_recipe: Option<hmesh_core::test_recipe::RecipeCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<hmesh_core::executor_capability::ToolchainEvidence>,
     pub checks: Vec<Check>,
     pub observed_at: i64,
 }
@@ -178,13 +180,13 @@ fn inspect_with(
             input_patches::permits(s, actor, &binding),
         ));
     }
-    let test_recipe = match test_recipes::resolve(s, actor, task) {
+    let registered_recipe = match test_recipes::resolve(s, actor, task) {
         Ok(Some(recipe)) => {
             checks.push(check(
                 "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
                 hmesh_runtime::test_recipe::validate_files(&recipe, &config.project.root).is_ok(),
             ));
-            Some(recipe.card)
+            Some(recipe)
         }
         Ok(None) => None,
         Err(error) => {
@@ -207,6 +209,34 @@ fn inspect_with(
                 .map(|(code, passed)| check(code, passed)),
         );
     }
+    let toolchain = if task.network.is_some() {
+        let project_matches =
+            hmesh_runtime::executor_capability::check_project(task, &config).is_ok();
+        checks.push(check("NETWORK_PROJECT_OR_OS_CHANGED", project_matches));
+        checks.push(check(
+            "EVIDENCE_NOT_AUTHORIZED",
+            executor_capability::may_deliver_evidence(s, actor, task, &config),
+        ));
+        if checks.iter().all(|check| check.passed) {
+            match registered_recipe.as_ref().map(|recipe| {
+                hmesh_runtime::executor_capability::observe_task(task, &config, recipe)
+            }) {
+                Some(Ok(observation)) => observation.map(|observed| observed.evidence),
+                Some(Err(error)) if error.code == ErrorCode::TaskConflict => {
+                    checks.push(check("TOOLCHAIN_FINGERPRINT_CHANGED", false));
+                    None
+                }
+                _ => {
+                    checks.push(check("TOOLCHAIN_UNAVAILABLE", false));
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(Report {
         ready: checks.iter().all(|c| c.passed),
         agent_id: agent.agent_id,
@@ -222,7 +252,8 @@ fn inspect_with(
                 .map(str::to_owned)
                 .collect()
         }),
-        test_recipe,
+        test_recipe: registered_recipe.map(|recipe| recipe.card),
+        toolchain,
         checks,
         observed_at: now(),
     })
@@ -254,6 +285,7 @@ fn blocked(task: &TaskSubmit, check: Check) -> Report {
         git_version: None,
         exportable_artifacts: None,
         test_recipe: None,
+        toolchain: None,
         checks: vec![check],
         observed_at: now(),
     }
@@ -267,6 +299,16 @@ async fn outgoing(
 ) -> ApiResult<Report> {
     let proof = native_delegation::source(&s, &headers, &c, body.peer_id)?;
     body.task.validate()?;
+    if body
+        .task
+        .network
+        .as_ref()
+        .is_some_and(|network| network.selection.node_id != body.peer_id)
+    {
+        return Err(
+            MeshError::input("preflight target differs from the capability selection").into(),
+        );
+    }
     let mut envelope = Envelope::new(s.instance.card.node_id, "task.preflight", body.task.clone());
     envelope.request_id = body.request_id;
     envelope.origin_authorization = proof;
@@ -288,6 +330,9 @@ async fn outgoing(
                 body.task.target_agent_id,
                 &body.task.project_id,
             )?;
+        }
+        if let Some(network) = &body.task.network {
+            agent_network::verify_selection(&s, &network.selection, s.card().node_id, proof)?;
         }
         return inspect_with(
             &s,
@@ -370,6 +415,15 @@ async fn incoming(
         native_delegation::require_legacy_allowed(&s, actor, envelope.payload.target_agent_id)?;
     }
     envelope.validate(actor.node_id, "task.preflight")?;
+    capabilities::check_ledger(&s, envelope.expected_ledger)?;
+    if let Some(network) = &envelope.payload.network {
+        agent_network::verify_selection(
+            &s,
+            &network.selection,
+            actor.node_id,
+            envelope.origin_authorization,
+        )?;
+    }
     inspect_with(&s, actor, &envelope.payload, query).map(Json)
 }
 async fn owner_existing(
@@ -611,6 +665,203 @@ mod tests {
                     .iter()
                     .any(|c| c.code == "TOOLS_MISMATCH" && !c.passed)
         );
+    }
+
+    #[tokio::test]
+    async fn selected_project_and_toolchain_are_rechecked_before_launch() {
+        use hmesh_core::{
+            executor_capability::NetworkTaskContract,
+            task_approval::ApprovalStop,
+            test_recipe::{EVIDENCE_PATH, TestRecipe},
+        };
+
+        let (root, state, mut task) = fixture();
+        let project = root.path().join("network-project");
+        std::fs::create_dir(&project).unwrap();
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join(if cfg!(windows) { "git.exe" } else { "git" }))
+            .find(|path| path.is_file())
+            .unwrap();
+        let git_output = |args: &[&str]| {
+            let output = std::process::Command::new(&git)
+                .arg("-C")
+                .arg(&project)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git_output(&["init", "-b", "main"]);
+        git_output(&["commit", "--allow-empty", "-m", "network fixture"]);
+        let commit = git_output(&["rev-parse", "HEAD"]);
+
+        let node = state.card().node_id;
+        let owner = Actor {
+            node_id: node,
+            owner: true,
+        };
+        let (mut card, mut config) = state.store.agent(task.target_agent_id).unwrap();
+        card.agent_id = Uuid::new_v4();
+        card.name = "network-test".into();
+        card.project_ids = vec!["network-test".into()];
+        config.agent.name = card.name.clone();
+        config.agent.project_id = "network-test".into();
+        config.project.root = project;
+        config.project.git_executable = Some(git.clone());
+        config.project.logical_ref = Some("example-app".into());
+        config.project.artifact_paths = vec![EVIDENCE_PATH.into()];
+        state.store.register_agent(&card, &config).unwrap();
+        task.target_agent_id = card.agent_id;
+        task.project_id = config.agent.project_id.clone();
+        let checker = root.path().join("reviewed-checker.txt");
+        let checker_bytes = b"fixed fixture checker; never launch";
+        std::fs::write(&checker, checker_bytes).unwrap();
+        let mut recipe: TestRecipe = serde_json::from_value(json!({
+            "card":{
+                "reference":{"recipe_id":"fixture-tests","revision":1},
+                "agent_id":card.agent_id,"project_id":task.project_id,
+                "checker_sha256":hmesh_security::sha256_hex(checker_bytes)
+            },
+            "runner":git,"checker":checker,
+        }))
+        .unwrap();
+        state.store.register_test_recipe(&recipe).unwrap();
+        task.expected_artifacts = Some(vec![EVIDENCE_PATH.into()]);
+        task.requires_approval = true;
+        task.git_version = Some(GitVersionRequirement::Pinned {
+            commit: commit.clone(),
+        });
+        task.test_recipe = Some(recipe.card.reference.clone());
+        // This fixture tests live checks after selection authentication. Directory
+        // tests independently enforce the selection HMAC and its audience.
+        let mut network: NetworkTaskContract = serde_json::from_value(json!({
+            "selection":{
+                "node_id":node,"agent_id":card.agent_id,"project_id":task.project_id,
+                "sender_node_id":node,"origin":null,
+                "publication":{"epoch":Uuid::new_v4(),"revision":1},
+                "expires_at":now() + 300,"seal":"","toolchain_sha256":"a".repeat(64),
+                "query":{"operation":"test","project_ref":"example-app","requirements":{
+                    "git_commit":commit,"recipe":{"key":"fixture-tests","revision":1},
+                    "artifact_kind":"test-evidence","toolchain":{"key":"windows-sdk","version":"10.0.26100"}
+                }}
+            }
+        })).unwrap();
+        task.network = Some(network.clone());
+        let blocked = inspect_task(&state, owner, &task).unwrap();
+        assert!(!blocked.ready);
+        assert!(
+            blocked
+                .checks
+                .iter()
+                .any(|check| check.code == "TOOLCHAIN_UNAVAILABLE" && !check.passed)
+        );
+        assert!(executor_capability::enforce_task(&state, owner, &task).is_err());
+
+        network.selection.query.requirements.toolchain = None;
+        network.selection.toolchain_sha256 = None;
+        task.network = Some(network);
+        config.project.logical_ref = Some("renamed".into());
+        state.store.replace_agent(&card, &config).unwrap();
+        assert!(executor_capability::enforce_task(&state, owner, &task).is_err());
+        assert!(!inspect_task(&state, owner, &task).unwrap().ready);
+        config.project.logical_ref = Some("example-app".into());
+        state.store.replace_agent(&card, &config).unwrap();
+        assert!(inspect_task(&state, owner, &task).unwrap().ready);
+        let admit = |task: TaskSubmit| {
+            state
+                .store
+                .admit(node, &Envelope::new(node, "task.submit", task), true, 5)
+                .unwrap()
+        };
+        let queued = admit(task.clone());
+        task.task_id = Uuid::new_v4();
+        let pending = admit(task.clone());
+        let binding = hmesh_runtime::task_approval::current_binding(
+            &state.store,
+            &state.instance.dir,
+            &queued,
+            &config,
+        )
+        .unwrap();
+        state
+            .store
+            .approve_pending_with_binding(queued.task_id, 600, &binding)
+            .unwrap();
+
+        recipe.card.reference.revision = 2;
+        state.store.register_test_recipe(&recipe).unwrap();
+        assert!(executor_capability::enforce_task(&state, owner, &task).is_err());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", state.instance.owner_token())
+                .parse()
+                .unwrap(),
+        );
+        let connection = ConnectionIdentity {
+            address: "127.0.0.1:1234".parse().unwrap(),
+            fingerprint: Some(state.card().fingerprint.clone()),
+        };
+        assert_eq!(
+            approve_task(
+                State(state.clone()),
+                Extension(connection),
+                headers,
+                Path(pending.task_id)
+            )
+            .await
+            .unwrap_err()
+            .0
+            .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(
+            state
+                .store
+                .task(pending.task_id)
+                .unwrap()
+                .last_attempt_id
+                .is_none()
+        );
+
+        let (shutdown, receiver) = watch::channel(false);
+        let executor = tokio::spawn(hmesh_runtime::run_queue(
+            state.store.clone(),
+            state.instance.dir.clone(),
+            state.instance.config.runtime.clone(),
+            Arc::new(|_| Ok(())),
+            None,
+            receiver,
+        ));
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let state = state.store.task(queued.task_id).unwrap();
+                if state.status.is_terminal() {
+                    break state;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.send(true).unwrap();
+        executor.await.unwrap();
+        assert_eq!(stopped.status, TaskStatus::Failed);
+        assert_eq!(
+            state.store.approval_stop(&stopped).unwrap().unwrap().reason,
+            ApprovalStop::ExecutionConfigurationChanged
+        );
+        assert!(state.store.workspace(stopped.task_id).unwrap().is_none());
     }
 
     #[tokio::test]

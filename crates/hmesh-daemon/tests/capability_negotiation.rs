@@ -129,6 +129,7 @@ async fn older_peers_keep_basic_workflows_without_receiving_new_operations() {
     );
     a_store.trust_peer(&b.card).unwrap();
     b_store.trust_peer(&a.card).unwrap();
+    a_store.set_native_discovery(b.card.node_id, true).unwrap();
     let old = Arc::new(OlderPeer {
         node: b.card.node_id,
         advertisement: Mutex::new(None),
@@ -150,6 +151,7 @@ async fn older_peers_keep_basic_workflows_without_receiving_new_operations() {
         .route("/hmesh/v1/tasks/{id}/delivery", get(protected))
         .route("/hmesh/v1/progress", get(protected))
         .route("/hmesh/v1/progress/scoped", get(protected))
+        .route("/hmesh/v1/agent-network/candidates", post(protected))
         .with_state(old.clone());
     let (stop, receiving) = watch::channel(false);
     let tls_a = {
@@ -190,6 +192,22 @@ async fn older_peers_keep_basic_workflows_without_receiving_new_operations() {
     let peer_path = format!("/local/peers/{}/capabilities", b.card.node_id);
     let report: Value = owner.get(&peer_path).await.unwrap();
     assert_eq!(report["status"], "legacy");
+    let lookup: Value = owner
+        .post(
+            "/local/agent-network/candidates",
+            &json!({"operation":"session","project_ref":"demo"}),
+        )
+        .await
+        .unwrap();
+    let legacy = lookup["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["node_id"] == json!(b.card.node_id))
+        .unwrap();
+    assert_eq!(legacy["status"], "unknown");
+    assert_eq!(legacy["candidates"], json!([]));
+    assert_eq!(old.protected_calls.load(Ordering::Relaxed), 0);
     let agent = Uuid::new_v4();
     let ordinary = RemoteTask {
         peer_id: b.card.node_id,

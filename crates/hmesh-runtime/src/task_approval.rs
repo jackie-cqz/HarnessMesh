@@ -85,7 +85,14 @@ pub fn current_binding(
         let recipe = store.active_test_recipe(reference)?;
         let runner = file_fingerprint(&recipe.runner)
             .map_err(|_| failure("could not verify the local test runner"))?;
-        let identity = serde_json::to_vec(&(recipe, runner)).map_err(failure)?;
+        let identity = if task.request.network.is_some() {
+            let toolchain =
+                super::executor_capability::observe_task(&task.request, config, &recipe)?
+                    .map(|observation| observation.evidence);
+            serde_json::to_vec(&(recipe, runner, toolchain)).map_err(failure)?
+        } else {
+            serde_json::to_vec(&(recipe, runner)).map_err(failure)?
+        };
         hmesh_security::sha256_hex(&identity)
     } else {
         adapter_sha256(config)?

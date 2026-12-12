@@ -141,6 +141,19 @@ pub(crate) async fn execute(
             return Ok(());
         }
     };
+    let toolchain = match super::executor_capability::observe_task(&task.request, original, &recipe)
+    {
+        Ok(observation) => observation,
+        Err(error) => {
+            crate::task_approval::approval_stop_or_error(
+                store,
+                task,
+                hmesh_core::task_approval::ApprovalStop::ExecutionConfigurationChanged,
+                error,
+            )?;
+            return Ok(());
+        }
+    };
     let config = workspace::prepare(store, task, original, run).map_err(failure)?;
     let checker_dir = run.join("reviewed-checker");
     fs::create_dir(&checker_dir).map_err(failure)?;
@@ -163,6 +176,13 @@ pub(crate) async fn execute(
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
+    }
+    if let Some(observation) = &toolchain {
+        command
+            .env("HMESH_WINDOWS_SDK_ROOT", &observation.root)
+            .env("HMESH_WINDOWS_SDK_RC", &observation.resource_compiler)
+            .env("HMESH_WINDOWS_SDK_VERSION", &observation.evidence.version)
+            .env("HMESH_WINDOWS_SDK_ARCH", &observation.evidence.target_arch);
     }
     ProcessTree::configure(&mut command);
     let limit = task.request.limits.max_output_bytes.min(MAX_REPORT_BYTES);
@@ -198,6 +218,7 @@ pub(crate) async fn execute(
         tests: None,
         failures: vec![],
         captured_at: now(),
+        toolchain: toolchain.map(|observation| observation.evidence),
     };
     if !crate::wait_for_native_launch(store, task, &mut shutdown, || {
         crate::task_approval::ready_to_spawn(store, data_dir, task, &config, authorize)

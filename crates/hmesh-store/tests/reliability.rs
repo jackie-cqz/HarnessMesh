@@ -984,6 +984,7 @@ fn checker_exit_survives_rolled_back_seal_and_executor_restart() {
         }),
         failures: vec![],
         captured_at: now(),
+        toolchain: None,
     };
     let exit = TestProcessExit {
         exit_code: Some(0),

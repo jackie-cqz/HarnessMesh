@@ -1,5 +1,9 @@
 //! Owner-reviewed test commands and the sealed evidence from an actual attempt.
-use crate::{MeshError, Result, validate_name};
+use crate::{
+    MeshError, Result,
+    executor_capability::{ToolchainEvidence, ToolchainProbe},
+    validate_name,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -44,11 +48,16 @@ pub struct TestRecipe {
     pub runner_args: Vec<String>,
     #[serde(default)]
     pub checker_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain_probe: Option<ToolchainProbe>,
 }
 
 impl TestRecipe {
     pub fn validate(&self) -> Result<()> {
         self.card.reference.validate()?;
+        if let Some(probe) = &self.toolchain_probe {
+            probe.validate()?;
+        }
         validate_name(&self.card.project_id)?;
         if self.card.agent_id.is_nil()
             || !self.runner.is_absolute()
@@ -121,6 +130,8 @@ pub struct TestEvidence {
     pub tests: Option<TestCounts>,
     pub failures: Vec<String>,
     pub captured_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<ToolchainEvidence>,
 }
 
 pub const DELIVERY_OBSERVATION: &str = "test-delivery-observation-v1";

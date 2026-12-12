@@ -32,6 +32,34 @@ pub struct Instance {
     key_der: Vec<u8>,
     token: String,
 }
+
+pub const NODE_DISPLAY_NAME_FILE: &str = "display-name";
+
+fn validate_display_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.chars().count() > 128
+        || name.chars().any(char::is_control)
+    {
+        bail!("use a display name of 1 to 128 printable characters without outer spaces");
+    }
+    Ok(())
+}
+
+/// An owner-facing label. The signed v1 card keeps its compatible ASCII name.
+pub fn local_display_name(dir: &Path) -> Option<String> {
+    use std::io::Read;
+    let path = dir.join(NODE_DISPLAY_NAME_FILE);
+    reject_link(&path).ok()?;
+    let mut name = String::new();
+    File::open(path)
+        .ok()?
+        .take(513)
+        .read_to_string(&mut name)
+        .ok()?;
+    validate_display_name(&name).ok()?;
+    Some(name)
+}
 /// Bounded, streaming file integrity check; never returns file contents.
 pub fn file_sha256(path: &Path, maximum: u64) -> Result<String> {
     use std::io::Read;
@@ -60,7 +88,14 @@ struct IdentityMetadata {
 
 impl Instance {
     pub fn init(dir: &Path, config: NodeConfig) -> Result<Self> {
+        Self::init_named(dir, config, None)
+    }
+
+    pub fn init_named(dir: &Path, config: NodeConfig, label: Option<&str>) -> Result<Self> {
         config.validate()?;
+        if let Some(label) = label {
+            validate_display_name(label)?;
+        }
         fs::create_dir_all(dir).context("create instance directory")?;
         reject_link(dir)?;
         if !dir.join("identity.json").exists()
@@ -136,12 +171,20 @@ impl Instance {
             &dir.join("policy.toml"),
             toml::to_string_pretty(&Policy::default())?.as_bytes(),
         )?;
+        if let Some(label) = label {
+            write_private_new(&dir.join(NODE_DISPLAY_NAME_FILE), label.as_bytes())?;
+        }
         // Commit marker is last. A crash before this point is reported, never re-keyed.
         write_private_new(
             &dir.join("identity.json"),
             &serde_json::to_vec_pretty(&IdentityMetadata { node_id })?,
         )?;
         Self::load(&dir)
+    }
+
+    pub fn set_display_name(&self, name: &str) -> Result<()> {
+        validate_display_name(name)?;
+        atomic_write(&self.dir.join(NODE_DISPLAY_NAME_FILE), name.as_bytes())
     }
     pub fn load(dir: &Path) -> Result<Self> {
         reject_link(dir)?;

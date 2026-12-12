@@ -9,6 +9,7 @@
 //! Started without `--session` (added by hand to any MCP client), the tools
 //! act for this node's owner: sessions they open count as the owner's own, so
 //! their permission requests wait for an answer in the HarnessMesh panel.
+mod agent_network;
 mod tasks;
 
 use hmesh_core::progress::{
@@ -173,6 +174,7 @@ pub struct ReportProgress {
 #[derive(Debug)]
 pub enum ToolCall {
     Agents(ListAgents),
+    FindCandidates(hmesh_core::agent_network::CandidateQuery),
     Sessions(SessionDirectoryQuery),
     Send(SendMessage),
     Wait(WaitSession),
@@ -183,6 +185,7 @@ pub enum ToolCall {
     TestRecipes(Option<Uuid>),
     PreflightTask(hmesh_daemon::RemoteTask),
     SubmitTask(hmesh_daemon::RemoteTask),
+    RecoverTask(Uuid),
     RecentRequests(RecentRequestsQuery),
     GetRequest(RequestRef),
     GetArtifacts(ReadArtifacts),
@@ -206,6 +209,11 @@ pub fn parse_call(name: &str, args: Value) -> Result<ToolCall> {
                 return Err(MeshError::input("invalid node filter"));
             }
             ToolCall::Agents(args)
+        }
+        "mesh_find_candidates" => {
+            let query: hmesh_core::agent_network::CandidateQuery = decode(args)?;
+            query.validate()?;
+            ToolCall::FindCandidates(query)
         }
         "mesh_list_sessions" => {
             let query: SessionDirectoryQuery = decode(args)?;
@@ -304,6 +312,18 @@ pub fn parse_call(name: &str, args: Value) -> Result<ToolCall> {
         "mesh_submit_task" => {
             ToolCall::SubmitTask(decode::<tasks::TaskDraft>(args)?.into_request()?)
         }
+        "mesh_recover_task" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct RecoverTask {
+                request_id: Uuid,
+            }
+            let request: RecoverTask = decode(args)?;
+            if request.request_id.is_nil() {
+                return Err(MeshError::input("request_id must be a non-nil UUID"));
+            }
+            ToolCall::RecoverTask(request.request_id)
+        }
         "mesh_list_requests" => {
             let query: RecentRequestsQuery = decode(args)?;
             query.checked_cursor()?;
@@ -383,6 +403,14 @@ pub fn tools() -> Value {
             "Discover available agents on this and paired computers. Use a ready entry from agents with mesh_send. Discovery does not send work or create a result.",
             json!({"node":{"type":"string","maxLength":MAX_REFERENCE_BYTES,"description":"Only list this node (name or node ID)."}}),
             vec![],
+            true,
+            true,
+        ),
+        (
+            "mesh_find_candidates",
+            "Find currently eligible Agents by logical project and authorized capability requirements. Test queries require a pinned commit, recipe revision and test-evidence. Session queries can filter by OS. This lookup never submits work. Confirm one target and keep its original request ID after sending.",
+            agent_network::query_properties(),
+            vec!["operation", "project_ref"],
             true,
             true,
         ),
@@ -486,6 +514,14 @@ pub fn tools() -> Value {
             true,
         ),
         (
+            "mesh_recover_task",
+            "Explicitly recover a reserved task on its original executor. Query mesh_get_request first. Recovery may resend the same task only when the same executor ledger confirms it is missing. It cannot switch executors.",
+            json!({"request_id":uuid}),
+            vec!["request_id"],
+            false,
+            true,
+        ),
+        (
             "mesh_list_requests",
             "Find recent requests this node reserved, including when the first response was lost. Returns local metadata and the last confirmed status if known. Use the original ID and kind with mesh_get_request for a current receipt. This list never sends work.",
             json!({"kind":{"type":"string","enum":["task","session"]},"node_id":uuid,"since":{"type":"integer","minimum":0,"description":"Earliest request time in Unix seconds."},"cursor":{"type":"string","maxLength":72,"description":"Use next_cursor from the previous page."},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}),
@@ -524,6 +560,9 @@ pub trait Backend {
     fn call(&mut self, call: ToolCall) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>>;
     fn supports_owner_tasks(&self) -> bool {
         true
+    }
+    fn native_profile(&self) -> bool {
+        false
     }
 }
 
@@ -803,9 +842,11 @@ impl OwnerBackend {
             && matches!(
                 &call,
                 ToolCall::Sessions(_)
+                    | ToolCall::FindCandidates(_)
                     | ToolCall::TestRecipes(_)
                     | ToolCall::PreflightTask(_)
                     | ToolCall::SubmitTask(_)
+                    | ToolCall::RecoverTask(_)
                     | ToolCall::RecentRequests(_)
                     | ToolCall::GetRequest(_)
                     | ToolCall::GetArtifacts(_)
@@ -817,8 +858,14 @@ impl OwnerBackend {
                 "task tools require a native owner MCP connection",
             ));
         }
+        if self.profile.is_some() {
+            agent_network::require_profile_task_scope(&call)?;
+        }
         let client = self.connect().await?;
         match call {
+            ToolCall::FindCandidates(query) => {
+                client.post("/local/agent-network/candidates", &query).await
+            }
             ToolCall::Sessions(query) => client.post("/local/session-directory", &query).await,
             ToolCall::TestRecipes(node) => {
                 let path = node.map_or_else(
@@ -851,9 +898,13 @@ impl OwnerBackend {
                     }
                 }
                 let task: TaskRecord = client.post("/local/tasks/submit", &request).await?;
-                Ok(
-                    json!({"request_id":request.request_id,"task_id":task.task_id,"node_id":task.target_node_id,"agent_id":task.agent_id,"project":task.project_id,"observation":"confirmed","status":task.status,"attempt_id":task.last_attempt_id,"replaces_request_id":task.request.replaces_request_id}),
-                )
+                Ok(confirmed_task(request.request_id, &task))
+            }
+            ToolCall::RecoverTask(request_id) => {
+                let task: TaskRecord = client
+                    .post(&format!("/local/requests/{request_id}/recover"), &json!({}))
+                    .await?;
+                Ok(confirmed_task(request_id, &task))
             }
             ToolCall::RecentRequests(query) => {
                 client.get(&query.local_path()?).await.map_err(|error| {
@@ -1197,6 +1248,9 @@ impl Backend for OwnerBackend {
     fn supports_owner_tasks(&self) -> bool {
         self.session.is_none()
     }
+    fn native_profile(&self) -> bool {
+        self.profile.is_some()
+    }
 }
 fn session_read_error(error: MeshError) -> MeshError {
     if error.code == ErrorCode::PeerUnreachable {
@@ -1489,6 +1543,12 @@ fn agent_projects<'a>(
 }
 
 fn resolve_agent_project(node: &MeshNode, card: &AgentCard, reference: &str) -> Result<String> {
+    let reference = reference.trim();
+    // A paired Agent card can grant its own project without publishing the
+    // folder in the node-wide shared project list. Use its exact scoped ID.
+    if !node.local && card.project_ids.iter().any(|project| project == reference) {
+        return Ok(reference.to_owned());
+    }
     project_by_name(&node.name, agent_projects(node, card), reference)
 }
 
@@ -1662,8 +1722,10 @@ impl<B: Backend> Protocol<B> {
                             Some(
                                 "mesh_list_sessions"
                                     | "mesh_list_test_recipes"
+                                    | "mesh_find_candidates"
                                     | "mesh_preflight_task"
                                     | "mesh_submit_task"
+                                    | "mesh_recover_task"
                                     | "mesh_list_requests"
                                     | "mesh_get_request"
                                     | "mesh_get_artifacts"
@@ -1671,6 +1733,11 @@ impl<B: Backend> Protocol<B> {
                             )
                         )
                     });
+                }
+                if self.backend.native_profile()
+                    && let Some(entries) = list["tools"].as_array_mut()
+                {
+                    entries.retain(|entry| entry["name"] != "mesh_list_test_recipes");
                 }
                 list
             }
@@ -1711,6 +1778,9 @@ impl<B: Backend> Protocol<B> {
         };
         Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
     }
+}
+fn confirmed_task(request_id: Uuid, task: &TaskRecord) -> Value {
+    json!({"request_id":request_id,"task_id":task.task_id,"node_id":task.target_node_id,"agent_id":task.agent_id,"project":task.project_id,"observation":"confirmed","status":task.status,"attempt_id":task.last_attempt_id,"replaces_request_id":task.request.replaces_request_id})
 }
 fn empty_arguments() -> Value {
     json!({})

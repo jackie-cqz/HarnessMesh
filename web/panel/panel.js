@@ -2,14 +2,16 @@
 // All daemon and peer text is rendered with textContent, including tool payloads.
 const $ = selector => document.querySelector(selector);
 function el(tag, cls, text) { const node=document.createElement(tag); if(cls)node.className=cls; if(text!==undefined)node.textContent=String(text); return node; }
-// Product labels come from the same catalog as the registration dialog. New
-// ACP products without bundled artwork use the terminal glyph.
+// Product labels come from the same catalog as the registration dialog.
 const productArtwork = new Map([
   ['pi', ['pi.svg']],
   ['opencode', ['opencode.svg', 'opencode-dark.svg']],
   ['dsh', ['dsh.svg']],
   ['codex', ['codex.png', 'codex-dark.png']],
   ['claude-code', ['claude-code.png']],
+  ['hermes', ['hermes.png']],
+  ['kimi', ['kimi.png']],
+  ['minimax', ['minimax.png']],
 ]);
 function productName(kind) {
   const product = agentCatalog.find(entry => entry.kind === kind);
@@ -349,9 +351,11 @@ function renderAgentInspector(cards,scope,searching,guided){
     const signature=JSON.stringify([agentName,agentKind,agentNode,agentStatus,agentTone]);
     if(row.dataset.signature!==signature){
       const text=el('span','agent-inspector-labels');
+      const name=el('strong','',agentName);
+      name.title=agentName;
       const status=el('span','guide-card-state',agentStatus);
       status.dataset.tone=agentTone||'';
-      text.append(el('strong','',agentName),status);
+      text.append(name,status);
       if(agentNode)text.append(el('small','',agentNode));
       row.replaceChildren(productIcon(agentKind),text);
       row.dataset.signature=signature;
