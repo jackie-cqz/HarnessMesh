@@ -16,12 +16,12 @@
     }
   ],
   "all_lockfile_targets": true,
-  "cargo_lock_sha256": "d872c7020d8479ec7c02a7d72538332f75764398cd193bcc7c933b67c13b5c72",
+  "cargo_lock_sha256": "a6493b493bc47eec93f50822096e7df7d0bf96d4075abbeee21c4e08969d9ac7",
   "complete": true,
   "findings": [],
   "provider": "https://api.osv.dev/v1/querybatch",
-  "queried_at_unix_seconds": 1796198403,
-  "registry_packages_checked": 252,
+  "queried_at_unix_seconds": 1797066304,
+  "registry_packages_checked": 255,
   "schema_version": 1,
   "stale_accepted": [],
   "status": "passed"
