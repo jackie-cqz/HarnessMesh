@@ -18,7 +18,7 @@ powershell -NoProfile -File .\start-windows.ps1 -DataDir 'C:\absolute\existing\n
 
 默认数据目录是包内 `data`。空的独立目录初始化为 loopback Node；已有目录保留身份、项目、策略和凭据。默认面板端口 38900；Windows 可加 `-Port 38901`，其他平台可直接执行 `./hmesh --data-dir PATH panel --start-daemon --port 38901`。
 
-完整访问链接仅在本机终端显示，不能转发。顶部关闭按钮或 Ctrl+C 正常关闭面板和它启动的 Daemon；已有兼容 Daemon 被复用并保留。启动前检查端口及 owner API 能力，旧 Daemon 需要 owner 显式升级/重启。升级已有实例前备份数据库，schema 7 不能用旧二进制打开。
+完整访问链接仅在本机终端显示，请勿转发。顶部关闭按钮或 Ctrl+C 正常关闭面板和它启动的 Daemon。面板会复用已有的兼容 Daemon，退出时让它继续运行。旧 Daemon 需要在本机显式升级并重启。升级已有实例前请先[备份节点](local-reliability.md#离线备份与恢复)。当前版本使用 schema 35，迁移后请勿用旧版程序写入该数据库。
 
 包不含 Harness、其 Node.js 运行时、模型密钥或 Tailscale。真实任务需要执行端 owner 独立配置这些依赖、Agent 与项目授权。不会复制个人配置、扩大策略或自动调用模型。
 

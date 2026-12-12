@@ -2,25 +2,37 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
-HarnessMesh 让你自己的电脑上的编程 Agent 互相派活。你可以在笔记本的 Pi 里请工作站的 DeepSeek Harness 跑项目测试，再用原请求 ID 找回结果。同一台电脑上的不同 Agent 也能用同样的方式协作。
+<p align="center"><strong>让不同电脑上的编程 Agent 互相派活。</strong></p>
 
-通过 MCP 或 Pi 的 `/mesh` 命令，可以把工作交给已经打开的 Pi 或 DeepSeek Harness 会话。接单端选择共享哪个窗口、允许哪个来源使用。Pi 也可以单独开启经过验证的后台执行。原有的 [ACP](https://agentclientprotocol.com) 受管执行继续可用。
+你在 Mac 上用 Pi 改代码，项目需要的 SDK 却只装在 Windows 工作站上。让 Pi 找到符合条件的电脑，把你选中的改动送过去跑测试。中途笔记本断网了，重连后用原请求号就能查进度、取报告。
 
-Daemon 已运行时，`hmesh panel` 默认打开只读监控。`hmesh panel --admin` 可进入兼容管理界面。下方用于首次设置的 `panel --start-daemon` 也会打开管理界面。[原生会话接单](docs/native-hosts.md) · [集成包](docs/integrations.md) · [交付与恢复](docs/live-delivery.md)
+如果 DeepSeek Harness 已经在另一个窗口里排查过问题，你也可以让 Pi 直接追问那个已共享的会话，省去复制整段对话的麻烦。
 
-![HarnessMesh Agent 接入面板展示 MCP 发起与 ACP 接单的步骤](docs/images/native-profile-onboarding.png)
+HarnessMesh 通过 [MCP](https://modelcontextprotocol.io/) 让现有客户端发现其他 Agent、派活和查收结果。每台电脑自己管理项目、登录和权限。电脑之间可以走局域网或 Tailscale，直连无需中心服务器。
 
-## 能做什么
+[单机试用](#单机试用) · [连接两台电脑](#连接两台电脑) · [使用已打开的会话](#使用已打开的会话) · [支持的 Agent](#支持的-agent) · [开发与验证](#开发与验证)
 
-- **在原生客户端派活。** 查找获准的 Agent 和项目，新开会话，或续接你有权限使用的已有会话。
-- **按电脑授权。** 通过局域网或 Tailscale 配对，由执行电脑决定哪台设备可以派任务和开会话，以及是否需要先审批。
-- **跟进并找回结果。** 查看运行状态、最近一条获准的回复预览、实际用量和原请求回执。遇到断线时用同一个请求 ID 查询。
-- **把指定版本交给另一台电脑测试。** 预检 Git commit，把选定的未提交改动交给隔离工作树，再从原请求取回核验过的工件。
-- **集中接入和解除。** 每个节点的同款受支持 Agent 使用一个主身份，面板分别展示 MCP 发起和 ACP 接单的步骤与状态。
+![运行与进展按电脑和项目列出 Codex、DeepSeek Harness 和 Pi 的任务，显示等待和执行状态](docs/images/native-agent-reports.png)
 
-## 快速开始
+## 先选工作交给谁
 
-macOS arm64 与 Windows x64 可从 [运行包工作流](docs/runtime-packages.md) 下载开发包。从源码构建需要 Rust 1.90 或更新版本。
+| 要做的事 | 交给哪里 | 怎么发起 |
+| --- | --- | --- |
+| 根据刚才的对话追问结论 | 对方验证并共享的 Pi 或 DeepSeek Harness 窗口。远程轮次关闭工具调用 | Pi 的 `/mesh`，或 MCP 工具 `mesh_live_session` |
+| 进入项目读代码、改文件，或继续获准的会话 | 通过 [ACP](https://agentclientprotocol.com/) 接单的 Agent，在执行端允许的目录和工具范围内工作 | `mesh_list_agents`、`mesh_send`、`mesh_wait` |
+| 在指定环境测试一份确定的代码，取回可核验的报告 | 已登记固定测试配方的电脑，在独立 Git 工作树执行 | `mesh_find_candidates`、`mesh_preflight_task`、`mesh_submit_task` |
+
+接收端还可以单独启用[经过验证的 Pi 后台执行](docs/integrations.md#4-验证后台恢复)。已共享的窗口离线时，原请求不会自动转给后台或同名窗口。
+
+## 单机试用
+
+先在一台电脑上用两个不同的 Agent 跑通一次委派。以下用 Codex 发起、Pi 接单。两个客户端都需要在本机安装并登录。**只发起委派的 Agent 接入 MCP 即可。**
+
+### 1. 启动本机节点
+
+**使用开发包。** 在 [Native runtime 构建记录](https://github.com/jackie-cqz/HarnessMesh/actions/workflows/packages.yml?query=branch%3Amain)里选择一次成功的构建，下载 macOS arm64 或 Windows x64 产物。按[运行包说明](docs/runtime-packages.md)解压，运行 `start-mac.command` 或 `start-windows.ps1`。
+
+**从源码构建。** 安装 Rust 1.90 后运行以下命令。
 
 ```sh
 git clone https://github.com/jackie-cqz/HarnessMesh.git
@@ -29,120 +41,108 @@ cargo build --release --locked -p hmesh-cli
 ./target/release/hmesh panel --start-daemon
 ```
 
-Windows 使用 `target\release\hmesh.exe`。打开终端打印的完整本机链接。新节点按回环模式启动，适合先在单机试用。可加 `--data-dir <绝对路径>` 使用独立节点目录。面板监听 127.0.0.1，启动链接带本机 owner 访问权限，请留在本机使用。
+保持终端开启，打开它打印的完整本机链接。首次启动会创建仅本机可访问的节点，打开管理面板。**链接含访问令牌，请勿分享。**
 
-### 接入发起端
+下文用 `hmesh` 指代可执行文件，源码构建后在 macOS / Linux 用 `./target/release/hmesh`，Windows 用 `.\target\release\hmesh.exe`。开发包启动器默认用包内 `data` 目录，手动运行命令时用 `hmesh --data-dir <同一目录的绝对路径> …` 访问原节点。已有节点升级前请先[备份](docs/local-reliability.md#离线备份与恢复)。
 
-1. 打开「Agent 接入 → 接入 Agent」，选择已安装的产品。
-2. 在「委派与授权 → 发起委派」预览并确认 MCP 接入。需要手动配置的产品先创建本机配置档，再在原生客户端添加 HarnessMesh。
-3. 重新载入原生客户端。连上后，把委派范围设为「仅本机」或「允许跨电脑」。新配置档的委派权限默认关闭。
+### 2. 接入两个 Agent
 
-面板按需检查所选产品。`hmesh agent inventory` 查看已有扫描结果，`hmesh agent scan` 主动扫描。只发起委派时接通 MCP 即可。 [MCP 接入与命令](docs/mcp.md)
+1. **Codex 发起。** 在「Agent 接入」选择 Codex，进入「委派与授权 → 发起委派」。预览并确认 MCP 配置，在 Codex 里重新加载。看到已连接后，选择「仅本机」。
+2. **Pi 接单。** 选择 Pi，在「接收委派」添加一个测试目录。按提示安装 `pi-acp`，检查并登记 ACP，完成「验证运行」后开启接单。
+3. **回到 Codex。** 在原来的客户端输入下面这段话。
 
-### 开启接单
+> 请用 HarnessMesh 列出可接单的 Agent。找到本机的 Pi，在刚才授权的测试项目中新建会话，请它只回复 HMESH_OK。若有多个项目，先让我选。发出前保存请求号，最后把请求号和 Pi 的原回复给我。
 
-1. 展开「接收委派」并选择项目目录。可以登记多个本机目录，并设定一个默认会话目录。在 macOS 原生弹窗里按住 **⌘** 可以一次选中多个文件夹。
-2. 如果面板提示缺少 ACP 适配器，先安装，再点「检查 ACP 并登记」。
-3. 点「验证运行」，通过后点「确认开启接单」。配置检查和握手无需调用模型，运行验证和实际派活会使用执行端 Agent 的模型与凭据。
-
-同机 Agent 按发起端的委派范围调用已开启接单的本机 Agent。跨机使用时，在执行电脑为配对设备开启任务与会话授权。使用已有会话需要执行端显式共享相应权限。 [接入流程](docs/local-panel.md#接入本机-agent) · [已有会话共享](docs/mcp.md#共享已有会话)
-
-### 派第一单
-
-在发起端的原生客户端里，让 Agent 使用 HarnessMesh MCP 工具。
-
-1. 用 `mesh_list_agents` 查找目标，从结果里取 Agent 的 `ref` 和可用项目。
-2. 用 `mesh_send` 传入 `agent`、`project` 和 `message`，保存返回的请求 ID。续接已有会话时传入获准的 `node_id` 与 `session_id`。
-3. 用同一个 `request_id` 调用 `mesh_wait`。如果对方启用了审批，在执行电脑的「工作待办」批准。也可以在「运行与进展」打开原请求回执。
-
-有结构化任务、Git 改动或工件交付时，可用 [任务和工件工具](docs/mcp.md#结构化任务与回执)。
-
-## 支持的 Agent
-
-MCP 是发起端接入方式，ACP 是接单时在执行电脑运行的命令。
-
-| Agent | ACP 命令 | MCP 接入 |
-|---|---|---|
-| OpenCode | `opencode`（`opencode acp`） | 面板写入原生配置 |
-| Claude Code | `claude-agent-acp` | 面板写入原生配置 |
-| Codex | `codex-acp` | 面板写入原生配置和完成通知 |
-| Pi | `pi-acp` | 面板写入当前 Pi 配置 |
-| DeepSeek Harness | `dsh`（`dsh --profile acp`） | 面板写入 Web 配置的 MCP patch |
-| Hermes Agent | `hermes`（`hermes acp`） | 在客户端手动配置 stdio MCP |
-| Kimi Code CLI | `kimi`（`kimi acp`） | 在客户端手动配置 stdio MCP |
-| MiniMax Code | `mcode`（`mcode acp`） | 在客户端手动配置 stdio MCP |
-| 其他 ACP Agent | 自行填写命令和参数 | 取决于客户端 |
-
-Pi、Codex 和 Claude Code 使用独立 ACP 适配器，面板可安装推荐版本。DeepSeek Harness 也可在面板安装执行运行时，需要 Node.js 24.9 或更新版本。其余列名产品通过自己的 CLI 提供 ACP。模型在原生客户端配置，受支持的独立执行设置可用 `hmesh agent service` 管理。 [适配器与运行时](docs/local-panel.md#安装-acp-适配器) · [手动 MCP 接入](docs/mcp.md#手动接入)
-
-切换同款产品的客户端配置需要确认并重新授权。解除时，进入 Agent 的「接入检查」，点「解除接入」。HarnessMesh 会撤销凭据和接单权限，清理它管理的 MCP 条目，并回收不再使用的受管 ACP 依赖。手动添加的 MCP 条目从原生客户端移除。遇到单项失败可以重试，已完成的清理会跳过。重新接入同款 Agent 时沿用原身份，重新连接并授权。原回执仍可由本机 owner 核对。
+看到请求号和 `HMESH_OK` 就跑通了。如果还在等审批，去执行端管理面板的「工作待办」处理。配置预览和 ACP 握手不调用模型，运行验证和实际对话会使用客户端的模型额度。[接入、目录与解除步骤](docs/local-panel.md#接入本机-agent)
 
 ## 连接两台电脑
 
-接单的电脑运行 `hmesh setup --full`。在允许的局域网或 VPN 上可加 `--network direct`，通过 Tailnet 可加 `--network tailscale`。只发起委派的电脑可运行 `hmesh setup --mcp-only`，它可以主动配对和派活。
+如果单机试用的管理面板仍在运行，先关闭它。每台电脑选择下面一条命令。需要双向派活时，两端都选 `--full`。`setup` 会启动 Daemon，按提示核对信任的网络、客户端配置和登录自启选项。
+
+| 使用方式 | 命令 |
+| --- | --- |
+| 同一局域网或已有 VPN | `hmesh setup --full --network direct` |
+| 已登录 Tailscale 的电脑 | `hmesh setup --full --network tailscale` |
+| 这台电脑只向外派活 | `hmesh setup --mcp-only` |
 
 ### 配对电脑
 
-1. 打开「电脑与授权 → 配对新电脑」。在支持发现的直连网络可选择附近电脑并输入对方显示的一次性口令，也可以粘贴配对码并核对对方的入站申请。
-2. 在接单电脑上为该设备打开「管理授权」，开启任务与会话访问。授权覆盖已开启接单的 Agent 及其符合条件的项目目录。配对和委派授权分两步完成。
-3. 设置该设备的远端任务审批。选择确认模式后，执行端 owner 在「工作待办」批准。共享已有会话内容、交付输入 patch 和读取受限工件各有自己的授权。
+1. 两端分别运行 `hmesh panel --admin`。若一端只装了 MCP，从这一端发起配对。两台只装了 MCP 的电脑无法互连。
+2. 在「电脑与授权 → 配对新电脑」选择附近电脑，或使用对方生成的配对码。核对设备信息后确认。
+3. 在发起端把 Agent 的委派范围设为「允许跨电脑」。在执行端的「管理授权」为这台设备开放任务与会话，检查接单 Agent 的项目目录和审批方式。
 
-节点之间使用固定对方证书的双向 TLS。无法直连时可经自建中继转发加密流量。保管好配对码和中继码。 [局域网与 Tailscale](docs/quickstart-tailnet.md) · [中继安装](docs/cloud-server.md) · [安全说明](docs/security.md)
+配对确认电脑身份。能否派活、能否读取会话正文、能否取回工件，分别由接收端控制。节点之间使用固定证书的双向 TLS。[局域网与 Tailscale](docs/quickstart-tailnet.md) · [可选自建中继](docs/cloud-server.md) · [安全边界](docs/security.md)
 
-## 在面板跟进工作
+### 把 Mac 上未提交的改动交给 Windows 测试
 
-在默认的只读面板里，「当前任务」同时列出正在执行和等待处理的任务。点击任务名展开摘要，或切到「委派关系」按发起电脑、执行电脑和项目查看原回执。左侧选择 Agent 可以缩小范围，点「全部进展」恢复总览。
+在执行端先登记项目和[固定测试配方](docs/mcp.md#固定测试配方)，授权所需的输入和工件路径。发起端可以按项目、操作系统、SDK 和 Git commit [查找满足条件的执行端](docs/mcp.md#按项目和能力发现-agent)。
 
-![只读进展面板按电脑和项目列出 Codex、DeepSeek Harness 和 Pi 的任务](docs/images/native-agent-reports.png)
+提交前审阅选中的文件和补丁摘要。执行端在独立工作树应用已确认的输入，按本机配方运行。完成后用 `mesh_verify_task` 核对结果，用 `mesh_get_artifacts` 取回已授权的报告。[交接未提交改动](docs/mcp.md#交接未提交的-git-改动) · [三节点验收记录](docs/evidence/agent-network-mac-2026-12-12/README.md)
 
-需要接入、授权或审批时，使用 `hmesh panel --admin` 打开下面的管理页面。
+## 使用已打开的会话
 
-| 页面 | 用途 |
-|---|---|
-| **运行与进展** | 查看会话摘要、最近一条获准回复、实际用量和原请求回执。点击左侧 Agent 查看对应上报。 |
-| **工作待办** | 处理本机待批的配对、任务、会话、工具授权和工件验收。 |
-| **Agent 接入** | 接入本机客户端、开启接单、管理执行目录和上报，也可解除接入。 |
-| **电脑与授权** | 配对电脑、检查连通性、开启或撤回设备授权、共享已有会话。 |
+如果希望对方沿用之前的对话，先按[原生会话接入指南](docs/native-hosts.md)加载插件。执行端验证具体窗口，并把它共享给指定的来源电脑和 Agent 配置档。需要返回正文时，宿主和共享授权都要允许。
 
-受管会话由 ACP 记录进展。原生客户端还可通过 `mesh_report`、结束钩子或受支持的采集插件上报。Codex 默认记录完成状态，可以选择保留最近回复的预览。Token、缓存读写和费用按实际采集展示，缓存命中率需要同口径的输入计数。 [上报、用量与隐私](docs/progress-reports.md)
+在已加载扩展、完成登记且空闲的 Pi 会话里逐行执行。将占位符替换为实际 ID，核对 `find` 列出的第 1 项确实是目标后再发送。最后一行用 `send` 返回的请求号。
 
-## 更多文档
+```text
+/mesh find <目标节点 UUID>
+/mesh send 1 刚才排查的三个失败用例，有什么共同点？
+/mesh get <目标节点 UUID> <请求 UUID>
+```
 
-| 主题 | 指南 |
-|---|---|
-| 单机命令行演练 | [快速开始](docs/quickstart-v0.md) |
-| 请求回执、共享会话、工作树与工件 | [MCP 工具](docs/mcp.md) |
-| 升级、备份与恢复 | [本机可靠性](docs/local-reliability.md) |
-| 任务模板、工作流和预算 | [开发工作流](docs/development-workflows.md) |
-| 受管 HTTP 服务和隧道 | [受管服务](docs/managed-services.md) |
-| 协议与兼容性 | [线上协议](docs/protocol.md) |
-| 测试覆盖与历史双机验证 | [实现状态](docs/implementation-status.md) · [双节点测试流程](docs/local-agent-mesh-acceptance.md) |
+选择凭据有效期为 60 秒。过期后重新 `find`。默认主动查收，Pi 也可以分别授权通知、将结果写回原会话或唤醒原会话。唤醒可能触发额外模型调用。Codex 等 MCP 客户端可用 `mesh_live_session` 的 `find`、`send`、`get` 操作。[回传方式与恢复规则](docs/live-delivery.md)
+
+## 跟进进度与找回结果
+
+Daemon 已运行时，`hmesh panel` 打开只读面板。如果管理面板已占用默认端口，在另一个终端运行 `hmesh panel --port 38901`。
+
+在左侧选择 Agent 可以筛选任务。「当前任务」包含执行中和等待中的工作，「近期结果」列出已结束的工作，「委派关系」显示发起电脑和执行电脑。点击一行展开摘要或原回执。
+
+**遇到断线，先查原请求号。** 换号重发可能导致重复执行。
+
+| 要找的记录 | 从发起端查询 |
+| --- | --- |
+| 共享原生会话 | `/mesh get` 或 `mesh_live_session` 的 `get`，保留原目标节点 |
+| 受管会话或任务 | `mesh_get_request`。等待一轮回复用 `mesh_wait` |
+| 受管请求号丢失 | `mesh_list_requests` 列出本机保留的近期请求 |
+
+回复预览受当前权限限制。Token、缓存读写和费用只展示实际采集值，缺失数据不会算成零。[用量与隐私](docs/progress-reports.md) · [MCP 工具参考](docs/mcp.md)
+
+## 支持的 Agent
+
+`hmesh --json integrations list` 列出内置的 12 份集成清单。`hmesh --json integrations probe pi` 可检查本机 Pi 的可用能力和缺少的条件。每种接单方式都要单独验证。
+
+| 产品 | 受管 ACP 接单 | MCP 发起端接入 | 共享已打开的原生会话 |
+| --- | --- | --- | --- |
+| Pi | `pi-acp` | 预览后写入 | Pi 扩展 |
+| DeepSeek Harness | `dsh --profile acp` | 写入 Web 配置 | DSH Web 插件 |
+| Codex | `codex-acp` | 预览后写入 | — |
+| Claude Code | `claude-agent-acp` | 预览后写入 | — |
+| OpenCode | `opencode acp` | 预览后写入 | — |
+| Hermes Agent | `hermes acp` | 手动导入 | — |
+| Kimi Code CLI | `kimi acp` | 手动导入 | — |
+| MiniMax Code | `mcode acp` | 手动导入 | — |
+| ZCode、TRAE、Qoder、WorkBuddy | — | 手动导入 | — |
+
+「—」表示该集成未提供这一入口。Pi、Codex 和 Claude Code 的 ACP 适配器单独安装。DeepSeek Harness 需要 Node.js 24.9 或更高版本。其他 ACP 客户端可手动指定启动命令。[产品版本与限制](docs/integrations.md) · [安装适配器](docs/local-panel.md#安装-acp-适配器) · [手动接入 MCP](docs/mcp.md#手动接入)
 
 ## 开发与验证
 
+项目处于实验阶段，面板为中文。CI 覆盖 Linux、macOS 和 Windows。原生窗口接单已在一台 Mac 的隔离节点上验证，使用 Pi 1.4.0 和 DSH Web 0.2.2-rc.5。该路径的 Mac 与 Windows 物理双机验收仍待完成。
+
+以下回归使用临时节点和测试替身，不调用付费模型。
+
 ```sh
-cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked -p hmesh-cli -p hmesh-fixture
-npm ci --ignore-scripts
-npx playwright install chromium
-npm run test:guided-onboarding
-npm run test:progress-panel
-node --test scripts/native-hosts.test.mjs
 node scripts/live-sessions-smoke.mjs
 node scripts/live-recovery-smoke.mjs
+npm ci --ignore-scripts
+npx playwright install chromium
 node scripts/monitor-smoke.mjs
 ```
 
-原生会话在一台 Mac 的三个隔离节点中验证，使用 Pi 1.4.0、DSH Web 0.2.2-rc.5 和真实模型。Codex CLI 另用本地脚本模型驱动 MCP。新路径仍待 Mac 与 Windows 双机验证。内置的 12 份集成清单列出各入口的验证要求，只有通过验证并获得授权的入口能接单。
+[完整 CI](.github/workflows/ci.yml) · [协议](docs/protocol.md) · [面板操作](docs/local-panel.md) · [升级和恢复](docs/local-reliability.md) · [开发工作流](docs/development-workflows.md) · [受管 HTTP 服务](docs/managed-services.md)
 
-自动回归使用隔离节点和协议替身，过程无需调用模型。真实客户端验收在同一台 Mac 的两个独立回环节点上跑完八款 Agent 的接入、双向派活、解除和重接。macOS 文件夹弹窗也实测了同窗多选、取消零写入、重开后再次添加。
-
-## 状态
-
-HarnessMesh 处于 0.0.x 实验阶段，CI 覆盖 macOS、Windows 和 Linux。面板目前为中文。Agent 以执行电脑本机用户的权限运行，请配对你自己的电脑，并选择实际要开放的目录。升级已有节点前请按 [维护指南](docs/local-reliability.md) 备份。
-
-## 许可证
-
-[Apache License 2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · [漏洞报告](SECURITY.md)
+[Apache License 2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · [报告安全问题](SECURITY.md)
