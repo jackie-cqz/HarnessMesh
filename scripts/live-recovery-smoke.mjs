@@ -101,7 +101,7 @@ try{
   await until(()=>receipt(a,request_id).delivery==='delivered');
   assert(!other.frames.length);
   const closed=await send('wake_origin');
-  src.proc.stdin.end();
+  src.disconnect();
   await execute(closed);
   assert.equal(mcp(a,b,'get',{request_id:closed.request_id}).status,'completed');
   assert(!other.frames.length);
@@ -117,7 +117,7 @@ try{
   const file=join(dir,interrupted.request_id);
   writeFileSync(file,JSON.stringify({session:digest(target.session),digest:digest(JSON.stringify([executing.source,executing.message]))}));
   writeFileSync(file+'.started',JSON.stringify({turn_id:interrupted.turn_id}));
-  target.proc.stdin.end();
+  target.disconnect();
   await until(()=>receipt(b,interrupted.request_id).status==='checking');
   assert.throws(()=>b.live('reconcile',interrupted.request_id));
   writeFileSync(file+'.end',JSON.stringify({type:'completed',...interrupted,turn_id:randomUUID()}));

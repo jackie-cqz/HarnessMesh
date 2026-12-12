@@ -206,9 +206,17 @@ function fixture(b,session=randomUUID(),version='1.4.0'){
     if(i>=0)return frames.splice(i,1)[0];
     if(proc.exitCode!==null)throw Error('host exited while waiting for '+type);
   },9,'missing host event '+type);
-  const alive=setInterval(()=>{if(proc.exitCode===null)send('state',{busy:false})},5000);
-  proc.on('exit',()=>clearInterval(alive));
-  return {frames,send,next,session,proc};
+  // The bridge can outlive stdin while it records the disconnected session.
+  const alive=setInterval(()=>{
+    if(!proc.killed && proc.stdin.writable)send('state',{busy:false});
+  },5000);
+  const stopHeartbeat=()=>clearInterval(alive);
+  proc.once('exit',stopHeartbeat);
+  function disconnect(){
+    stopHeartbeat();
+    proc.stdin.end();
+  }
+  return {frames,send,next,session,proc,disconnect};
 }
 async function fixtures(a,b,c){
   const f=fixture(b),twin=fixture(b);
@@ -289,7 +297,7 @@ async function fixtures(a,b,c){
   assert.throws(()=>b.live('approve',pending.request_id));
   b.call('peers','access',a.id,'auto');
   const stale=find()[0];
-  f.proc.stdin.end();
+  f.disconnect();
   await until(()=>!find().length);
   const nextWriter=fixture(b,f.session);
   await until(()=>nextWriter.proc.exitCode,6);
@@ -304,7 +312,7 @@ async function fixtures(a,b,c){
   const unknown=payload(find()[0]);
   post(unknown);
   await claim(newHost,unknown.request_id);
-  newHost.proc.stdin.end();
+  newHost.disconnect();
   await until(()=>get(unknown.request_id).status==='checking');
   assert.equal(post(unknown).status,'checking');
   assert.throws(()=>b.live('release',newRef));
