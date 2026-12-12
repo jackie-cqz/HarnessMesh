@@ -91,14 +91,18 @@ HarnessMesh uses mutual TLS with pinned certificates between peers. For two comp
 
 ## Follow work in the panel
 
+The read-only monitor groups active and waiting tasks by computer and project under **当前任务**. Expand a row to read its summary. Open **委派关系** to trace a request from sender to executor and inspect its receipt. Select an agent in the sidebar to filter the list, or **全部进展** to return to the overview.
+
+![Read-only monitor showing Codex, DeepSeek Harness, and Pi tasks grouped by computer and project](docs/images/native-agent-reports.png)
+
+For setup, permissions, and approvals, open the following management pages with `hmesh panel --admin`.
+
 | Page | Use it to |
 |---|---|
 | **运行与进展** | See session summaries, the latest authorized reply preview, measured usage, and original receipts. Select an agent in the sidebar to view its reports. |
 | **工作待办** | Handle local pairing requests, task and session approvals, tool permissions, and artifact acceptance. |
 | **Agent 接入** | Connect local clients, enable reception, manage execution directories and reporting, and disconnect an agent. |
 | **电脑与授权** | Pair computers, check connectivity, grant or revoke access, and share existing sessions. |
-
-![A DeepSeek Harness progress report from an isolated two-node test](docs/images/native-agent-reports.png)
 
 Managed sessions record progress from ACP. Native clients can also report with `mesh_report`, completion hooks, or a supported usage observer. Codex records completion status by default, and its latest reply preview is opt-in. Token totals, cache reads and writes, and costs are shown when the client reports them. Cache hit rates require comparable inputs. [Progress, usage, and privacy](docs/progress-reports.md)
 

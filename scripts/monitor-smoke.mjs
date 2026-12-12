@@ -145,9 +145,16 @@ async function nativeReceipt(origin,executor,monitor,page){
  const receipt=page.locator('#progress-view details').filter({hasText:request_id});
  await receipt.locator('summary').click();
  await receipt.getByText(/退款报告可取/).waitFor();
- assert.ok(await receipt.getByText(request_id,{exact:true}).evaluate(node=>node.clientHeight<=Math.ceil(parseFloat(getComputedStyle(node).lineHeight))),
-  'Request ID should fit on one line at desktop width');
- if(shots)await page.screenshot({path:join(shots,'native-receipt-dark.png'),animations:'disabled'});
+ const routeHeading=receipt.locator('xpath=ancestor::section[1]').locator('h2');
+ assert.deepEqual(await routeHeading.locator('span').allTextContents(),['Windows-PC','MacBook-Air','payments']);
+ await receipt.getByText('暂无数据',{exact:true}).waitFor();
+ assert.equal(await receipt.getByText('未知',{exact:true}).count(),0);
+ for(const width of [820,1280]){
+  await page.setViewportSize({width,height:800});
+  assert.ok(await receipt.getByText(request_id,{exact:true}).evaluate(node=>node.clientHeight<=Math.ceil(parseFloat(getComputedStyle(node).lineHeight))),
+   'Request ID should fit on one line at width '+width);
+  if(shots)await page.screenshot({path:join(shots,width===820?'native-receipt-narrow.png':'native-receipt-dark.png'),animations:'disabled'});
+ }
  executor.mesh.call(['native','live','unshare',...grant]);
  const revoked=await read();
  assert.equal(revoked.delivery,'blocked');assert.ok(!revoked.preview && !revoked.title);
@@ -164,7 +171,7 @@ async function shotsOf(page,prefix){
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   if(shots)await page.screenshot({path:join(shots,prefix+'-'+theme+'.png'),animations:'disabled'});
  }
- return page.evaluate(()=>Object.fromEntries(['.brand','.sidebar','#page-title','.progress-filters button','#refresh'].map(selector=>{
+ return page.evaluate(()=>Object.fromEntries(['.brand','.sidebar','#page-title','#refresh'].map(selector=>{
   const node=document.querySelector(selector);
   return [selector,{height:node.clientHeight,font:getComputedStyle(node).fontSize,width:selector==='.sidebar'?node.clientWidth:null}];
  })));
@@ -225,11 +232,36 @@ try{
  assert.equal(await content.getByText('整理测试报告',{exact:true}).count(),0);
  const after=await shotsOf(page,'after');
  assert.deepEqual(after,before,'Progress page shell dimensions changed');
+ await page.getByRole('button',{name:'当前任务 3'}).waitFor();
+ assert.equal(await content.locator('.progress-list').count(),2);
+ for(const width of [820,1280]){
+  await page.setViewportSize({width,height:800});
+  const layout=await content.locator('.progress-row').evaluateAll(rows=>rows.map(row=>{
+   const title=row.querySelector('.progress-title'),agent=row.querySelector('.progress-agent');
+   return {left:title.getBoundingClientRect().left,below:agent.getBoundingClientRect().top>=title.getBoundingClientRect().bottom,
+    flat:getComputedStyle(row).boxShadow==='none'&&getComputedStyle(row).borderLeftWidth==='0px',
+    fits:row.scrollWidth<=row.clientWidth+1};
+  }));
+  assert.equal(layout.length,3);
+  assert.ok(layout.every(r=>r.left===layout[0].left&&r.below&&r.flat&&r.fits),'Task list layout at width '+width);
+  if(shots&&width===820)await page.screenshot({path:join(shots,'monitor-narrow.png'),animations:'disabled'});
+ }
+ await page.getByRole('button',{name:'DeepSeek Harness',exact:true}).click();
+ assert.equal(await content.locator('.progress-row').count(),1);
+ await page.getByRole('button',{name:/委派关系/}).click();
+ await content.getByText(/暂无可见的委派关系/).waitFor();
+ await page.getByRole('button',{name:'全部进展'}).click();
+ await content.locator('[data-state=waiting] summary').press('Enter');
+ await content.getByText('等待用户确认。',{exact:true}).waitFor();
+ await content.locator('[data-state=waiting] summary').press('Enter');
+ await page.getByRole('button',{name:'Pi',exact:true}).click();
  await delegated.locator('summary').click();
  await delegated.getByText(/正在核对重复退款/).waitFor();
  await page.context().setOffline(true);
  await content.getByText(/状态待核对/).waitFor();
- assert.doesNotMatch(await page.locator('body').textContent(),/正在核对重复退款|复查退款失败用例/);
+ assert.doesNotMatch(await page.locator('body').textContent(),/正在核对重复退款|复查退款失败用例|MacBook-Air|Windows-PC|Pi 的进展/);
+ assert.equal(await page.locator('#sync-state').textContent(),'未连接');
+ if(shots)await page.screenshot({path:join(shots,'monitor-offline.png'),animations:'disabled'});
  await page.context().setOffline(false);
  await delegated.locator('summary').click();
  await delegated.getByText(/正在核对重复退款/).waitFor();
@@ -285,7 +317,7 @@ try{
  },10,'Task did not complete after monitor closed');
  assert.match(finished.reply_preview,/step by step done/);
  const evidence={passed:true,scope:'read-only monitor',model_calls:0,before,after,request,nativeRequest,final:finished.state,
-  checks:['isolated-token','read-allowlist','write-denied','redacted','offline-clear','revoked','layout','long-title','measured-usage','native-approval','native-bridge-receipt','native-revoked','delegation-receipt','in-flight-completion-after-close']};
+  checks:['isolated-token','read-allowlist','write-denied','redacted','offline-clear','revoked','layout','title-alignment','agent-filter','keyboard-summary','empty-filter','narrow-receipt','absent-usage','long-title','measured-usage','native-approval','native-bridge-receipt','native-revoked','delegation-receipt','in-flight-completion-after-close']};
  if(shots)writeFileSync(join(shots,'monitor-evidence.json'),JSON.stringify(evidence,null,2)+'\n');
  console.log(JSON.stringify(evidence));
 }finally{

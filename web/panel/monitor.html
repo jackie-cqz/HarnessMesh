@@ -22,27 +22,29 @@
         <label title="深色"><input type="radio" name="panel-theme" value="dark" aria-label="深色"><span class="theme-button" aria-hidden="true"><i class="theme-moon"></i></span></label>
       </div>
     </div>
-    <div class="workspace-label">本机工作空间</div>
     <nav aria-label="主导航">
-      <button class="nav-item selected" data-view="progress" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>运行与进展</button>
+      <button class="nav-item selected" data-view="progress" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>全部进展</button>
     </nav>
     <section id="sidebar-agents" aria-labelledby="sidebar-agents-title">
       <h2 id="sidebar-agents-title">电脑与 Agent</h2>
       <div id="sidebar-agent-list"></div>
     </section>
-    <div class="sidebar-bottom">
-      <div class="local-scope"><i class="dot"></i>只读监控 · 127.0.0.1</div>
-    </div>
   </aside>
   <main>
-    <header class="topbar"><span>工作空间 <span class="slash">/</span> <strong id="breadcrumb">运行与进展</strong></span><div class="topbar-right"><span id="sync-state" role="status">等待连接</span><button id="refresh" class="icon-button" aria-label="刷新数据" title="刷新数据">↻</button></div></header>
+    <header class="topbar">
+      <span><svg class="icon sm" aria-hidden="true"><use href="#i-monitor"/></svg>只读监控</span>
+      <div class="topbar-right">
+        <span id="sync-state" role="status">连接中</span>
+        <button id="refresh" class="icon-button" aria-label="刷新数据" title="刷新数据">↻</button>
+      </div>
+    </header>
     <div class="content">
       <div id="access-gate" class="access-gate" hidden><h1>从监控链接进入</h1><p>请打开 <code>hmesh panel --monitor</code> 启动终端中显示的完整链接。</p></div>
       <div id="app" data-page="progress">
-        <section class="page-heading"><div><div class="eyebrow">HARNESSMESH / CONTROL ROOM</div><h1 id="page-title">运行与进展</h1><p id="page-description">查看本机和配对电脑上的执行状态、回复和原请求回执。</p></div><div class="node-pill"><span class="node-symbol">M</span><span><strong id="local-name">连接中</strong><small id="local-network">读取本机节点</small></span></div></section>
+        <div class="page-heading"><h1 id="page-title">运行与进展</h1></div>
         <div class="progress-toolbar">
-          <div class="segmented progress-filters" role="group" aria-label="筛选进展">
-            <button data-view="active" class="selected" aria-pressed="true">运行中</button>
+          <div class="progress-filters" role="group" aria-label="筛选进展">
+            <button data-view="active" class="selected" aria-pressed="true">当前任务</button>
             <button data-view="recent" aria-pressed="false">近期结果</button>
             <button data-view="delegated" aria-pressed="false">委派关系</button>
           </div>
