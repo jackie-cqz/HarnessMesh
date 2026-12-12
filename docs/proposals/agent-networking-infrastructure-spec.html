@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>HarnessMesh · Agent Networking Infrastructure</title>
+  <style>
+    :root {
+      --paper: #f4f1e8; --surface: #fbf9f3; --ink: #202c28; --muted: #505f56;
+      --line: #cecfc1; --green: #174d3d; --mint: #e0ebde;
+      --dark: #102e25; --peach: #ffc297; --brick: #964427;
+      --serif: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
+      --body: "Avenir Next", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --mono: "SFMono-Regular", Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.75 var(--body); }
+    a { color: var(--green); text-underline-offset: .24em; }
+    :focus-visible { outline: 3px solid #b36037; outline-offset: 4px; }
+    h1,h2,h3,p,figure { margin: 0; }
+    p + p { margin-top: .75rem; }
+    ul,ol { margin: .55rem 0 0; padding-left: 1.3rem; }
+    li + li { margin-top: .35rem; }
+    strong { font-weight: 680; }
+    code { font: .86em/1.5 var(--mono); overflow-wrap: anywhere; background: #e9e7db; padding: .12em .28em; border-radius: 3px; }
+    .wrap { width: min(1160px, 100% - 72px); margin-inline: auto; }
+    .hero { padding: 32px 0 46px; background: var(--dark); color: #f5f4e8; }
+    .mast { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; border-bottom: 1px solid #5c7569; padding-bottom: 14px; }
+    .brand { font-weight: 750; font-size: 19px; }
+    .status { font-size: 13px; color: #c9d8ce; }
+    .hero-grid { display: grid; grid-template-columns: 1.28fr 1fr; gap: 42px; align-items: center; margin-top: 38px; }
+    h1 { font: 500 clamp(40px, 5.1vw, 69px)/1.04 var(--serif); letter-spacing: -.047em; }
+    .hero-cn { margin-top: 18px; font-size: clamp(19px, 2.3vw, 28px); color: var(--peach); }
+    .hero-text { margin-top: 13px; color: #e0e8df; max-width: 42em; }
+    .hero-flow { display: grid; grid-template-columns: 1fr; gap: 0; padding: 17px; border: 1px solid #6a8275; background: #17382e; }
+    .hero-flow div { padding: 9px 13px; border-left: 3px solid #a4c2a9; }
+    .hero-flow div:last-child { border-color: var(--peach); }
+    .hero-flow strong { display: block; font: 600 14px/1.4 var(--mono); color: #f4e9d9; }
+    .hero-flow span { display: block; color: #dce6dc; font-size: 13px; }
+    .hero-flow .arrow { color: #a4c2a9; padding-left: 14px; font-size: 16px; line-height: 1.1; }
+    .index { position: sticky; top: 0; z-index: 2; background: var(--paper); border-bottom: 1px solid var(--line); }
+    .index ol { display: flex; flex-wrap: wrap; gap: 5px 23px; margin: 0 auto; padding: 10px 0; list-style: none; }
+    .index li { margin: 0; }
+    .index a { font-size: 13px; font-weight: 700; text-decoration: none; }
+    .index a:hover { text-decoration: underline; }
+    main { padding-bottom: 55px; }
+    section.chapter { padding: 44px 0 38px; scroll-margin-top: 3.8rem; border-bottom: 1px solid var(--line); }
+    .chapter h2 { font: 550 clamp(26px, 4vw, 40px)/1.24 var(--serif); color: var(--green); margin-bottom: 13px; }
+    .chapter h3 { font-size: 18px; line-height: 1.48; margin-bottom: 5px; }
+    .lead { max-width: 52em; color: var(--muted); margin-bottom: 19px; }
+    .eyebrow { color: var(--brick); font: 600 11px/1.5 var(--mono); letter-spacing: .12em; }
+    .proposal { background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--green); padding: 16px 19px; margin: 17px 0; }
+    .proposal p { margin: 0; }
+    .proposal p + p { margin-top: 7px; }
+    .diagram { margin: 19px 0; border: 1px solid var(--line); background: var(--surface); padding: 19px; }
+    .diagram figcaption { color: var(--muted); font-size: 13px; margin-top: 14px; }
+    .topology { display: grid; grid-template-columns: 1fr 105px 1fr; gap: 14px; align-items: stretch; }
+    .node { padding: 15px; border: 1px solid var(--line); border-top: 3px solid var(--green); }
+    .node .eyebrow { margin-bottom: 4px; }
+    .node h3 { color: var(--green); }
+    .node p { font-size: 14px; }
+    .node.origin { display: flex; flex-direction: column; justify-content: center; background: var(--mint); }
+    .node-stack { display: grid; gap: 10px; }
+    .node-stack .node:last-child { border-top-color: #8b774d; }
+    .paths { display: grid; grid-template-rows: 1fr 1fr; align-items: center; text-align: center; color: var(--muted); font-size: 12px; }
+    .paths b { display: block; color: var(--green); font-size: 20px; line-height: 1.2; }
+    .network { border: 1px dashed #929d8c; padding: 8px 13px; margin-top: 14px; font-size: 14px; }
+    .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin: 17px 0; }
+    .columns article { border-top: 2px solid var(--green); padding-top: 11px; }
+    .matrix { overflow-x: auto; border: 1px solid var(--line); margin: 16px 0 0; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
+    th,td { padding: 12px 14px; vertical-align: top; border-bottom: 1px solid var(--line); }
+    thead th { background: var(--dark); color: #f5f4e8; font-weight: 650; }
+    tbody th { font-weight: 690; }
+    tbody tr:nth-child(odd) { background: var(--surface); }
+    tbody tr:last-child > * { border-bottom: 0; }
+    .matrix a { white-space: normal; }
+    .layer { display: grid; grid-template-columns: 33px minmax(130px, .85fr) minmax(0, 2fr); gap: 12px; align-items: start; padding: 12px 0; border-bottom: 1px solid var(--line); }
+    .layer:last-of-type { border-bottom: 0; }
+    .layer-num { color: var(--green); font: 650 13px/1.8 var(--mono); }
+    .layer strong { color: var(--green); }
+    .layer p { font-size: 14px; }
+    .diagram-head { margin-bottom: 5px; }
+    .steps { list-style: none; margin: 0; padding: 0; counter-reset: step; }
+    .steps li { display: grid; grid-template-columns: 40px 1fr; align-items: start; gap: 14px; position: relative; margin: 0; padding: 0 0 21px; counter-increment: step; }
+    .steps li::before { content: counter(step, decimal-leading-zero); display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; color: white; background: var(--green); font: 600 13px/1 var(--mono); z-index: 1; }
+    .steps li:not(:last-child)::after { content: ""; position: absolute; width: 1px; height: 100%; left: 17.5px; background: var(--line); }
+    .steps li:last-child { padding-bottom: 0; }
+    .steps p { color: var(--muted); }
+    .demo { margin-top: 21px; border: 1px solid var(--line); background: var(--surface); padding: 19px; }
+    .demo-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 15px; }
+    .demo-buttons button { padding: 7px 12px; border-radius: 3px; border: 1px solid #748577; color: var(--green); background: var(--surface); font: 650 13px/1.35 var(--body); cursor: pointer; }
+    .demo-buttons button[aria-pressed="true"] { color: #fff; background: var(--green); border-color: var(--green); }
+    .demo-output { display: grid; grid-template-columns: .8fr .8fr 1.4fr; border-block: 1px solid var(--line); }
+    .demo-output div { padding: 12px; border-inline-end: 1px solid var(--line); }
+    .demo-output div:last-child { border-inline-end: 0; }
+    .demo-output span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 3px; }
+    .demo-output strong { font-size: 14px; }
+    .fold { margin-top: 13px; border-top: 1px solid var(--line); padding-top: 12px; }
+    summary { color: var(--green); cursor: pointer; font-weight: 670; }
+    details > div { margin-top: 11px; }
+    pre { background: var(--dark); color: #eef5ec; padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.6 var(--mono); }
+    pre code { background: transparent; color: inherit; padding: 0; font: inherit; }
+    .compact { font-size: 14px; color: var(--muted); margin: 12px 0 0; }
+    .case { display: inline-block; min-width: 2.3em; color: var(--brick); font: 660 12px/1.6 var(--mono); }
+    .foot { border: 0; font-size: 13px; color: var(--muted); padding-top: 22px; }
+    @media (max-width: 780px) {
+      .wrap { width: calc(100% - 32px); }
+      .hero-grid { grid-template-columns: 1fr; gap: 24px; margin-top: 26px; }
+      .topology { grid-template-columns: 1fr; gap: 10px; }
+      .paths { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; }
+      .paths b { transform: rotate(90deg); margin-block: 2px; }
+      .columns { gap: 13px; }
+      .index { position: static; }
+      section.chapter { scroll-margin-top: 1rem; padding-top: 33px; }
+    }
+    @media (max-width: 480px) {
+      .mast { flex-wrap: wrap; }
+      .columns, .demo-output { grid-template-columns: 1fr; }
+      .demo-output div { border-inline-end: 0; border-bottom: 1px solid var(--line); padding: 7px 2px; }
+      .demo-output div:last-child { border-bottom: 0; }
+      .layer { grid-template-columns: 25px 1fr; gap: 3px 8px; }
+      .layer p { grid-column: 2; }
+      .matrix table { min-width: 550px; }
+    }
+    @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+    @media print {
+      .index { position: static; }
+      .wrap { width: 100%; }
+      body { font-size: 11pt; background: white; }
+      .hero, thead th, pre { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+      .hero { padding: 14px 16px; }
+      .hero-grid { margin-top: 18px; }
+      .diagram, .demo, tr { break-inside: avoid; }
+      .demo-buttons { display: none; }
+      a { color: inherit; }
+    }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div class="wrap">
+      <div class="mast">
+        <span class="brand">HarnessMesh</span>
+        <span class="status">架构评审稿 v0.1 · 2026-12-12</span>
+      </div>
+      <div class="hero-grid">
+        <div>
+          <h1>Agent Networking Infrastructure</h1>
+          <p class="hero-cn">在私有网络中，按能力找到能接这单的 Agent</p>
+          <p class="hero-text">调用方描述任务条件。执行节点验证项目权限、版本和工具链，受理后在自己的环境里执行，并返回可按原请求找回的证据。</p>
+        </div>
+        <div class="hero-flow" role="group" aria-label="从任务条件到可验证交付">
+          <div><strong>发现</strong><span>找到同意公开且近期可达的候选</span></div>
+          <span class="arrow" aria-hidden="true">↓</span>
+          <div><strong>匹配与预检</strong><span>核对项目、版本、能力、权限和产物</span></div>
+          <span class="arrow" aria-hidden="true">↓</span>
+          <div><strong>派活与交付</strong><span>执行端受理，调用方按原请求核验证据</span></div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <nav class="index" aria-label="架构规格目录">
+    <ol class="wrap">
+      <li><a href="#mesh">Mesh 拓扑</a></li>
+      <li><a href="#discovery">动态与能力发现</a></li>
+      <li><a href="#dispatch">派活与恢复</a></li>
+      <li><a href="#reuse">现有代码</a></li>
+      <li><a href="#acceptance">三节点验收</a></li>
+      <li><a href="#decisions">评审决策</a></li>
+    </ol>
+  </nav>
+
+  <main class="wrap">
+    <section class="chapter" id="mesh">
+      <h2>01　去中心化 Mesh</h2>
+      <p class="lead">首版面向同一个人或小团队管理的私有设备。每台设备运行自己的 Daemon，持有本机身份、授权和执行账本。发起端选目标，执行端决定接单和执行。三台设备可直接使用已有的局域网、Tailnet 或授权中继。</p>
+      <figure class="diagram" aria-labelledby="mesh-diagram-label">
+        <div class="topology">
+          <article class="node origin">
+            <p class="eyebrow">A · 发起</p>
+            <h3>Mac · 原生 Pi</h3>
+            <p>MCP 配置档发起查询。本机 Daemon 维护调用方可见的目录，保存候选、确认和原请求。</p>
+          </article>
+          <div class="paths" aria-label="A 分别与 B 和 C 配对">
+            <div><b aria-hidden="true">⟷</b>A ↔ B<br>配对与查询</div>
+            <div><b aria-hidden="true">⟷</b>A ↔ C<br>配对与查询</div>
+          </div>
+          <div class="node-stack">
+            <article class="node">
+              <p class="eyebrow">B · 合格候选</p>
+              <h3>Windows · DSH</h3>
+              <p>工具链与项目授权齐备。执行端审核输入、创建工作树、保存 attempt 与工件。</p>
+            </article>
+            <article class="node">
+              <p class="eyebrow">C · 对照候选</p>
+              <h3>Windows · DSH</h3>
+              <p>同名项目和同款 Agent。通过移除 SDK 或切换项目权限验证选择依据。</p>
+            </article>
+          </div>
+        </div>
+        <div class="network"><strong>传输</strong>　节点间 mTLS 与证书固定。直连可走 LAN 或 Tailnet。需要中继时，由自建中继转发加密流量。</div>
+        <figcaption id="mesh-diagram-label">首版拓扑。A 分别信任 B 和 C。B、C 之间无需配对，也不承担彼此的路由、授权或回执保存。</figcaption>
+      </figure>
+      <div class="columns">
+        <article><h3>发现权按对端独立授予</h3><p>配对证明设备身份。发现、项目使用、输入交接、工件读取分别校验。B 对 A 的信任或授权不会自动授给 C。</p></article>
+        <article><h3>协调故障的语义</h3><p>已配对的节点可以沿仍可达的路由查询和调用。路由断开时标记最近一次观测与不确定性。若撤权尚未送达执行端，发起端显示待送达，停止结果以执行端确认为准。</p></article>
+      </div>
+      <p class="compact">以后可加入同一信任域里的可选目录，或连接明确批准的两个信任域。目录可以持有获准的最小元数据，执行端继续掌握授权。Tailnet 的网络协调和 HarnessMesh 的执行授权各自有独立边界。 <a href="https://tailscale.com/docs/concepts/control-data-planes">Tailscale 控制面与数据面</a> · <a href="../security.md">现有安全设计</a></p>
+    </section>
+
+    <section class="chapter" id="discovery">
+      <h2>02　动态发现与能力发现</h2>
+      <p class="lead">动态发现回答「谁可联系」。能力发现回答「对于这位调用方和这份任务，哪个执行端当前符合条件」。可达状态、能力证据、授权随时间分别变化。</p>
+      <figure class="diagram" aria-labelledby="layers-label">
+        <h3 class="diagram-head">从名片到可派候选</h3>
+        <div class="layer"><span class="layer-num">01</span><strong>持久身份与声明</strong><p>节点 ID、Agent／配置档 ID、类型、声明支持的操作。项目使用显式登记的逻辑标识，由执行端映射到本地项目 ID。</p></div>
+        <div class="layer"><span class="layer-num">02</span><strong>短期运行观测</strong><p>在线、接单状态、协议版本、最近一次成功探测、配方修订。工具链事实由执行端 owner 预先登记的固定探测器产出，例如指定 Windows SDK 存在且可用。</p></div>
+        <div class="layer"><span class="layer-num">03</span><strong>调用方授权视图</strong><p>按实际 MCP 配置档、配对设备、Agent、项目和操作筛选。对有权发现的候选显示可用、需审批、排队或需要补材料。无发现权的项目从候选和诊断中省略。</p></div>
+        <div class="layer"><span class="layer-num">04</span><strong>请求级预检</strong><p>执行端核对任务的 commit、配方、工作区、审批和工件契约。预检提供带时间和修订的观察证据。受理、批准和开工使用当时的状态复核。</p></div>
+        <figcaption id="layers-label">名片、观测、授权视图和预检的来源各不相同。一次成功探测只证明对应环境在该次检查中满足所测条件。</figcaption>
+      </figure>
+      <div class="columns">
+        <article><h3>首版目录如何更新</h3><p>沿用已认证对端的直连交换。接入、接单切换、探测更新、授权变更和重连触发更新，周期刷新负责补齐。记录按发布节点和 Agent 稳定 ID 合并，更新带发布代际和递增修订。撤回记录压过旧宣告。收到旧代际或旧修订时保留已经确认的新状态。</p></article>
+        <article><h3>新鲜度与披露边界</h3><p>独立管理名片有效期与工具链观测有效期。进程重启后先重新确认近期可用性。历史名片可作诊断，过期或未经验证的能力不会满足硬条件。只向获准对象提供操作、受控能力键和必要状态。绝对路径、环境变量、Key、会话正文与 patch 保留在各自的授权流程中。</p></article>
+      </div>
+      <aside class="proposal">
+        <p><strong>首版匹配规则</strong>　先按系统、已授权项目、操作、配方版本和工件能力筛选。再由候选执行端核对 commit 与工具链。多个合格候选交给发起方确认，候选顺序可以参考可用性和排队状态。</p>
+        <p>跨节点项目名和配方名可以重名。映射须由 owner 明确登记，且本次选中引用绑定实际节点、Agent、项目和配方修订。</p>
+      </aside>
+      <details class="fold">
+        <summary>展开首版只读查询的示例字段</summary>
+        <div>
+          <p>下面是待评审的接口形状。查询只传任务约束，不携带目标正文、文件或 patch 字节。只有具备发现和使用权限的路径才进入细粒度探测。</p>
+          <pre><code>{
+  "operation": "test",
+  "project_ref": "example-app",
+  "requirements": {
+    "os": "windows",
+    "toolchain": { "key": "windows-sdk", "version": "10.0.26100" },
+    "git_commit": "&lt;完整 commit SHA&gt;",
+    "recipe": { "key": "windows-tests", "revision": 1 },
+    "artifact_kind": "test-evidence"
+  }
+}</code></pre>
+          <p>候选响应带稳定目标引用、可核对的探测状态与时间、审批要求和候选失效原因。权限不足时仅向该调用方披露允许可见的信息。目录接口使用新版本能力标识，通过双方协商后才调用。</p>
+        </div>
+      </details>
+    </section>
+
+    <section class="chapter" id="dispatch">
+      <h2>03　匹配结果怎么变成一次派活</h2>
+      <p class="lead">首版用一次性结构化测试任务检验发现和选择。任务提交沿用原有固定配方、Git 输入交接、独立工作树和工件契约。原生会话也可从同一目录选择具备会话权限的目标，再走现有的 <code>mesh_send</code> 和 <code>mesh_wait</code>。</p>
+      <figure class="diagram" aria-labelledby="dispatch-label">
+        <ol class="steps">
+          <li><div><h3>发起端解析要求并查目录</h3><p>Pi 用实际原生配置档发起只读查询。A 只向已配对且允许发现的节点询问适用条件。返回候选时保留时间、来源和未知状态。</p></div></li>
+          <li><div><h3>执行端预检，发起端锁定目标</h3><p>B、C 分别验证实际能力和当前授权。A 选定目标后生成请求 ID，并持久化目标、调用方和执行账本观察。选中未提交改动时，Mac owner 先审阅目标和相对路径，再冻结输入 SHA-256。</p></div></li>
+          <li><div><h3>定向提交，执行端审批并开工</h3><p>输入只送给选定节点。执行端核对来源身份、授权代际、目标、commit 与输入摘要，完成 patch 接收后受理。固定配方要求本机审批。批准及开工前复核版本、能力和工件条件，再在独立工作树中运行。</p></div></li>
+          <li><div><h3>原请求找回结果</h3><p>回执关联请求 ID 和执行 attempt。执行端记录实际 commit、配方修订、退出码和快照摘要。重连后按原请求恢复、下载并核验同一份工件。</p></div></li>
+        </ol>
+        <figcaption id="dispatch-label">目录命中、预检通过、任务受理、执行结束与工件验收是不同状态。每个阶段可以独立出错和恢复。</figcaption>
+      </figure>
+      <div class="columns">
+        <article><h3>提交前能重新选择</h3><p>只有确认尚未发出、或执行端能证明原请求已终止在受理前且后续不会受理时，才进入重新选目标的流程。新目标使用新请求及重新审阅的目标绑定输入。</p></article>
+        <article><h3>提交后按原目标核对</h3><p>提交响应丢失、远端断连或账本发生变化时，按原请求去原目标查。只有经认证的同一次回执观测同时返回「查无记录」和原执行账本，才能向原目标携带同一账本与原请求 ID 重送。否则保留待核对状态和最后确认时间。</p></article>
+      </div>
+      <p class="compact"><a href="../protocol.md#路由">能力协商、执行账本与观测</a> · <a href="../mcp.md#交接未提交的-git-改动">输入确认与分段传输</a></p>
+    </section>
+
+    <section class="chapter" id="reuse">
+      <h2>04　代码复用与新增边界</h2>
+      <p class="lead">表中以 743b674 为实现基线，列出首版复用的模块和新增能力。当前接口见 <a href="../mcp.md#按项目和能力发现-agent">MCP 手册</a>。</p>
+      <div class="matrix" role="region" aria-label="代码复用矩阵" tabindex="0">
+        <table>
+          <thead><tr><th scope="col">层</th><th scope="col">现有实现</th><th scope="col">首版新增</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">节点连接与身份</th><td>证书固定、配对、地址观测、局域网／Tailnet／中继。 <a href="../protocol.md">当前协议</a> · <a href="../../crates/hmesh-daemon/src/addresses.rs">地址同步实现</a></td><td>复用现有传输和配对。新操作走逐操作能力协商，旧节点缺能力时标记不可验证。</td></tr>
+            <tr><th scope="row">Agent 目录</th><td>双向同意的名片、接单判断、15 秒缓存有效期及过期观察。 <a href="../../crates/hmesh-daemon/src/native_delegation.rs">名片生成与交换</a> · <a href="../../crates/hmesh-store/src/native_delegation.rs">缓存与授权记录</a></td><td>新增按受众发布的能力观测、修订与更新规则，以及结构化候选查询。</td></tr>
+            <tr><th scope="row">预检与选择</th><td><code>mesh_list_agents</code> 按授权返回目录。已知目标后的预检检查 Git、配置、配方与产物声明。 <a href="../../crates/hmesh-mcp/src/lib.rs">MCP 路由与工具可见性</a> · <a href="../../crates/hmesh-daemon/src/preflight.rs">任务预检</a></td><td>使用 owner 固定探测器核对项目工具链。把跨候选筛选与只读预检组合起来，返回缺项及应处理的一方。</td></tr>
+            <tr><th scope="row">调用方身份</th><td>原生配置档可发现 Agent、发起会话。基线版本的固定任务配方、预检、提交和工件工具走 owner 入口。 <a href="../mcp.md#结构化任务与回执">结构化工具说明</a></td><td><strong>首版关键依赖。</strong> 为原生配置档增加仅针对获准固定配方的窄权限入口。查找、提交、查询、取消和取回证据均绑定原发起配置档。发起端授权与执行端项目／配方授权分别检查。配对节点和旧 owner 工具保留原入口。</td></tr>
+            <tr><th scope="row">执行与恢复</th><td>输入审阅冻结、分段上传、pinned Git、worktree、原请求去重、账本观测及工件核验。 <a href="../protocol.md#git-输入传输">输入与恢复协议</a> · <a href="../mcp.md#固定测试配方">固定测试配方</a></td><td>把发现和预检确认的版本、修订和审批纳入受理检查。使用同一份证据串起查找、选择、执行与交付。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compact">固定配方由执行端 Daemon 在隔离工作树中调用 owner 审阅的本机 runner。固定测试证据验证选择、版本和交付。另用真实 DSH 会话验证同一目录能找到支持会话的目标，并通过 ACP 返回回复。</p>
+    </section>
+
+    <section class="chapter" id="acceptance">
+      <h2>05　三节点验收</h2>
+      <p class="lead">同一候选构建，三个独立节点目录和三个独立运行环境。A 用 Mac 原生 Pi，B／C 用两个独立 Windows 系统，可使用其中一个独立 Windows VM。固定测试使用真实仓库和确定性配方，会话用例使用真实 Pi 与 DSH。取证时记录拓扑、构建与账号范围。</p>
+      <p class="compact">2026-12-12 · <a href="../evidence/agent-network-mac-2026-12-12/acceptance.html">Mac 三节点真实模型验收 M1–M7</a> · <a href="../evidence/agent-network-mac-2026-12-12/three-daemon-fixture-report.json">单机替身回归 T01–T09</a>。两轮均在同一台 Mac 上完成，独立主机验收仍待执行。</p>
+      <p class="compact">执行步骤和取证命令见 <a href="../agent-network-acceptance.md">三节点验收手册</a>。Agent 和项目的接入方式见 <a href="../mcp.md#按项目和能力发现-agent">MCP 配置与能力查询</a>。</p>
+      <aside class="proposal">
+        <p><strong>固定测试题</strong>　A 提交自然语言要求，寻找获准项目中能用指定 SDK 测试 commit <code>H</code> 的 Windows 执行端。发起提示内不出现 B／C 的名字或 ID。B 的固定配方在基线失败，应用 Mac 选定的文本改动后通过。C 起初缺 SDK，后续单独修改权限和在线状态。两个 Windows 日常目录都保留自己的检出状态。</p>
+        <p><strong>首轮计时口径</strong>　建议在验收环境按 5 秒刷新、15 秒目录有效期运行，记录实际配置。网络稳定时新候选应在 10 秒内可见。静默离线后在最后一次成功观测后的一个有效期内退出可用候选，过期从接收端观测计时。</p>
+      </aside>
+      <div class="demo">
+        <h3>点选情景查看预期行为</h3>
+        <p class="compact">方案示意。每次切换表示一次独立验收用例的预期结果。</p>
+        <div class="demo-buttons" role="group" aria-label="验收情景">
+          <button type="button" data-case="baseline" aria-pressed="true">基线查找</button>
+          <button type="button" data-case="new" aria-pressed="false">候选上线</button>
+          <button type="button" data-case="revoke" aria-pressed="false">撤权与过期</button>
+          <button type="button" data-case="lost" aria-pressed="false">应答丢失</button>
+        </div>
+        <div class="demo-output" aria-live="polite" aria-atomic="true">
+          <div><span>B · 目标候选</span><strong id="out-b">匹配，执行端待审批</strong></div>
+          <div><span>C · 对照候选</span><strong id="out-c">工具链未满足</strong></div>
+          <div><span>发起端行为</span><strong id="out-action">从实际查询返回的引用中选择 B</strong></div>
+        </div>
+      </div>
+      <div class="matrix" role="region" aria-label="三节点验收判定表" tabindex="0">
+        <table>
+          <thead><tr><th scope="col">用例</th><th scope="col">操作</th><th scope="col">通过证据</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><span class="case">T01</span> 发现即更新</th><td>启动 B，再让 C 加入或重连，A 持续用原配置档只读查询。</td><td>记录稳定 ID 和最新观察时间。新宣告在两次约定刷新周期内可见，过期视图退出可用候选。B 与 C 互相不可见时，A 仍可分别发现两者。</td></tr>
+            <tr><th scope="row"><span class="case">T02</span> 按约束选择</th><td>C 与 B 公开同款 Agent 和逻辑项目名。分别让 C 缺 SDK、缺 <code>H</code> 或只有发现权，每次只改变一个条件。</td><td>A 只把 B 列为符合所有硬条件的候选。对允许发现的 C 给出可公开的阻塞分类。关闭 C 的发现权后，响应中没有该私有项目的身份或字段。</td></tr>
+            <tr><th scope="row"><span class="case">T03</span> 绑定与双端确认</th><td>A 选择 B，审阅 Mac 上选中的相对路径和目标，冻结输入。先尝试使用未确认或改过目标的输入，再走经过确认的提交与 B 的本机审批。</td><td>只有 B 接收已确认的输入。C 查无该请求的受理或 patch。B 审批前无执行 attempt。审批后记录实际 <code>H</code>、输入 SHA-256、配方修订、attempt 和隔离目录。</td></tr>
+            <tr><th scope="row"><span class="case">T04</span> 受理竞争</th><td>预检后、批准前和待开工期间分别撤权或修改配方／工具链。另隔断 B 的宣告，制造过期观测。</td><td>过期候选无法充当开工依据。权限不再满足时没有启动，旧审批不复活。变化发生后可按原回执核对具体状态。</td></tr>
+            <tr><th scope="row"><span class="case">T05</span> 受理响应丢失</th><td>让 B 受理后丢弃响应。A 观察到 C 现在也满足条件，随后重连。</td><td>A 持续查 B 的原请求，C 零提交。恢复后 B 仅有一个 attempt，且回执和本地 runner 记录吻合。</td></tr>
+            <tr><th scope="row"><span class="case">T06</span> 断线交付</th><td>在 B 进入同步点后，只阻断 A ↔ B 的测试路径。B 完成并封存后恢复连接。</td><td>原请求返回同一 attempt 的清单。从执行端本机核对完成时间、真实退出码和用例数。下载内容的字节数与 SHA-256 匹配，独立断言通过。两端原工作目录和 Mac 未选文件保持原样。</td></tr>
+            <tr><th scope="row"><span class="case">T07</span> 调用隔离</th><td>在 A 用另一个配置档尝试查或下载原请求。再将 C 临时换成已配对的旧版本独立节点目录，模拟混合版本。</td><td>未授权档案拿不到受保护的回执或工件。旧节点显示相关能力未知，不能通过强约束查找。旧节点原有操作按既有协议验收。</td></tr>
+            <tr><th scope="row"><span class="case">T08</span> 局部失效</th><td>让 C 停机。A 沿仍可达的直接路径向 B 查目录和派一条独立请求。</td><td>C 降级为不可用或历史观测。A ↔ B 的发现、预检、审批与交付仍可完成，执行权依旧由 B 掌握。</td></tr>
+            <tr><th scope="row"><span class="case">T09</span> 原生会话</th><td>只给 B 对应项目的会话权。Pi 查询支持新开会话、通过 ACP 检查的候选，使用返回的 Agent 和项目调用 <code>mesh_send</code>。要求 DSH 返回本轮唯一标记。</td><td>提交记录来自 A 的原生 MCP 配置档。B 的 DSH 通过真实 ACP 会话返回匹配标记，原轮次回执与 B 的执行记录一致。C 没有收到会话请求。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compact"><strong>门槛</strong>　九条用例逐项产出证据。至少保存三端节点与 Agent 身份、构建指纹、发现和撤权时间线、目标选择理由、审批、原请求与 attempt 或轮次、实际切换或断线动作、退出码和工件散列。未完成或证据不足的样例标记待核对。三节点真实结果与隔离替身回归分别记录。 <a href="mcp-first-agent-mesh-spec.md#mac-未提交改动交给-windows-测试并断线恢复">原两节点 Git 交接验收</a></p>
+    </section>
+
+    <section class="chapter" id="decisions">
+      <h2>06　首版边界与评审决策</h2>
+      <div class="columns">
+        <article>
+          <h3>拟定开发顺序</h3>
+          <ol>
+            <li>确定逻辑项目绑定、能力观测语义和配置档权限。用隔离节点验证隐私、过期与重启后的行为。</li>
+            <li>串起只读候选查询、执行端预检、固定配方的窄权限提交和原请求回执。</li>
+            <li>做三节点真机验收。根据目录传播延迟、候选误选、重复执行数和回执找回率决定下一阶段。</li>
+          </ol>
+        </article>
+        <article>
+          <h3>评审时需要定下的三件事</h3>
+          <ol>
+            <li>首个能力契约是否采用指定 Windows SDK、pinned Git 和固定测试证据。</li>
+            <li>多个候选时由发起方确认。之后由 owner 选择哪些条件适合按策略自动择优。</li>
+            <li>多久的观测可以作为候选依据。首轮用可配置的刷新与过期参数，按多台实机的测量校准。</li>
+          </ol>
+        </article>
+      </div>
+      <aside class="proposal">
+        <p><strong>后续扩展</strong>　需要连接第三方时，映射 A2A Agent Card 和任务接口，必要时接入可选私有目录。能力声明可以映射开放格式，项目授权、实测环境和执行凭证由所属节点校验。跨信任域联邦、DHT 或 gossip 进入独立评审，以三节点以上的真实连通、传播和撤权数据为依据。</p>
+      </aside>
+      <p class="compact">可参考的外部设计。A2A 的发现和扩展名片、AGNTCY 的结构化目录、Google Agent Mesh 的身份与中继边界。 <a href="https://a2a-protocol.org/latest/topics/agent-discovery/">A2A 发现</a> · <a href="https://dir.agntcy.org/latest/dir/dir-overview/">AGNTCY Agent Directory</a> · <a href="https://google.github.io/agentmesh/docs/concepts/architecture/">Google Agent Mesh</a></p>
+    </section>
+    <footer class="foot">HarnessMesh · 架构提案 · 基于现有私有协作能力与三节点待验收方案</footer>
+  </main>
+
+  <script>
+    const scenarios = {
+      baseline: ['匹配，执行端待审批', '工具链未满足', '从实际查询返回的引用中选择 B'],
+      new: ['匹配，执行端待审批', '刚上线，凭新观测进入候选', '核对实际项目授权和探测时间，确认本次目标'],
+      revoke: ['撤权或名片过期，退出可执行候选', '工具链未满足', '报告当前无合格候选。已发出的请求仍按原目标查询'],
+      lost: ['受理可能已提交，结果待核对', '已匹配，但没有收到该任务', '用原请求向 B 恢复同一次执行及工件']
+    };
+    const buttons = [...document.querySelectorAll('[data-case]')];
+    const outputs = ['out-b', 'out-c', 'out-action'].map(id => document.getElementById(id));
+    for (const button of buttons) {
+      button.addEventListener('click', () => {
+        for (const choice of buttons) choice.setAttribute('aria-pressed', String(choice === button));
+        scenarios[button.dataset.case].forEach((value, index) => { outputs[index].textContent = value; });
+      });
+    }
+  </script>
+</body>
+</html>

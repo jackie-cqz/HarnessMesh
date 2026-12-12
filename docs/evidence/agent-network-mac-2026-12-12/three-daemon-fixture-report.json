@@ -1,0 +1,186 @@
+{
+  "schema": 1,
+  "mode": "single_host_fixture",
+  "model_calls": 0,
+  "scenarios": {
+    "T01": {
+      "state": "passed_fixture",
+      "source_node": "b2242428-e88e-4f22-accf-404e38291318",
+      "ready": {
+        "state": "ready",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797014066,
+            "passed": true
+          },
+          {
+            "code": "ARTIFACT_KIND_UNSUPPORTED",
+            "observed_at": 1797014066,
+            "passed": true
+          },
+          {
+            "code": "EVIDENCE_NOT_AUTHORIZED",
+            "observed_at": 1797014066,
+            "passed": true
+          },
+          {
+            "code": "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+            "observed_at": 1797014066,
+            "passed": true
+          },
+          {
+            "code": "GIT_COMMIT_UNAVAILABLE",
+            "observed_at": 1797014067,
+            "passed": true
+          }
+        ]
+      },
+      "joined_c": {
+        "state": "blocked",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797014066,
+            "passed": true
+          },
+          {
+            "code": "ARTIFACT_KIND_UNSUPPORTED",
+            "observed_at": 1797014066,
+            "passed": true
+          },
+          {
+            "code": "EVIDENCE_NOT_AUTHORIZED",
+            "observed_at": 1797014066,
+            "passed": true
+          },
+          {
+            "code": "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+            "observed_at": 1797014066,
+            "passed": true
+          },
+          {
+            "code": "GIT_COMMIT_UNAVAILABLE",
+            "observed_at": 1797014066,
+            "passed": false
+          }
+        ]
+      },
+      "joined_ms": 1026,
+      "ttl_exercised_in": "T08"
+    },
+    "T02": {
+      "state": "passed_fixture",
+      "missing_git": true,
+      "discover_only": true,
+      "private_omitted": true,
+      "sdk_unavailable": true,
+      "positive_windows_sdk": "requires_windows"
+    },
+    "T03": {
+      "state": "passed_fixture",
+      "request_id": "cf5866d6-128b-4ce9-9cee-ff53471a2704",
+      "unreviewed": "preflight_blocked",
+      "c_staging_rows": 0,
+      "b_pending": "PENDING_APPROVAL",
+      "evidence": {
+        "attempt_id": "b1e94526-30fb-4d6f-97ee-e900cc1fe8c1",
+        "sha256": "773f2b5a9f9989b35cfba4f8f6034128a8e830092abf747e3a4f988a60a62dd3",
+        "exit_code": 0,
+        "counts": {
+          "total": 3,
+          "failed": 0
+        }
+      }
+    },
+    "T04": {
+      "state": "passed_fixture",
+      "preflight_then_revoked": true,
+      "changed_checker_before_approval": "PENDING_APPROVAL",
+      "isolated_candidate": "unreachable",
+      "windows_toolchain_and_queued": "requires_extended_run"
+    },
+    "T05": {
+      "state": "passed_fixture",
+      "request_id": "7f513916-1a6b-41a9-b180-533464d2615f",
+      "first_response": "PEER_UNREACHABLE",
+      "executor": "bb687c5c-c95d-44c2-b13f-1a1e77f164f0",
+      "executor_confirmed": "PENDING_APPROVAL",
+      "c_staging_rows": 0,
+      "evidence": {
+        "attempt_id": "145a3004-096f-4802-a070-5026b1d34342",
+        "sha256": "30797b815e7ee4d51768b7d709c129398c4250406079db94e5bd1ff2a3b41c3a",
+        "exit_code": 0,
+        "counts": {
+          "total": 3,
+          "failed": 0
+        }
+      }
+    },
+    "T06": {
+      "state": "passed_fixture",
+      "request_id": "b85d8fda-cf7c-4491-b138-5e1cbbc46aa3",
+      "offline_observation": "executor_unreachable",
+      "c_still_available": true,
+      "worktree": "git-worktree",
+      "evidence": {
+        "attempt_id": "be98537d-7a62-4c86-8ed6-cf77e8210d0d",
+        "sha256": "79d3395004fdde672280027ab47c1d2e84ddc85055bd6bf1fef15805f13e8e60",
+        "exit_code": 0,
+        "counts": {
+          "total": 3,
+          "failed": 0
+        }
+      }
+    },
+    "T07": {
+      "state": "passed_fixture",
+      "receipt_error": "TASK_UNKNOWN",
+      "artifact_error": "TASK_UNKNOWN",
+      "mixed_version": {
+        "legacy_node": "4031f8b1-7aad-4829-a866-9a7893d419b5",
+        "candidate_status": "unknown",
+        "legacy_task_id": "fa1319a1-1ec8-45ba-aea7-4446cb993c4d",
+        "legacy_task_status": "SUCCEEDED"
+      }
+    },
+    "T08": {
+      "state": "passed_fixture",
+      "c_status": "stale",
+      "request_id": "1edfff9d-7ab8-4f93-86c6-6d09759fd052",
+      "evidence": {
+        "attempt_id": "af627d95-569e-484f-9a3e-b14cb8e973d7",
+        "sha256": "653d6d33132b378354eebd1156b1705dc44dd653ee024e3070dc2199207b73e7",
+        "exit_code": 0,
+        "counts": {
+          "total": 3,
+          "failed": 0
+        }
+      }
+    },
+    "T09": {
+      "state": "passed_fixture",
+      "request_id": "10d9a064-c89c-4bca-b1e5-90d7974160e5",
+      "turn_id": "3f0435e5-c16e-4c98-8eff-5f8338b354b5",
+      "executor": "bb687c5c-c95d-44c2-b13f-1a1e77f164f0",
+      "actual_model": false,
+      "reply_characters": 33
+    }
+  }
+}

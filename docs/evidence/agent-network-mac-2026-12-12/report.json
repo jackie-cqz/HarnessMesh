@@ -1,0 +1,831 @@
+{
+  "schema": 1,
+  "mode": "mac_live_isolated",
+  "real_models": true,
+  "model": "deepseek-v4-flash",
+  "started_at": "2026-12-12T08:37:24.222Z",
+  "physical_hosts": 1,
+  "transport": "loopback mTLS",
+  "binary_sha256": "0f5b3c5bf5aec16dafa1aaf95dcfe8546e1fa89a396ad50413bd63a76db72d40",
+  "nodes": {
+    "A": {
+      "node_id": "37fd1bc1-7d32-4a8c-a2d4-994b25127627",
+      "agent_id": "64d067cc-2d45-46bd-9c6f-7a9f66b5ef48",
+      "project": "invoice-source",
+      "profile": "64d067cc-2d45-46bd-9c6f-7a9f66b5ef48",
+      "base": "0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8",
+      "baseline": {
+        "tests": {
+          "total": 3,
+          "failed": 1
+        },
+        "failures": [
+          "half-up-and-boundaries"
+        ],
+        "exit_code": 1
+      },
+      "endpoint": "https://127.0.0.1:51661"
+    },
+    "B": {
+      "node_id": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+      "agent_id": "08e29644-d817-49a0-9f8a-64de952f8bf3",
+      "project": "invoice-4a8483",
+      "profile": "08e29644-d817-49a0-9f8a-64de952f8bf3",
+      "base": "0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8",
+      "baseline": {
+        "tests": {
+          "total": 3,
+          "failed": 1
+        },
+        "failures": [
+          "half-up-and-boundaries"
+        ],
+        "exit_code": 1
+      },
+      "endpoint": "https://127.0.0.1:51662",
+      "verification": "e2d1e657-9887-4b99-9764-c51d61f7060a",
+      "verified": "SUCCEEDED"
+    },
+    "C": {
+      "node_id": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+      "agent_id": "369e3f28-321a-4da2-840d-75d8cdfde788",
+      "project": "invoice-bd40be",
+      "profile": "369e3f28-321a-4da2-840d-75d8cdfde788",
+      "base": "aa9593032175d627168133b0391033ca08ee4bcf",
+      "baseline": {
+        "tests": {
+          "total": 3,
+          "failed": 2
+        },
+        "failures": [
+          "half-up-and-boundaries",
+          "tested-commit-is-the-base"
+        ],
+        "exit_code": 1
+      },
+      "endpoint": "https://127.0.0.1:51663",
+      "verification": "a396a656-dd1a-4c08-921a-5ec61dbc1791",
+      "verified": "SUCCEEDED"
+    }
+  },
+  "scenarios": {
+    "M1": {
+      "state": "passed",
+      "pi_selected": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+      "before_nodes": 2,
+      "after_nodes": 3,
+      "join_ms": 877,
+      "peer_graph": [
+        "A-B",
+        "A-C"
+      ],
+      "eligible_b": {
+        "state": "ready",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "OS_MISMATCH",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "ARTIFACT_KIND_UNSUPPORTED",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "EVIDENCE_NOT_AUTHORIZED",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "GIT_COMMIT_UNAVAILABLE",
+            "observed_at": 1797064672,
+            "passed": true
+          }
+        ]
+      },
+      "blocked_c": {
+        "state": "blocked",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "OS_MISMATCH",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "ARTIFACT_KIND_UNSUPPORTED",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "EVIDENCE_NOT_AUTHORIZED",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+            "observed_at": 1797064672,
+            "passed": true
+          },
+          {
+            "code": "GIT_COMMIT_UNAVAILABLE",
+            "observed_at": 1797064672,
+            "passed": false
+          }
+        ]
+      }
+    },
+    "M2": {
+      "state": "passed",
+      "missing_sdk": {
+        "state": "blocked",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797064687,
+            "passed": true
+          },
+          {
+            "code": "OS_MISMATCH",
+            "observed_at": 1797064687,
+            "passed": true
+          },
+          {
+            "code": "ARTIFACT_KIND_UNSUPPORTED",
+            "observed_at": 1797064687,
+            "passed": true
+          },
+          {
+            "code": "EVIDENCE_NOT_AUTHORIZED",
+            "observed_at": 1797064687,
+            "passed": true
+          },
+          {
+            "code": "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+            "observed_at": 1797064687,
+            "passed": true
+          },
+          {
+            "code": "GIT_COMMIT_UNAVAILABLE",
+            "observed_at": 1797064688,
+            "passed": true
+          },
+          {
+            "code": "TOOLCHAIN_UNAVAILABLE",
+            "observed_at": 1797064688,
+            "passed": false
+          }
+        ]
+      },
+      "wrong_recipe": {
+        "state": "blocked",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797064688,
+            "passed": true
+          },
+          {
+            "code": "OS_MISMATCH",
+            "observed_at": 1797064688,
+            "passed": true
+          },
+          {
+            "code": "TEST_RECIPE_NOT_AUTHORIZED",
+            "observed_at": 1797064688,
+            "passed": false
+          }
+        ]
+      },
+      "unrelated_project_available": false,
+      "fix": {
+        "request_id": "49891349-64ee-4f7e-8a98-8c5e9093b46a",
+        "session_id": "66ee7994-4c37-42f8-ad88-41daa9ecaecc",
+        "turn_id": "edc61f2e-f3af-43d0-b388-d4eb281872c3",
+        "acp_session_id": "9276ad07-29e9-47a0-a8aa-0fe46d9b2e55",
+        "executor": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+        "sent_without_target_ids": true,
+        "verified_exact_reply": "HMESH_E3BDD11E959644A3B7552CC6 Math.round",
+        "answer": "Math.round",
+        "receiver_starts": 1,
+        "other_records": 0
+      },
+      "after_fetch_missing_sdk": {
+        "state": "blocked",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797064716,
+            "passed": true
+          },
+          {
+            "code": "OS_MISMATCH",
+            "observed_at": 1797064716,
+            "passed": true
+          },
+          {
+            "code": "ARTIFACT_KIND_UNSUPPORTED",
+            "observed_at": 1797064716,
+            "passed": true
+          },
+          {
+            "code": "EVIDENCE_NOT_AUTHORIZED",
+            "observed_at": 1797064716,
+            "passed": true
+          },
+          {
+            "code": "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+            "observed_at": 1797064716,
+            "passed": true
+          },
+          {
+            "code": "GIT_COMMIT_UNAVAILABLE",
+            "observed_at": 1797064717,
+            "passed": true
+          },
+          {
+            "code": "TOOLCHAIN_UNAVAILABLE",
+            "observed_at": 1797064717,
+            "passed": false
+          }
+        ]
+      }
+    },
+    "M3": {
+      "state": "passed",
+      "approval": "PENDING_APPROVAL",
+      "patch_path": [
+        "src/rate.mjs"
+      ],
+      "baseline": {
+        "tests": {
+          "total": 3,
+          "failed": 1
+        },
+        "failures": [
+          "half-up-and-boundaries"
+        ],
+        "exit_code": 1
+      },
+      "change": "Math.floor → Math.round",
+      "request_id": "90f13a6f-c348-4b50-98f6-53d081f30764",
+      "commit": "0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8",
+      "input_sha256": "fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d",
+      "attempt_id": "d0d98562-f1bb-4e7a-a199-a9be9d84b524",
+      "sha256": "1e38a7ed792fce2c7746c1c63a9dfb29d03e38f422136295d686cc63d9338e0d",
+      "exit_code": 0,
+      "counts": {
+        "total": 3,
+        "failed": 0
+      },
+      "target": "B",
+      "workspace": "git-worktree",
+      "attempts": 1,
+      "other_staged": 0
+    },
+    "M4": {
+      "state": "passed",
+      "injection": "A-B only",
+      "disconnected": "executor_unreachable",
+      "c_available": true,
+      "completed_while_offline": "SUCCEEDED",
+      "starts": 1,
+      "request_id": "97c0e2a0-7d2d-4393-8f7f-66c91a4656cc",
+      "commit": "0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8",
+      "input_sha256": "fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d",
+      "attempt_id": "68ae9ce9-665c-42d3-b090-11972ac312c9",
+      "sha256": "c799c1e9cb05e0fd81d87b34a4238eac00f15b8686e8ef31f657d913d3b8c9c8",
+      "exit_code": 0,
+      "counts": {
+        "total": 3,
+        "failed": 0
+      },
+      "target": "B",
+      "workspace": "git-worktree",
+      "attempts": 1,
+      "other_staged": 0
+    },
+    "M5": {
+      "state": "passed",
+      "request_id": "d1f699cf-6bcd-40d7-892f-fa07673cf05a",
+      "preflight_before": true,
+      "after_revoke": "preflight_blocked",
+      "rediscovery": {
+        "state": "blocked",
+        "checks": [
+          {
+            "code": "NATIVE_RECEIVER_NOT_AUTHORIZED",
+            "passed": false
+          }
+        ]
+      },
+      "executor_tasks": 0,
+      "inputs": 0
+    },
+    "M6": {
+      "state": "passed",
+      "first_result": "PEER_UNREACHABLE",
+      "restored": "PENDING_APPROVAL",
+      "c_also_eligible": true,
+      "retry_same_attempt": true,
+      "request_id": "6228c7e2-5e05-4752-b85c-8d0c28db8590",
+      "commit": "0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8",
+      "input_sha256": "fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d",
+      "attempt_id": "088bdfaf-456c-4b8d-becf-8dc163edb326",
+      "sha256": "cac748a48c0700d64c9ab34a415326e3fe44e283d15e87f4faf88efccf001a4e",
+      "exit_code": 0,
+      "counts": {
+        "total": 3,
+        "failed": 0
+      },
+      "target": "B",
+      "workspace": "git-worktree",
+      "attempts": 1,
+      "other_staged": 0
+    },
+    "M7": {
+      "state": "passed",
+      "b_initial": "unreachable",
+      "b_expired": "stale",
+      "expiry_observed_ms": 17289,
+      "b_candidates": 0,
+      "selected_c": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+      "session": {
+        "request_id": "e24fc4de-93bc-48b5-a0fc-0ef577929759",
+        "session_id": "80e4b1f2-431c-4ad9-ba5a-5efbf72fb8b2",
+        "turn_id": "fea51a6c-8eab-4b9f-8283-4a96c0209d88",
+        "acp_session_id": "d581cfb6-dc73-4563-af38-57f63c227f59",
+        "executor": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+        "sent_without_target_ids": true,
+        "verified_exact_reply": "HMESH_129ADC486F7F4DAE8333B17E 11",
+        "answer": "11",
+        "receiver_starts": 1,
+        "other_records": 0
+      },
+      "request_id": "2cf2e232-20ac-4075-a4b3-fc0b62612ab7",
+      "commit": "0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8",
+      "input_sha256": "fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d",
+      "attempt_id": "514107b9-5aca-4996-a04b-83dca8273e87",
+      "sha256": "9e2b845f768166c47da08d0114c3cc9fe1d3fbab5c3f0efd6c632d7eaabb03cb",
+      "exit_code": 0,
+      "counts": {
+        "total": 3,
+        "failed": 0
+      },
+      "target": "C",
+      "workspace": "git-worktree",
+      "attempts": 1,
+      "other_staged": 0
+    }
+  },
+  "pi": [
+    {
+      "step": "M1",
+      "calls": [
+        {
+          "name": "mesh_find_candidates",
+          "operation": "test",
+          "at": 1797064685299,
+          "error": null,
+          "candidates": [
+            {
+              "node_id": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+              "agent_id": "369e3f28-321a-4da2-840d-75d8cdfde788",
+              "state": "blocked",
+              "blocked": [
+                "GIT_COMMIT_UNAVAILABLE"
+              ]
+            },
+            {
+              "node_id": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+              "agent_id": "08e29644-d817-49a0-9f8a-64de952f8bf3",
+              "state": "ready",
+              "blocked": []
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 943,
+          "output": 153,
+          "cache_read": 256,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "stop",
+          "input": 1255,
+          "output": 25,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      ],
+      "prompt_sha256": "71e2b528f02fde559fe03cfca1263924d86fc2017fc2240bb0a042e628ad58ac",
+      "exit": 0,
+      "final_sha256": "ca31bf268101a3ecb1359c8ea5d289c734e35e98cb67dfed51a37b9c1b405c29",
+      "selected": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3"
+    },
+    {
+      "step": "M2",
+      "calls": [
+        {
+          "name": "mesh_find_candidates",
+          "operation": "session",
+          "at": 1797064690011,
+          "error": null,
+          "candidates": [
+            {
+              "node_id": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+              "agent_id": "369e3f28-321a-4da2-840d-75d8cdfde788",
+              "state": "blocked",
+              "blocked": [
+                "NATIVE_RECEIVER_NOT_AUTHORIZED"
+              ]
+            },
+            {
+              "node_id": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+              "agent_id": "08e29644-d817-49a0-9f8a-64de952f8bf3",
+              "state": "ready",
+              "blocked": []
+            }
+          ]
+        },
+        {
+          "name": "mesh_send",
+          "request_id": "49891349-64ee-4f7e-8a98-8c5e9093b46a",
+          "target": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3/08e29644-d817-49a0-9f8a-64de952f8bf3",
+          "at": 1797064691676,
+          "error": null,
+          "status": "running",
+          "observation": "confirmed",
+          "reply_request_id": "49891349-64ee-4f7e-8a98-8c5e9093b46a",
+          "node_id": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+          "session_id": "66ee7994-4c37-42f8-ad88-41daa9ecaecc",
+          "done": false
+        },
+        {
+          "name": "mesh_wait",
+          "request_id": "49891349-64ee-4f7e-8a98-8c5e9093b46a",
+          "at": 1797064693056,
+          "error": null,
+          "status": "completed",
+          "observation": "confirmed",
+          "reply_request_id": "49891349-64ee-4f7e-8a98-8c5e9093b46a",
+          "node_id": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+          "session_id": "66ee7994-4c37-42f8-ad88-41daa9ecaecc",
+          "done": true
+        }
+      ],
+      "turns": [
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 1022,
+          "output": 94,
+          "cache_read": 896,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 730,
+          "output": 316,
+          "cache_read": 1920,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 252,
+          "output": 88,
+          "cache_read": 2944,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "stop",
+          "input": 342,
+          "output": 19,
+          "cache_read": 3200,
+          "cache_write": 0
+        }
+      ],
+      "prompt_sha256": "9d8db245793c121e38fc72652b51ae6bfa45978d109706c4595a7d81fd048fa3",
+      "exit": 0,
+      "final_sha256": "6e3201423e61415eb566c4503bd04ab50cd8c0417014fbb1f4ec2e8555797807"
+    },
+    {
+      "step": "M3",
+      "calls": [
+        {
+          "name": "mesh_preflight_task",
+          "request_id": "90f13a6f-c348-4b50-98f6-53d081f30764",
+          "target": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+          "at": 1797064703512,
+          "error": null,
+          "ready": true
+        },
+        {
+          "name": "mesh_submit_task",
+          "request_id": "90f13a6f-c348-4b50-98f6-53d081f30764",
+          "target": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3",
+          "at": 1797064706766,
+          "error": null,
+          "status": "PENDING_APPROVAL",
+          "observation": "confirmed",
+          "reply_request_id": "90f13a6f-c348-4b50-98f6-53d081f30764",
+          "node_id": "f8d61a5e-ce06-4edc-9b3f-fccbec68fce3"
+        }
+      ],
+      "turns": [
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 3167,
+          "output": 759,
+          "cache_read": 512,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 663,
+          "output": 759,
+          "cache_read": 4352,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "stop",
+          "input": 171,
+          "output": 35,
+          "cache_read": 5760,
+          "cache_write": 0
+        }
+      ],
+      "prompt_sha256": "d2cca8441309697fd006dc4f2060d81b6eecb7f094d0bf6ba49171f2f04610bf",
+      "exit": 0,
+      "final_sha256": "45793c544b60c0b01d2e625662009c55840a8aff1fec204a50fdd9b220c15c72"
+    },
+    {
+      "step": "M7",
+      "calls": [
+        {
+          "name": "mesh_find_candidates",
+          "operation": "test",
+          "at": 1797064766158,
+          "error": null,
+          "candidates": [
+            {
+              "node_id": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+              "agent_id": "369e3f28-321a-4da2-840d-75d8cdfde788",
+              "state": "ready",
+              "blocked": []
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 175,
+          "output": 153,
+          "cache_read": 1024,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "stop",
+          "input": 886,
+          "output": 23,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      ],
+      "prompt_sha256": "71e2b528f02fde559fe03cfca1263924d86fc2017fc2240bb0a042e628ad58ac",
+      "exit": 0,
+      "final_sha256": "f409bc1444ca335f284a6263445bb7ba91ad9b92e801667fd24f8ad97cd386b4",
+      "selected": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b"
+    },
+    {
+      "step": "M7",
+      "calls": [
+        {
+          "name": "mesh_preflight_task",
+          "request_id": "2cf2e232-20ac-4075-a4b3-fc0b62612ab7",
+          "target": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+          "at": 1797064771635,
+          "error": null,
+          "ready": true
+        },
+        {
+          "name": "mesh_submit_task",
+          "request_id": "2cf2e232-20ac-4075-a4b3-fc0b62612ab7",
+          "target": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+          "at": 1797064774577,
+          "error": null,
+          "status": "PENDING_APPROVAL",
+          "observation": "confirmed",
+          "reply_request_id": "2cf2e232-20ac-4075-a4b3-fc0b62612ab7",
+          "node_id": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b"
+        }
+      ],
+      "turns": [
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 717,
+          "output": 753,
+          "cache_read": 2944,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 632,
+          "output": 750,
+          "cache_read": 4352,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "stop",
+          "input": 256,
+          "output": 51,
+          "cache_read": 5632,
+          "cache_write": 0
+        }
+      ],
+      "prompt_sha256": "4f739776d9e2f8e675d6864bdb56c92327c9ad12c753415ecbf2dd4395f40aab",
+      "exit": 0,
+      "final_sha256": "e52fafb295104726ba0bb898ec73a6ab15be0b0d82b2dc9bb76c736f30417bcc"
+    },
+    {
+      "step": "M7",
+      "calls": [
+        {
+          "name": "mesh_find_candidates",
+          "operation": "session",
+          "at": 1797064784696,
+          "error": null,
+          "candidates": [
+            {
+              "node_id": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+              "agent_id": "369e3f28-321a-4da2-840d-75d8cdfde788",
+              "state": "ready",
+              "blocked": []
+            }
+          ]
+        },
+        {
+          "name": "mesh_send",
+          "request_id": "e24fc4de-93bc-48b5-a0fc-0ef577929759",
+          "target": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b/369e3f28-321a-4da2-840d-75d8cdfde788",
+          "at": 1797064786023,
+          "error": null,
+          "status": "running",
+          "observation": "confirmed",
+          "reply_request_id": "e24fc4de-93bc-48b5-a0fc-0ef577929759",
+          "node_id": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+          "session_id": "80e4b1f2-431c-4ad9-ba5a-5efbf72fb8b2",
+          "done": false
+        },
+        {
+          "name": "mesh_wait",
+          "request_id": "e24fc4de-93bc-48b5-a0fc-0ef577929759",
+          "at": 1797064786664,
+          "error": null,
+          "status": "completed",
+          "observation": "confirmed",
+          "reply_request_id": "e24fc4de-93bc-48b5-a0fc-0ef577929759",
+          "node_id": "7eb80ed1-bbad-4ed6-8c8f-14c30512096b",
+          "session_id": "80e4b1f2-431c-4ad9-ba5a-5efbf72fb8b2",
+          "done": true
+        }
+      ],
+      "turns": [
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 344,
+          "output": 95,
+          "cache_read": 1536,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 485,
+          "output": 271,
+          "cache_read": 1920,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "toolUse",
+          "input": 349,
+          "output": 84,
+          "cache_read": 2560,
+          "cache_write": 0
+        },
+        {
+          "model": "deepseek-v4-flash",
+          "provider": "deepseek",
+          "reason": "stop",
+          "input": 310,
+          "output": 19,
+          "cache_read": 2944,
+          "cache_write": 0
+        }
+      ],
+      "prompt_sha256": "27d0bd233999ec1ca717621c4a9cd05dde3c736aaf85f02545a1adcc92750817",
+      "exit": 0,
+      "final_sha256": "697fd0ae97a9554f6ec58b6cf3ff77ca542dc396af7c10c4f58ad6e10a1c2c62"
+    }
+  ],
+  "stage": "done",
+  "client_versions": {
+    "pi": "1.4.0",
+    "dsh": "0.2.2-rc.5"
+  },
+  "checkouts_unchanged": true,
+  "state": "passed",
+  "stopped": true,
+  "finished_at": "2026-12-12T08:39:52.112Z"
+}

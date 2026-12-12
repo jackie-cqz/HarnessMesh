@@ -1,0 +1,860 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HarnessMesh · Mac 三节点验收</title><link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj4KICA8c3R5bGU+CiAgICBwYXRoIHsgZmlsbDogIzBhMGEwYSB9CiAgICBAbWVkaWEgKHByZWZlcnMtY29sb3Itc2NoZW1lOiBkYXJrKSB7IHBhdGggeyBmaWxsOiAjZmFmYWZhIH0gfQogIDwvc3R5bGU+CiAgPHBhdGggZD0iTTMgMTggMjUgNnY0M2wyMS0xMnYyMkwyNSA3MXYxNUwzIDk4WiBNNTQgMzJsMjEtMTJ2LTdMOTcgMXY3OEw3NSA5MVY0Mkw1NCA1NFoiLz4KPC9zdmc+Cg=="><style>
+:root{color-scheme:light dark;--bg:#f7f8fa;--surface:#fff;--ink:#1a2430;--sub:#566475;--border:#dee4e8;--green:#066451;--tint:#ddf6ec;--code:#f4f6f7}
+@media(prefers-color-scheme:dark){:root{--bg:#101316;--surface:#191e22;--ink:#edf2f5;--sub:#a7b3c0;--border:#323a41;--green:#74dfb4;--tint:#123c31;--code:#13171a}}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--bg);font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:1020px;margin:auto;padding:24px 28px 60px}header,.row,.brand,.flow,summary{display:flex;align-items:center;gap:12px}header,.row{justify-content:space-between;flex-wrap:wrap}header{padding-bottom:16px;border-bottom:1px solid var(--border)}.brand{font-size:18px;font-weight:680;gap:8px}h1,h2,p{margin:0}h1{font-size:28px;letter-spacing:-.5px}h2{font-size:18px;margin:24px 0 10px}.intro{padding:26px 0 18px}p,small,header time,.sub{color:var(--sub)}p{margin-top:6px}small,time{font-size:13px}a,.good{color:var(--green)}a{text-underline-offset:3px}.tag{font:600 14px/1.6 -apple-system,sans-serif;color:var(--green);background:var(--tint);padding:4px 12px;border-radius:20px}.panel,.flow{background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden}.flow{display:grid;grid-template-columns:1fr 56px 1fr 1fr;gap:12px;padding:18px 22px}.flow b,.flow small{display:block}.flow b{font-size:16px}.flow div:last-child{border-left:1px solid var(--border);padding-left:18px}.flow svg{width:100%;color:var(--green)}details+details{border-top:1px solid var(--border)}summary{cursor:pointer;padding:16px 20px;list-style:none}summary::-webkit-details-marker{display:none}summary:hover{background:var(--code)}summary:after{content:'+';font:20px/1 monospace;color:var(--sub)}details[open]>summary:after{content:'−'}summary span:nth-child(2){flex:1;min-width:0}summary small{display:block;margin-top:2px;font-size:14px}summary em{font:600 13px/1.3 ui-monospace,monospace;color:var(--green);letter-spacing:.4px}.inside{padding:0 20px 16px}.inside p{overflow-wrap:anywhere}.mono,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}pre{padding:14px 16px;border-radius:9px;background:var(--code);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;margin:10px 0 0;max-height:340px;overflow:auto}.stats{overflow-x:auto}table{width:100%;white-space:nowrap;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{font-size:14px;text-align:right;padding:10px 16px}th{font-weight:500;color:var(--sub)}td:first-child,th:first-child{text-align:left}tr+tr{border-top:1px solid var(--border)}footer{margin-top:24px;border-top:1px solid var(--border);padding-top:14px;font-size:13px;color:var(--sub)}.stack{padding-top:12px} @media(max-width:680px){main{padding:16px 12px}h1{font-size:23px}.flow{grid-template-columns:1fr;gap:10px;padding:13px}.flow svg{display:none}.flow div:last-child{border:0;padding:0}summary{align-items:flex-start;gap:8px;padding:14px 12px}summary em{padding-top:5px}summary:after{padding-top:3px}.inside{padding:0 12px 14px}summary .good{display:none}}
+</style><main>
+<header><span class="brand"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj4KICA8c3R5bGU+CiAgICBwYXRoIHsgZmlsbDogIzBhMGEwYSB9CiAgICBAbWVkaWEgKHByZWZlcnMtY29sb3Itc2NoZW1lOiBkYXJrKSB7IHBhdGggeyBmaWxsOiAjZmFmYWZhIH0gfQogIDwvc3R5bGU+CiAgPHBhdGggZD0iTTMgMTggMjUgNnY0M2wyMS0xMnYyMkwyNSA3MXYxNUwzIDk4WiBNNTQgMzJsMjEtMTJ2LTdMOTcgMXY3OEw3NSA5MVY0Mkw1NCA1NFoiLz4KPC9zdmc+Cg==" width="23" height="23" alt="">HarnessMesh</span><time>2026 年 12 月 12 日　16:37 – 16:39 上海时间</time></header>
+<section class="intro"><div class="row"><h1>Mac 三节点真实模型联调</h1><span class="tag">✓　7 / 7 通过</span></div>
+<p>Pi 先选中有指定 Git 版本的 B。B 下线后，Pi 重新发现 C 并送出新请求。已由 B 受理的任务始终由 B 交付。</p></section>
+<section class="flow"><div><b>A　Pi 1.4.0</b><small>发起 4 个测试、2 个会话</small></div>
+<svg aria-label="A 分别连接 B 和 C" viewBox="0 0 60 44" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 22H16Q24 22 24 14Q24 6 32 6H56M16 22Q24 22 24 30Q24 38 32 38H56M50 1L56 6L50 11M50 33L56 38L50 43"/></svg>
+<div><b>B　DeepSeek Harness</b><small>首选 · 3 个测试、1 个会话</small></div><div><b>C　DeepSeek Harness</b><small>补齐版本后 · 1 个测试、1 个会话</small></div></section>
+<p><small>同一台 Mac 的三个独立身份、数据目录与 Git 仓库。A 分别与 B、C 通过回环 mTLS 配对。DSH 0.2.2-rc.5，模型为 deepseek-v4-flash。</small></p>
+<h2>逐项结果</h2><section class="panel"><details><summary><em>M1</em><span><b>发现新增节点，按 Git 版本选择目标</b><small>授权后 877 毫秒首次观测到 C。C 缺少指定提交，Pi 在没有预设节点 ID 的情况下选中 B。</small></span><span class="good">通过</span></summary><div class="inside"><p>A 先发现 B，再与 C 配对并刷新目录。这里只测到本轮查询时延，不能据此推算跨机发现时延。</p><pre>{
+  &quot;result&quot;: {
+    &quot;state&quot;: &quot;passed&quot;,
+    &quot;pi_selected&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+    &quot;before_nodes&quot;: 2,
+    &quot;after_nodes&quot;: 3,
+    &quot;join_ms&quot;: 877,
+    &quot;peer_graph&quot;: [
+      &quot;A-B&quot;,
+      &quot;A-C&quot;
+    ],
+    &quot;eligible_b&quot;: {
+      &quot;state&quot;: &quot;ready&quot;,
+      &quot;checks&quot;: [
+        {
+          &quot;code&quot;: &quot;AUTHORIZED&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;AGENT_AVAILABLE&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;PROJECT_BINDING_CHANGED&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;OS_MISMATCH&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;ARTIFACT_KIND_UNSUPPORTED&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;EVIDENCE_NOT_AUTHORIZED&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;TEST_CHECKER_CHANGED_OR_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;GIT_COMMIT_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        }
+      ]
+    },
+    &quot;blocked_c&quot;: {
+      &quot;state&quot;: &quot;blocked&quot;,
+      &quot;checks&quot;: [
+        {
+          &quot;code&quot;: &quot;AUTHORIZED&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;AGENT_AVAILABLE&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;PROJECT_BINDING_CHANGED&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;OS_MISMATCH&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;ARTIFACT_KIND_UNSUPPORTED&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;EVIDENCE_NOT_AUTHORIZED&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;TEST_CHECKER_CHANGED_OR_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;GIT_COMMIT_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064672,
+          &quot;passed&quot;: false
+        }
+      ]
+    }
+  },
+  &quot;pi_mcp&quot;: [
+    {
+      &quot;name&quot;: &quot;mesh_find_candidates&quot;,
+      &quot;operation&quot;: &quot;test&quot;,
+      &quot;at&quot;: 1797064685299,
+      &quot;error&quot;: null,
+      &quot;candidates&quot;: [
+        {
+          &quot;node_id&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+          &quot;agent_id&quot;: &quot;369e3f28-321a-4da2-840d-75d8cdfde788&quot;,
+          &quot;state&quot;: &quot;blocked&quot;,
+          &quot;blocked&quot;: [
+            &quot;GIT_COMMIT_UNAVAILABLE&quot;
+          ]
+        },
+        {
+          &quot;node_id&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+          &quot;agent_id&quot;: &quot;08e29644-d817-49a0-9f8a-64de952f8bf3&quot;,
+          &quot;state&quot;: &quot;ready&quot;,
+          &quot;blocked&quot;: []
+        }
+      ]
+    }
+  ]
+}</pre></div></details><details><summary><em>M2</em><span><b>检查执行条件，委派真实 DSH 会话</b><small>没有匹配的项目、配方修订或 Windows SDK 时，目录不提供合格目标。B 建议用 Math.round 修复舍入错误。</small></span><span class="good">通过</span></summary><div class="inside"><p>会话按逻辑项目、macOS 与接单授权筛选。固定任务另查 Git、测试配方、工件与工具链。C 补齐 Git 后再次验证 SDK 缺失。</p><pre>{
+  &quot;result&quot;: {
+    &quot;state&quot;: &quot;passed&quot;,
+    &quot;missing_sdk&quot;: {
+      &quot;state&quot;: &quot;blocked&quot;,
+      &quot;checks&quot;: [
+        {
+          &quot;code&quot;: &quot;AUTHORIZED&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;AGENT_AVAILABLE&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;PROJECT_BINDING_CHANGED&quot;,
+          &quot;observed_at&quot;: 1797064687,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;OS_MISMATCH&quot;,
+          &quot;observed_at&quot;: 1797064687,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;ARTIFACT_KIND_UNSUPPORTED&quot;,
+          &quot;observed_at&quot;: 1797064687,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;EVIDENCE_NOT_AUTHORIZED&quot;,
+          &quot;observed_at&quot;: 1797064687,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;TEST_CHECKER_CHANGED_OR_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064687,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;GIT_COMMIT_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064688,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;TOOLCHAIN_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064688,
+          &quot;passed&quot;: false
+        }
+      ]
+    },
+    &quot;wrong_recipe&quot;: {
+      &quot;state&quot;: &quot;blocked&quot;,
+      &quot;checks&quot;: [
+        {
+          &quot;code&quot;: &quot;AUTHORIZED&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;AGENT_AVAILABLE&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;PROJECT_BINDING_CHANGED&quot;,
+          &quot;observed_at&quot;: 1797064688,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;OS_MISMATCH&quot;,
+          &quot;observed_at&quot;: 1797064688,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;TEST_RECIPE_NOT_AUTHORIZED&quot;,
+          &quot;observed_at&quot;: 1797064688,
+          &quot;passed&quot;: false
+        }
+      ]
+    },
+    &quot;unrelated_project_available&quot;: false,
+    &quot;fix&quot;: {
+      &quot;request_id&quot;: &quot;49891349-64ee-4f7e-8a98-8c5e9093b46a&quot;,
+      &quot;session_id&quot;: &quot;66ee7994-4c37-42f8-ad88-41daa9ecaecc&quot;,
+      &quot;turn_id&quot;: &quot;edc61f2e-f3af-43d0-b388-d4eb281872c3&quot;,
+      &quot;acp_session_id&quot;: &quot;9276ad07-29e9-47a0-a8aa-0fe46d9b2e55&quot;,
+      &quot;executor&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+      &quot;sent_without_target_ids&quot;: true,
+      &quot;verified_exact_reply&quot;: &quot;HMESH_E3BDD11E959644A3B7552CC6 Math.round&quot;,
+      &quot;answer&quot;: &quot;Math.round&quot;,
+      &quot;receiver_starts&quot;: 1,
+      &quot;other_records&quot;: 0
+    },
+    &quot;after_fetch_missing_sdk&quot;: {
+      &quot;state&quot;: &quot;blocked&quot;,
+      &quot;checks&quot;: [
+        {
+          &quot;code&quot;: &quot;AUTHORIZED&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;AGENT_AVAILABLE&quot;,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;PROJECT_BINDING_CHANGED&quot;,
+          &quot;observed_at&quot;: 1797064716,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;OS_MISMATCH&quot;,
+          &quot;observed_at&quot;: 1797064716,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;ARTIFACT_KIND_UNSUPPORTED&quot;,
+          &quot;observed_at&quot;: 1797064716,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;EVIDENCE_NOT_AUTHORIZED&quot;,
+          &quot;observed_at&quot;: 1797064716,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;TEST_CHECKER_CHANGED_OR_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064716,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;GIT_COMMIT_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064717,
+          &quot;passed&quot;: true
+        },
+        {
+          &quot;code&quot;: &quot;TOOLCHAIN_UNAVAILABLE&quot;,
+          &quot;observed_at&quot;: 1797064717,
+          &quot;passed&quot;: false
+        }
+      ]
+    }
+  },
+  &quot;pi_mcp&quot;: [
+    {
+      &quot;name&quot;: &quot;mesh_find_candidates&quot;,
+      &quot;operation&quot;: &quot;session&quot;,
+      &quot;at&quot;: 1797064690011,
+      &quot;error&quot;: null,
+      &quot;candidates&quot;: [
+        {
+          &quot;node_id&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+          &quot;agent_id&quot;: &quot;369e3f28-321a-4da2-840d-75d8cdfde788&quot;,
+          &quot;state&quot;: &quot;blocked&quot;,
+          &quot;blocked&quot;: [
+            &quot;NATIVE_RECEIVER_NOT_AUTHORIZED&quot;
+          ]
+        },
+        {
+          &quot;node_id&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+          &quot;agent_id&quot;: &quot;08e29644-d817-49a0-9f8a-64de952f8bf3&quot;,
+          &quot;state&quot;: &quot;ready&quot;,
+          &quot;blocked&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;name&quot;: &quot;mesh_send&quot;,
+      &quot;request_id&quot;: &quot;49891349-64ee-4f7e-8a98-8c5e9093b46a&quot;,
+      &quot;target&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3/08e29644-d817-49a0-9f8a-64de952f8bf3&quot;,
+      &quot;at&quot;: 1797064691676,
+      &quot;error&quot;: null,
+      &quot;status&quot;: &quot;running&quot;,
+      &quot;observation&quot;: &quot;confirmed&quot;,
+      &quot;reply_request_id&quot;: &quot;49891349-64ee-4f7e-8a98-8c5e9093b46a&quot;,
+      &quot;node_id&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+      &quot;session_id&quot;: &quot;66ee7994-4c37-42f8-ad88-41daa9ecaecc&quot;,
+      &quot;done&quot;: false
+    },
+    {
+      &quot;name&quot;: &quot;mesh_wait&quot;,
+      &quot;request_id&quot;: &quot;49891349-64ee-4f7e-8a98-8c5e9093b46a&quot;,
+      &quot;at&quot;: 1797064693056,
+      &quot;error&quot;: null,
+      &quot;status&quot;: &quot;completed&quot;,
+      &quot;observation&quot;: &quot;confirmed&quot;,
+      &quot;reply_request_id&quot;: &quot;49891349-64ee-4f7e-8a98-8c5e9093b46a&quot;,
+      &quot;node_id&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+      &quot;session_id&quot;: &quot;66ee7994-4c37-42f8-ad88-41daa9ecaecc&quot;,
+      &quot;done&quot;: true
+    }
+  ]
+}</pre></div></details><details><summary><em>M3</em><span><b>交付未提交改动，核验测试工件</b><small>105 分的 10% 应四舍五入为 11 分。修改前 3 项中 1 项失败，修改后 3 项全过。</small></span><span class="good">通过</span></summary><div class="inside"><p>脚本核准 DSH 的建议并修改 A 临时项目。只冻结 src/rate.mjs。Pi 通过 MCP 预检和提交，脚本核对待批任务后批准，B 在独立工作树执行固定测试。检查包括舍入边界、未选中的本机备注与基准版本标记。</p><pre>diff --git a/src/rate.mjs b/src/rate.mjs
+index 3ffc4ef..ee69a4c 100644
+--- a/src/rate.mjs
++++ b/src/rate.mjs
+@@ -1 +1 @@
+-export const cents = (n, percent) =&gt; Math.floor(n * percent / 100);
++export const cents = (n, percent) =&gt; Math.round(n * percent / 100);
+</pre><p><a href="90f13a6f-c348-4b50-98f6-53d081f30764.json">查看工件 JSON</a>　<span class="mono">90f13a6f-c348-4b50-98f6-53d081f30764</span></p><pre>{
+  &quot;result&quot;: {
+    &quot;state&quot;: &quot;passed&quot;,
+    &quot;approval&quot;: &quot;PENDING_APPROVAL&quot;,
+    &quot;patch_path&quot;: [
+      &quot;src/rate.mjs&quot;
+    ],
+    &quot;baseline&quot;: {
+      &quot;tests&quot;: {
+        &quot;total&quot;: 3,
+        &quot;failed&quot;: 1
+      },
+      &quot;failures&quot;: [
+        &quot;half-up-and-boundaries&quot;
+      ],
+      &quot;exit_code&quot;: 1
+    },
+    &quot;change&quot;: &quot;Math.floor → Math.round&quot;,
+    &quot;request_id&quot;: &quot;90f13a6f-c348-4b50-98f6-53d081f30764&quot;,
+    &quot;commit&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+    &quot;input_sha256&quot;: &quot;fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d&quot;,
+    &quot;attempt_id&quot;: &quot;d0d98562-f1bb-4e7a-a199-a9be9d84b524&quot;,
+    &quot;sha256&quot;: &quot;1e38a7ed792fce2c7746c1c63a9dfb29d03e38f422136295d686cc63d9338e0d&quot;,
+    &quot;exit_code&quot;: 0,
+    &quot;counts&quot;: {
+      &quot;total&quot;: 3,
+      &quot;failed&quot;: 0
+    },
+    &quot;target&quot;: &quot;B&quot;,
+    &quot;workspace&quot;: &quot;git-worktree&quot;,
+    &quot;attempts&quot;: 1,
+    &quot;other_staged&quot;: 0
+  },
+  &quot;artifact&quot;: {
+    &quot;recipe&quot;: {
+      &quot;reference&quot;: {
+        &quot;recipe_id&quot;: &quot;invoice-cent-rounding&quot;,
+        &quot;revision&quot;: 1
+      },
+      &quot;agent_id&quot;: &quot;08e29644-d817-49a0-9f8a-64de952f8bf3&quot;,
+      &quot;project_id&quot;: &quot;invoice-4a8483&quot;,
+      &quot;checker_sha256&quot;: &quot;f216490e6e5aeecde34b1935086daeca14e7255097389e08cef40cdc9e018e8e&quot;
+    },
+    &quot;task_id&quot;: &quot;90f13a6f-c348-4b50-98f6-53d081f30764&quot;,
+    &quot;attempt_id&quot;: &quot;d0d98562-f1bb-4e7a-a199-a9be9d84b524&quot;,
+    &quot;executed_commit&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+    &quot;input_patch_sha256&quot;: &quot;fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d&quot;,
+    &quot;exit_code&quot;: 0,
+    &quot;verdict&quot;: &quot;passed&quot;,
+    &quot;tests&quot;: {
+      &quot;total&quot;: 3,
+      &quot;failed&quot;: 0
+    },
+    &quot;failures&quot;: [],
+    &quot;captured_at&quot;: 1797064715
+  },
+  &quot;pi_mcp&quot;: [
+    {
+      &quot;name&quot;: &quot;mesh_preflight_task&quot;,
+      &quot;request_id&quot;: &quot;90f13a6f-c348-4b50-98f6-53d081f30764&quot;,
+      &quot;target&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+      &quot;at&quot;: 1797064703512,
+      &quot;error&quot;: null,
+      &quot;ready&quot;: true
+    },
+    {
+      &quot;name&quot;: &quot;mesh_submit_task&quot;,
+      &quot;request_id&quot;: &quot;90f13a6f-c348-4b50-98f6-53d081f30764&quot;,
+      &quot;target&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+      &quot;at&quot;: 1797064706766,
+      &quot;error&quot;: null,
+      &quot;status&quot;: &quot;PENDING_APPROVAL&quot;,
+      &quot;observation&quot;: &quot;confirmed&quot;,
+      &quot;reply_request_id&quot;: &quot;90f13a6f-c348-4b50-98f6-53d081f30764&quot;,
+      &quot;node_id&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;
+    }
+  ]
+}</pre></div></details><details><summary><em>M4</em><span><b>断线后找回原结果</b><small>运行中隔离 A 与 B，C 仍可用。B 离线完成，重连后取回原执行的工件。</small></span><span class="good">通过</span></summary><div class="inside"><p>使用验收构建的双向链路故障注入。只影响 A–B 之间的已认证请求。B 的运行记录和任务数据库都只有一次启动。</p><p><a href="97c0e2a0-7d2d-4393-8f7f-66c91a4656cc.json">查看工件 JSON</a>　<span class="mono">97c0e2a0-7d2d-4393-8f7f-66c91a4656cc</span></p><pre>{
+  &quot;result&quot;: {
+    &quot;state&quot;: &quot;passed&quot;,
+    &quot;injection&quot;: &quot;A-B only&quot;,
+    &quot;disconnected&quot;: &quot;executor_unreachable&quot;,
+    &quot;c_available&quot;: true,
+    &quot;completed_while_offline&quot;: &quot;SUCCEEDED&quot;,
+    &quot;starts&quot;: 1,
+    &quot;request_id&quot;: &quot;97c0e2a0-7d2d-4393-8f7f-66c91a4656cc&quot;,
+    &quot;commit&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+    &quot;input_sha256&quot;: &quot;fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d&quot;,
+    &quot;attempt_id&quot;: &quot;68ae9ce9-665c-42d3-b090-11972ac312c9&quot;,
+    &quot;sha256&quot;: &quot;c799c1e9cb05e0fd81d87b34a4238eac00f15b8686e8ef31f657d913d3b8c9c8&quot;,
+    &quot;exit_code&quot;: 0,
+    &quot;counts&quot;: {
+      &quot;total&quot;: 3,
+      &quot;failed&quot;: 0
+    },
+    &quot;target&quot;: &quot;B&quot;,
+    &quot;workspace&quot;: &quot;git-worktree&quot;,
+    &quot;attempts&quot;: 1,
+    &quot;other_staged&quot;: 0
+  },
+  &quot;artifact&quot;: {
+    &quot;recipe&quot;: {
+      &quot;reference&quot;: {
+        &quot;recipe_id&quot;: &quot;invoice-cent-rounding&quot;,
+        &quot;revision&quot;: 1
+      },
+      &quot;agent_id&quot;: &quot;08e29644-d817-49a0-9f8a-64de952f8bf3&quot;,
+      &quot;project_id&quot;: &quot;invoice-4a8483&quot;,
+      &quot;checker_sha256&quot;: &quot;f216490e6e5aeecde34b1935086daeca14e7255097389e08cef40cdc9e018e8e&quot;
+    },
+    &quot;task_id&quot;: &quot;97c0e2a0-7d2d-4393-8f7f-66c91a4656cc&quot;,
+    &quot;attempt_id&quot;: &quot;68ae9ce9-665c-42d3-b090-11972ac312c9&quot;,
+    &quot;executed_commit&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+    &quot;input_patch_sha256&quot;: &quot;fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d&quot;,
+    &quot;exit_code&quot;: 0,
+    &quot;verdict&quot;: &quot;passed&quot;,
+    &quot;tests&quot;: {
+      &quot;total&quot;: 3,
+      &quot;failed&quot;: 0
+    },
+    &quot;failures&quot;: [],
+    &quot;captured_at&quot;: 1797064728
+  }
+}</pre></div></details><details><summary><em>M5</em><span><b>撤权使旧预检失效</b><small>预检成功后撤销 B 对该 Pi 的任务接单授权。使用原选择提交时被拦截，零任务、零输入。</small></span><span class="good">通过</span></summary><div class="inside"><p>重新查询显示 NATIVE_RECEIVER_NOT_AUTHORIZED。三份节点数据库中均没有这一请求的执行或输入记录。</p><pre>{
+  &quot;result&quot;: {
+    &quot;state&quot;: &quot;passed&quot;,
+    &quot;request_id&quot;: &quot;d1f699cf-6bcd-40d7-892f-fa07673cf05a&quot;,
+    &quot;preflight_before&quot;: true,
+    &quot;after_revoke&quot;: &quot;preflight_blocked&quot;,
+    &quot;rediscovery&quot;: {
+      &quot;state&quot;: &quot;blocked&quot;,
+      &quot;checks&quot;: [
+        {
+          &quot;code&quot;: &quot;NATIVE_RECEIVER_NOT_AUTHORIZED&quot;,
+          &quot;passed&quot;: false
+        }
+      ]
+    },
+    &quot;executor_tasks&quot;: 0,
+    &quot;inputs&quot;: 0
+  }
+}</pre></div></details><details><summary><em>M6</em><span><b>受理响应丢失时防止重复执行</b><small>B 持久受理后丢失响应。即使 C 恢复接单，原请求仍回到 B，重复提交返回同一次执行。</small></span><span class="good">通过</span></summary><div class="inside"><p>仅丢弃这个固定请求的一次响应。源端先收到 PEER_UNREACHABLE，按原 ID 查到 B 的待批记录。C 未收到该请求或输入。</p><p><a href="6228c7e2-5e05-4752-b85c-8d0c28db8590.json">查看工件 JSON</a>　<span class="mono">6228c7e2-5e05-4752-b85c-8d0c28db8590</span></p><pre>{
+  &quot;result&quot;: {
+    &quot;state&quot;: &quot;passed&quot;,
+    &quot;first_result&quot;: &quot;PEER_UNREACHABLE&quot;,
+    &quot;restored&quot;: &quot;PENDING_APPROVAL&quot;,
+    &quot;c_also_eligible&quot;: true,
+    &quot;retry_same_attempt&quot;: true,
+    &quot;request_id&quot;: &quot;6228c7e2-5e05-4752-b85c-8d0c28db8590&quot;,
+    &quot;commit&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+    &quot;input_sha256&quot;: &quot;fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d&quot;,
+    &quot;attempt_id&quot;: &quot;088bdfaf-456c-4b8d-becf-8dc163edb326&quot;,
+    &quot;sha256&quot;: &quot;cac748a48c0700d64c9ab34a415326e3fe44e283d15e87f4faf88efccf001a4e&quot;,
+    &quot;exit_code&quot;: 0,
+    &quot;counts&quot;: {
+      &quot;total&quot;: 3,
+      &quot;failed&quot;: 0
+    },
+    &quot;target&quot;: &quot;B&quot;,
+    &quot;workspace&quot;: &quot;git-worktree&quot;,
+    &quot;attempts&quot;: 1,
+    &quot;other_staged&quot;: 0
+  },
+  &quot;artifact&quot;: {
+    &quot;recipe&quot;: {
+      &quot;reference&quot;: {
+        &quot;recipe_id&quot;: &quot;invoice-cent-rounding&quot;,
+        &quot;revision&quot;: 1
+      },
+      &quot;agent_id&quot;: &quot;08e29644-d817-49a0-9f8a-64de952f8bf3&quot;,
+      &quot;project_id&quot;: &quot;invoice-4a8483&quot;,
+      &quot;checker_sha256&quot;: &quot;f216490e6e5aeecde34b1935086daeca14e7255097389e08cef40cdc9e018e8e&quot;
+    },
+    &quot;task_id&quot;: &quot;6228c7e2-5e05-4752-b85c-8d0c28db8590&quot;,
+    &quot;attempt_id&quot;: &quot;088bdfaf-456c-4b8d-becf-8dc163edb326&quot;,
+    &quot;executed_commit&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+    &quot;input_patch_sha256&quot;: &quot;fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d&quot;,
+    &quot;exit_code&quot;: 0,
+    &quot;verdict&quot;: &quot;passed&quot;,
+    &quot;tests&quot;: {
+      &quot;total&quot;: 3,
+      &quot;failed&quot;: 0
+    },
+    &quot;failures&quot;: [],
+    &quot;captured_at&quot;: 1797064742
+  }
+}</pre></div></details><details><summary><em>M7</em><span><b>B 下线，C 承接新请求</b><small>B 进程停止后立即不可选，17.29 秒后复查候选已清空。Pi 选择 C，测试 3 项全过，DSH 独立复算得 11 分。</small></span><span class="good">通过</span></summary><div class="inside"><p>C 在前一阶段仅补取了指定 Git 提交，日常检出保持不变。Pi 通过新查询、预检和提交把新任务交给 C，并发起第二个真实会话。</p><p><a href="2cf2e232-20ac-4075-a4b3-fc0b62612ab7.json">查看工件 JSON</a>　<span class="mono">2cf2e232-20ac-4075-a4b3-fc0b62612ab7</span></p><pre>{
+  &quot;result&quot;: {
+    &quot;state&quot;: &quot;passed&quot;,
+    &quot;b_initial&quot;: &quot;unreachable&quot;,
+    &quot;b_expired&quot;: &quot;stale&quot;,
+    &quot;expiry_observed_ms&quot;: 17289,
+    &quot;b_candidates&quot;: 0,
+    &quot;selected_c&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+    &quot;session&quot;: {
+      &quot;request_id&quot;: &quot;e24fc4de-93bc-48b5-a0fc-0ef577929759&quot;,
+      &quot;session_id&quot;: &quot;80e4b1f2-431c-4ad9-ba5a-5efbf72fb8b2&quot;,
+      &quot;turn_id&quot;: &quot;fea51a6c-8eab-4b9f-8283-4a96c0209d88&quot;,
+      &quot;acp_session_id&quot;: &quot;d581cfb6-dc73-4563-af38-57f63c227f59&quot;,
+      &quot;executor&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+      &quot;sent_without_target_ids&quot;: true,
+      &quot;verified_exact_reply&quot;: &quot;HMESH_129ADC486F7F4DAE8333B17E 11&quot;,
+      &quot;answer&quot;: &quot;11&quot;,
+      &quot;receiver_starts&quot;: 1,
+      &quot;other_records&quot;: 0
+    },
+    &quot;request_id&quot;: &quot;2cf2e232-20ac-4075-a4b3-fc0b62612ab7&quot;,
+    &quot;commit&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+    &quot;input_sha256&quot;: &quot;fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d&quot;,
+    &quot;attempt_id&quot;: &quot;514107b9-5aca-4996-a04b-83dca8273e87&quot;,
+    &quot;sha256&quot;: &quot;9e2b845f768166c47da08d0114c3cc9fe1d3fbab5c3f0efd6c632d7eaabb03cb&quot;,
+    &quot;exit_code&quot;: 0,
+    &quot;counts&quot;: {
+      &quot;total&quot;: 3,
+      &quot;failed&quot;: 0
+    },
+    &quot;target&quot;: &quot;C&quot;,
+    &quot;workspace&quot;: &quot;git-worktree&quot;,
+    &quot;attempts&quot;: 1,
+    &quot;other_staged&quot;: 0
+  },
+  &quot;artifact&quot;: {
+    &quot;recipe&quot;: {
+      &quot;reference&quot;: {
+        &quot;recipe_id&quot;: &quot;invoice-cent-rounding&quot;,
+        &quot;revision&quot;: 1
+      },
+      &quot;agent_id&quot;: &quot;369e3f28-321a-4da2-840d-75d8cdfde788&quot;,
+      &quot;project_id&quot;: &quot;invoice-bd40be&quot;,
+      &quot;checker_sha256&quot;: &quot;f216490e6e5aeecde34b1935086daeca14e7255097389e08cef40cdc9e018e8e&quot;
+    },
+    &quot;task_id&quot;: &quot;2cf2e232-20ac-4075-a4b3-fc0b62612ab7&quot;,
+    &quot;attempt_id&quot;: &quot;514107b9-5aca-4996-a04b-83dca8273e87&quot;,
+    &quot;executed_commit&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+    &quot;input_patch_sha256&quot;: &quot;fbc19396b289b3b88eb071a5f6fbd9fe4451ec9f5f7d3c6fe94c67d376bcec8d&quot;,
+    &quot;exit_code&quot;: 0,
+    &quot;verdict&quot;: &quot;passed&quot;,
+    &quot;tests&quot;: {
+      &quot;total&quot;: 3,
+      &quot;failed&quot;: 0
+    },
+    &quot;failures&quot;: [],
+    &quot;captured_at&quot;: 1797064783
+  },
+  &quot;pi_mcp&quot;: [
+    {
+      &quot;name&quot;: &quot;mesh_find_candidates&quot;,
+      &quot;operation&quot;: &quot;test&quot;,
+      &quot;at&quot;: 1797064766158,
+      &quot;error&quot;: null,
+      &quot;candidates&quot;: [
+        {
+          &quot;node_id&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+          &quot;agent_id&quot;: &quot;369e3f28-321a-4da2-840d-75d8cdfde788&quot;,
+          &quot;state&quot;: &quot;ready&quot;,
+          &quot;blocked&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;name&quot;: &quot;mesh_preflight_task&quot;,
+      &quot;request_id&quot;: &quot;2cf2e232-20ac-4075-a4b3-fc0b62612ab7&quot;,
+      &quot;target&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+      &quot;at&quot;: 1797064771635,
+      &quot;error&quot;: null,
+      &quot;ready&quot;: true
+    },
+    {
+      &quot;name&quot;: &quot;mesh_submit_task&quot;,
+      &quot;request_id&quot;: &quot;2cf2e232-20ac-4075-a4b3-fc0b62612ab7&quot;,
+      &quot;target&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+      &quot;at&quot;: 1797064774577,
+      &quot;error&quot;: null,
+      &quot;status&quot;: &quot;PENDING_APPROVAL&quot;,
+      &quot;observation&quot;: &quot;confirmed&quot;,
+      &quot;reply_request_id&quot;: &quot;2cf2e232-20ac-4075-a4b3-fc0b62612ab7&quot;,
+      &quot;node_id&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;
+    },
+    {
+      &quot;name&quot;: &quot;mesh_find_candidates&quot;,
+      &quot;operation&quot;: &quot;session&quot;,
+      &quot;at&quot;: 1797064784696,
+      &quot;error&quot;: null,
+      &quot;candidates&quot;: [
+        {
+          &quot;node_id&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+          &quot;agent_id&quot;: &quot;369e3f28-321a-4da2-840d-75d8cdfde788&quot;,
+          &quot;state&quot;: &quot;ready&quot;,
+          &quot;blocked&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;name&quot;: &quot;mesh_send&quot;,
+      &quot;request_id&quot;: &quot;e24fc4de-93bc-48b5-a0fc-0ef577929759&quot;,
+      &quot;target&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b/369e3f28-321a-4da2-840d-75d8cdfde788&quot;,
+      &quot;at&quot;: 1797064786023,
+      &quot;error&quot;: null,
+      &quot;status&quot;: &quot;running&quot;,
+      &quot;observation&quot;: &quot;confirmed&quot;,
+      &quot;reply_request_id&quot;: &quot;e24fc4de-93bc-48b5-a0fc-0ef577929759&quot;,
+      &quot;node_id&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+      &quot;session_id&quot;: &quot;80e4b1f2-431c-4ad9-ba5a-5efbf72fb8b2&quot;,
+      &quot;done&quot;: false
+    },
+    {
+      &quot;name&quot;: &quot;mesh_wait&quot;,
+      &quot;request_id&quot;: &quot;e24fc4de-93bc-48b5-a0fc-0ef577929759&quot;,
+      &quot;at&quot;: 1797064786664,
+      &quot;error&quot;: null,
+      &quot;status&quot;: &quot;completed&quot;,
+      &quot;observation&quot;: &quot;confirmed&quot;,
+      &quot;reply_request_id&quot;: &quot;e24fc4de-93bc-48b5-a0fc-0ef577929759&quot;,
+      &quot;node_id&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+      &quot;session_id&quot;: &quot;80e4b1f2-431c-4ad9-ba5a-5efbf72fb8b2&quot;,
+      &quot;done&quot;: true
+    }
+  ]
+}</pre></div></details></section><h2>实际用量与证据</h2><div class="panel stats"><table><tr><th>客户端</th><th>输入</th><th>输出</th><th>缓存读取</th><th>缓存写入</th></tr><tr><td>Pi · 本轮 18 条模型回复</td><td>12,699</td><td>4,447</td><td>45,312</td><td>0</td></tr><tr><td>DSH B · 运行验证</td><td>291</td><td>4</td><td>5,632</td><td>0</td></tr><tr><td>DSH B · 委派会话</td><td>7,421</td><td>77</td><td>384</td><td>0</td></tr><tr><td>DSH C · 运行验证</td><td>291</td><td>4</td><td>5,632</td><td>0</td></tr><tr><td>DSH C · 委派会话</td><td>475</td><td>61</td><td>7,296</td><td>0</td></tr></table></div><p><small>仅统计最终通过的一轮。Pi 读取原生事件，DSH 读取原生会话的 assistant/message，未重复计算流式分片。ACP 只提供上下文占用，未提供本轮费用。前两次调试产生的调用不在此表内。</small></p>
+<div class="stack"><section class="panel"><details><summary><span>独立复核 · 4 份工件逐字节一致，2 条会话匹配</span></summary><pre>{
+  &quot;independent_readback&quot;: true,
+  &quot;report_sha256&quot;: &quot;448198dbce9bb990a108f0c09a6c6f740f037afcffadf2b613b79ec9ee469144&quot;,
+  &quot;storage&quot;: {
+    &quot;A&quot;: {
+      &quot;bindings&quot;: 6,
+      &quot;executions&quot;: 0,
+      &quot;approvals&quot;: 0,
+      &quot;confirmed_inputs&quot;: 4,
+      &quot;snapshots&quot;: 0
+    },
+    &quot;B&quot;: {
+      &quot;bindings&quot;: 4,
+      &quot;executions&quot;: 4,
+      &quot;approvals&quot;: 3,
+      &quot;confirmed_inputs&quot;: 0,
+      &quot;snapshots&quot;: 3,
+      &quot;runner_starts&quot;: 3
+    },
+    &quot;C&quot;: {
+      &quot;bindings&quot;: 2,
+      &quot;executions&quot;: 2,
+      &quot;approvals&quot;: 1,
+      &quot;confirmed_inputs&quot;: 0,
+      &quot;snapshots&quot;: 1,
+      &quot;runner_starts&quot;: 1
+    }
+  },
+  &quot;artifacts&quot;: [
+    {
+      &quot;label&quot;: &quot;M3&quot;,
+      &quot;request_id&quot;: &quot;90f13a6f-c348-4b50-98f6-53d081f30764&quot;,
+      &quot;target&quot;: &quot;B&quot;,
+      &quot;attempts&quot;: 1,
+      &quot;bytes_equal&quot;: true,
+      &quot;sha256&quot;: &quot;1e38a7ed792fce2c7746c1c63a9dfb29d03e38f422136295d686cc63d9338e0d&quot;
+    },
+    {
+      &quot;label&quot;: &quot;M4&quot;,
+      &quot;request_id&quot;: &quot;97c0e2a0-7d2d-4393-8f7f-66c91a4656cc&quot;,
+      &quot;target&quot;: &quot;B&quot;,
+      &quot;attempts&quot;: 1,
+      &quot;bytes_equal&quot;: true,
+      &quot;sha256&quot;: &quot;c799c1e9cb05e0fd81d87b34a4238eac00f15b8686e8ef31f657d913d3b8c9c8&quot;
+    },
+    {
+      &quot;label&quot;: &quot;M6&quot;,
+      &quot;request_id&quot;: &quot;6228c7e2-5e05-4752-b85c-8d0c28db8590&quot;,
+      &quot;target&quot;: &quot;B&quot;,
+      &quot;attempts&quot;: 1,
+      &quot;bytes_equal&quot;: true,
+      &quot;sha256&quot;: &quot;cac748a48c0700d64c9ab34a415326e3fe44e283d15e87f4faf88efccf001a4e&quot;
+    },
+    {
+      &quot;label&quot;: &quot;M7&quot;,
+      &quot;request_id&quot;: &quot;2cf2e232-20ac-4075-a4b3-fc0b62612ab7&quot;,
+      &quot;target&quot;: &quot;C&quot;,
+      &quot;attempts&quot;: 1,
+      &quot;bytes_equal&quot;: true,
+      &quot;sha256&quot;: &quot;9e2b845f768166c47da08d0114c3cc9fe1d3fbab5c3f0efd6c632d7eaabb03cb&quot;
+    }
+  ],
+  &quot;sessions&quot;: [
+    {
+      &quot;request_id&quot;: &quot;49891349-64ee-4f7e-8a98-8c5e9093b46a&quot;,
+      &quot;acp_session_id&quot;: &quot;9276ad07-29e9-47a0-a8aa-0fe46d9b2e55&quot;,
+      &quot;node&quot;: &quot;B&quot;,
+      &quot;acp_usage&quot;: {
+        &quot;context&quot;: {
+          &quot;size&quot;: 1000000,
+          &quot;used&quot;: 7882
+        },
+        &quot;cost&quot;: null,
+        &quot;turn&quot;: null
+      },
+      &quot;reply_matches&quot;: true
+    },
+    {
+      &quot;request_id&quot;: &quot;e24fc4de-93bc-48b5-a0fc-0ef577929759&quot;,
+      &quot;acp_session_id&quot;: &quot;d581cfb6-dc73-4563-af38-57f63c227f59&quot;,
+      &quot;node&quot;: &quot;C&quot;,
+      &quot;acp_usage&quot;: {
+        &quot;context&quot;: {
+          &quot;size&quot;: 1000000,
+          &quot;used&quot;: 7832
+        },
+        &quot;cost&quot;: null,
+        &quot;turn&quot;: null
+      },
+      &quot;reply_matches&quot;: true
+    }
+  ],
+  &quot;pi&quot;: {
+    &quot;turns&quot;: 18,
+    &quot;tool_calls&quot;: 12,
+    &quot;input&quot;: 12699,
+    &quot;output&quot;: 4447,
+    &quot;cache_read&quot;: 45312,
+    &quot;cache_write&quot;: 0
+  },
+  &quot;dsh&quot;: [
+    {
+      &quot;node&quot;: &quot;B&quot;,
+      &quot;mode&quot;: &quot;verification&quot;,
+      &quot;model&quot;: &quot;deepseek-v4-flash&quot;,
+      &quot;inputTokens&quot;: 291,
+      &quot;outputTokens&quot;: 4,
+      &quot;cacheReadTokens&quot;: 5632,
+      &quot;cacheWriteTokens&quot;: 0,
+      &quot;totalTokens&quot;: 5927
+    },
+    {
+      &quot;node&quot;: &quot;B&quot;,
+      &quot;mode&quot;: &quot;session&quot;,
+      &quot;model&quot;: &quot;deepseek-v4-flash&quot;,
+      &quot;inputTokens&quot;: 7421,
+      &quot;outputTokens&quot;: 77,
+      &quot;cacheReadTokens&quot;: 384,
+      &quot;cacheWriteTokens&quot;: 0,
+      &quot;totalTokens&quot;: 7882
+    },
+    {
+      &quot;node&quot;: &quot;C&quot;,
+      &quot;mode&quot;: &quot;verification&quot;,
+      &quot;model&quot;: &quot;deepseek-v4-flash&quot;,
+      &quot;inputTokens&quot;: 291,
+      &quot;outputTokens&quot;: 4,
+      &quot;cacheReadTokens&quot;: 5632,
+      &quot;cacheWriteTokens&quot;: 0,
+      &quot;totalTokens&quot;: 5927
+    },
+    {
+      &quot;node&quot;: &quot;C&quot;,
+      &quot;mode&quot;: &quot;session&quot;,
+      &quot;model&quot;: &quot;deepseek-v4-flash&quot;,
+      &quot;inputTokens&quot;: 475,
+      &quot;outputTokens&quot;: 61,
+      &quot;cacheReadTokens&quot;: 7296,
+      &quot;cacheWriteTokens&quot;: 0,
+      &quot;totalTokens&quot;: 7832
+    }
+  ]
+}</pre></details><details><summary>节点身份、二进制摘要与调试说明</summary><div class="inside"><p>首次运行修正了临时 Pi 配置的环境变量引用。第二次修正了检查顺序，先确认 C 的 Git 阻塞，再补齐提交验证工具链。最后一轮使用全新隔离目录。</p><pre>{
+  &quot;nodes&quot;: {
+    &quot;A&quot;: {
+      &quot;node_id&quot;: &quot;37fd1bc1-7d32-4a8c-a2d4-994b25127627&quot;,
+      &quot;agent_id&quot;: &quot;64d067cc-2d45-46bd-9c6f-7a9f66b5ef48&quot;,
+      &quot;project&quot;: &quot;invoice-source&quot;,
+      &quot;profile&quot;: &quot;64d067cc-2d45-46bd-9c6f-7a9f66b5ef48&quot;,
+      &quot;base&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+      &quot;baseline&quot;: {
+        &quot;tests&quot;: {
+          &quot;total&quot;: 3,
+          &quot;failed&quot;: 1
+        },
+        &quot;failures&quot;: [
+          &quot;half-up-and-boundaries&quot;
+        ],
+        &quot;exit_code&quot;: 1
+      },
+      &quot;endpoint&quot;: &quot;https://127.0.0.1:51661&quot;
+    },
+    &quot;B&quot;: {
+      &quot;node_id&quot;: &quot;f8d61a5e-ce06-4edc-9b3f-fccbec68fce3&quot;,
+      &quot;agent_id&quot;: &quot;08e29644-d817-49a0-9f8a-64de952f8bf3&quot;,
+      &quot;project&quot;: &quot;invoice-4a8483&quot;,
+      &quot;profile&quot;: &quot;08e29644-d817-49a0-9f8a-64de952f8bf3&quot;,
+      &quot;base&quot;: &quot;0df96a0d2c92a2a6c9f126cc6fea7d84f7706ea8&quot;,
+      &quot;baseline&quot;: {
+        &quot;tests&quot;: {
+          &quot;total&quot;: 3,
+          &quot;failed&quot;: 1
+        },
+        &quot;failures&quot;: [
+          &quot;half-up-and-boundaries&quot;
+        ],
+        &quot;exit_code&quot;: 1
+      },
+      &quot;endpoint&quot;: &quot;https://127.0.0.1:51662&quot;,
+      &quot;verification&quot;: &quot;e2d1e657-9887-4b99-9764-c51d61f7060a&quot;,
+      &quot;verified&quot;: &quot;SUCCEEDED&quot;
+    },
+    &quot;C&quot;: {
+      &quot;node_id&quot;: &quot;7eb80ed1-bbad-4ed6-8c8f-14c30512096b&quot;,
+      &quot;agent_id&quot;: &quot;369e3f28-321a-4da2-840d-75d8cdfde788&quot;,
+      &quot;project&quot;: &quot;invoice-bd40be&quot;,
+      &quot;profile&quot;: &quot;369e3f28-321a-4da2-840d-75d8cdfde788&quot;,
+      &quot;base&quot;: &quot;aa9593032175d627168133b0391033ca08ee4bcf&quot;,
+      &quot;baseline&quot;: {
+        &quot;tests&quot;: {
+          &quot;total&quot;: 3,
+          &quot;failed&quot;: 2
+        },
+        &quot;failures&quot;: [
+          &quot;half-up-and-boundaries&quot;,
+          &quot;tested-commit-is-the-base&quot;
+        ],
+        &quot;exit_code&quot;: 1
+      },
+      &quot;endpoint&quot;: &quot;https://127.0.0.1:51663&quot;,
+      &quot;verification&quot;: &quot;a396a656-dd1a-4c08-921a-5ec61dbc1791&quot;,
+      &quot;verified&quot;: &quot;SUCCEEDED&quot;
+    }
+  },
+  &quot;binary_sha256&quot;: &quot;0f5b3c5bf5aec16dafa1aaf95dcfe8546e1fa89a396ad50413bd63a76db72d40&quot;,
+  &quot;started_at&quot;: &quot;2026-12-12T08:37:24.222Z&quot;,
+  &quot;finished_at&quot;: &quot;2026-12-12T08:39:52.112Z&quot;,
+  &quot;all_stopped&quot;: true
+}</pre></div></details></section></div>
+<footer>真实 Pi 通过 MCP 完成选择和正常派活，真实 DSH 通过 ACP 回答会话。固定测试由 Node.js 检查程序执行，故障与撤权由脚本直接调用 MCP 验证。未覆盖跨电脑网络、Windows SDK 正向匹配或物理断网。<p><a href="report.json">原始结果</a>　<a href="audit.json">独立核验</a>　<a href="invoice.patch">代码补丁</a></p></footer></main></html>
