@@ -113,17 +113,17 @@ Daemon 已运行时，`hmesh panel` 打开只读面板。如果管理面板已�
 
 `hmesh --json integrations list` 列出内置的 12 份集成清单。`hmesh --json integrations probe pi` 可检查本机 Pi 的可用能力和缺少的条件。每种接单方式都要单独验证。
 
-| 产品 | MCP 发起端接入 | 受管 ACP 接单 | 共享已打开的原生会话 |
+| 产品 | 受管 ACP 接单 | MCP 发起端接入 | 共享已打开的原生会话 |
 | --- | --- | --- | --- |
-| Pi | 预览后写入 | `pi-acp` | Pi 扩展 |
-| DeepSeek Harness | 写入 Web 配置 | `dsh --profile acp` | DSH Web 插件 |
-| Codex | 预览后写入 | `codex-acp` | — |
-| Claude Code | 预览后写入 | `claude-agent-acp` | — |
-| OpenCode | 预览后写入 | `opencode acp` | — |
-| Hermes Agent | 手动导入 | `hermes acp` | — |
-| Kimi Code CLI | 手动导入 | `kimi acp` | — |
-| MiniMax Code | 手动导入 | `mcode acp` | — |
-| ZCode、TRAE、Qoder、WorkBuddy | 手动导入 | — | — |
+| Pi | `pi-acp` | 预览后写入 | Pi 扩展 |
+| DeepSeek Harness | `dsh --profile acp` | 写入 Web 配置 | DSH Web 插件 |
+| Codex | `codex-acp` | 预览后写入 | — |
+| Claude Code | `claude-agent-acp` | 预览后写入 | — |
+| OpenCode | `opencode acp` | 预览后写入 | — |
+| Hermes Agent | `hermes acp` | 手动导入 | — |
+| Kimi Code CLI | `kimi acp` | 手动导入 | — |
+| MiniMax Code | `mcode acp` | 手动导入 | — |
+| ZCode、TRAE、Qoder、WorkBuddy | — | 手动导入 | — |
 
 「—」表示该集成未提供这一入口。Pi、Codex 和 Claude Code 的 ACP 适配器单独安装。DeepSeek Harness 需要 Node.js 24.9 或更高版本。其他 ACP 客户端可手动指定启动命令。[产品版本与限制](docs/integrations.md) · [安装适配器](docs/local-panel.md#安装-acp-适配器) · [手动接入 MCP](docs/mcp.md#手动接入)
 

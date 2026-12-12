@@ -113,17 +113,17 @@ Reply previews respect current permissions. The monitor shows reported tokens, c
 
 `hmesh --json integrations list` lists the 12 built-in manifests. Run `hmesh --json integrations probe pi` to see what this computer can use and which checks are missing. Each receiving mode requires separate verification.
 
-| Product | MCP setup for sending | Managed ACP receiver | Shared native window |
+| Product | Managed ACP receiver | MCP setup for sending | Shared native window |
 | --- | --- | --- | --- |
-| Pi | Review and apply | `pi-acp` | Pi extension |
-| DeepSeek Harness | Web profile patch | `dsh --profile acp` | DSH Web plugin |
-| Codex | Review and apply | `codex-acp` | — |
-| Claude Code | Review and apply | `claude-agent-acp` | — |
-| OpenCode | Review and apply | `opencode acp` | — |
-| Hermes Agent | Manual import | `hermes acp` | — |
-| Kimi Code CLI | Manual import | `kimi acp` | — |
-| MiniMax Code | Manual import | `mcode acp` | — |
-| ZCode, TRAE, Qoder, WorkBuddy | Manual import | — | — |
+| Pi | `pi-acp` | Review and apply | Pi extension |
+| DeepSeek Harness | `dsh --profile acp` | Web profile patch | DSH Web plugin |
+| Codex | `codex-acp` | Review and apply | — |
+| Claude Code | `claude-agent-acp` | Review and apply | — |
+| OpenCode | `opencode acp` | Review and apply | — |
+| Hermes Agent | `hermes acp` | Manual import | — |
+| Kimi Code CLI | `kimi acp` | Manual import | — |
+| MiniMax Code | `mcode acp` | Manual import | — |
+| ZCode, TRAE, Qoder, WorkBuddy | — | Manual import | — |
 
 A dash means the integration doesn't offer that entry point. Pi, Codex, and Claude Code use separate ACP adapters. DeepSeek Harness requires Node.js 24.9 or newer. You can register other ACP clients by command. [Versions and limits](docs/integrations.md) · [Install an adapter](docs/local-panel.md#安装-acp-适配器) · [Manual MCP setup](docs/mcp.md#手动接入)
 
