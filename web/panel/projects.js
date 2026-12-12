@@ -60,10 +60,14 @@ function since(rfc3339){const t=seconds(rfc3339);if(t===null)return '';const a=a
 // A name the daemon accepts: no control characters, at most 120 characters.
 function cleanTitle(text){return [...String(text||'').replace(/[\u0000-\u001f\u007f-\u009f]/g,' ').trim()].slice(0,120).join('').trim();}
 
+let projectListRead=0;
 async function readProjects(){
   if(!projectsSupported()||!access)return null;
-  try{proj.list=unwrap(await api('/projects'));proj.error=null;}
-  catch(e){proj.error=e;}
+  const read=++projectListRead;
+  try{
+    const list=unwrap(await api('/projects'));
+    if(read===projectListRead){proj.list=list;proj.error=null;}
+  }catch(e){if(read===projectListRead)proj.error=e;}
   return proj.list;
 }
 function projectFor(s,projects=proj.list||[]){
@@ -82,16 +86,24 @@ function sessionProjectName(s){
 function requestHistory(id,refresh=false){
   const known=proj.history.get(id);
   if(known?.state==='loading'||(known&&!refresh))return;
-  proj.history.set(id,{...known,state:'loading'});
-  proj.queue.push([id,refresh]);pumpHistory();
+  const pending={...known,state:'loading'};
+  proj.history.set(id,pending);
+  proj.queue.push([id,refresh,pending]);pumpHistory();
 }
 function pumpHistory(){
   // Each read starts the agents briefly; two projects at a time is plenty.
   while(proj.reading<2&&proj.queue.length){
-    const [id,refresh]=proj.queue.shift();proj.reading++;
+    const [id,refresh,pending]=proj.queue.shift();
+    // Removal or a fresh preview can supersede a queued or in-flight read.
+    if(proj.history.get(id)!==pending)continue;
+    proj.reading++;
     (async()=>{
-      try{const data=unwrap(await api(`/projects/${encodeURIComponent(id)}/history?refresh=${refresh}`,{signal:AbortSignal.timeout(90000)}));proj.history.set(id,{state:'ready',data});}
-      catch(e){proj.history.set(id,{state:'error',error:e,data:proj.history.get(id)?.data});}
+      try{
+        const data=unwrap(await api(`/projects/${encodeURIComponent(id)}/history?refresh=${refresh}`,{signal:AbortSignal.timeout(90000)}));
+        if(proj.history.get(id)===pending)proj.history.set(id,{state:'ready',data});
+      }catch(e){
+        if(proj.history.get(id)===pending)proj.history.set(id,{state:'error',error:e,data:pending.data});
+      }
       finally{proj.reading--;renderSessionList();pumpHistory();}
     })();
   }
@@ -349,7 +361,13 @@ async function removeProject(p){
   if(!await confirmAction('移除这个项目？',`${p.name}\n${p.path}\n只是从列表里拿掉，文件夹和里面的文件都不会动。`))return;
   try{
     unwrap(await api(`/projects/${encodeURIComponent(p.project_id)}/remove`,{method:'POST',body:'{}'}));
-    proj.history.delete(p.project_id);await readProjects();renderSessionList();toast(`已移除「${p.name}」`);
+    // A session update can redraw the sidebar before /projects responds.
+    // Drop the project and its history together so it cannot be queried again.
+    proj.list=proj.list.filter(item=>item.project_id!==p.project_id);
+    proj.history.delete(p.project_id);
+    proj.open.delete(p.project_id);
+    saveOpen();
+    await readProjects();renderSessionList();toast(`已移除「${p.name}」`);
   }catch(e){toast(`没有移除：${projectProblem(e)}`);}
 }
 function renameProject(p){
