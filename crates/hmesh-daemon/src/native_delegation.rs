@@ -54,6 +54,7 @@ async fn set_device_grant(
 ) -> ApiResult<DeviceGrant> {
     s.owner(&headers, &c)?;
     s.store.set_device_grant(peer, change.enabled)?;
+    s.agent_network.changed.notify_one();
     s.store.expire_revoked_tasks()?;
     reap(&s)?;
     Ok(Json(s.store.device_grant_status(peer)?))
@@ -354,6 +355,7 @@ pub(super) fn provision(
         let _ = fs::remove_file(path);
         return Err(error.into());
     }
+    s.agent_network.changed.notify_one();
     Ok(profile)
 }
 
@@ -468,6 +470,7 @@ async fn set_profile(
     let profile =
         s.store
             .set_native_scope(s.card().node_id, id, change.scope, change.discoverable)?;
+    s.agent_network.changed.notify_one();
     s.store.audit(
         None,
         "native.delegation.change",
@@ -505,19 +508,25 @@ async fn connect(
         return Ok(Json(json!({"connection_leases": false})));
     }
     let Some(id) = update.connection_id else {
-        return Ok(Json(json!(s.store.note_native_connection(profile)?)));
+        let profile = s.store.note_native_connection(profile)?;
+        s.agent_network.changed.notify_one();
+        return Ok(Json(json!(profile)));
     };
     let mut connections = s.native_connections.lock().unwrap();
     expire_connections(&mut connections);
     let key = (profile, id);
     if update.disconnected {
-        connections.remove(&key);
+        if connections.remove(&key).is_some() {
+            s.agent_network.changed.notify_one();
+        }
         return Ok(Json(json!(s.store.native_profile(profile)?)));
     }
     let value = if connections.contains_key(&key) {
         s.store.native_profile(profile)?
     } else {
-        s.store.note_native_connection(profile)?
+        let value = s.store.note_native_connection(profile)?;
+        s.agent_network.changed.notify_one();
+        value
     };
     connections.insert(key, std::time::Instant::now());
     let mut reply = json!(value);
@@ -733,6 +742,7 @@ async fn set_receiver(
             );
         }
     }
+    s.agent_network.changed.notify_one();
     s.store.audit(
         None,
         "native.receiver.change",
@@ -838,6 +848,10 @@ async fn set_discovery(
     s.owner(&h, &c)?;
     require_trusted(&s, id)?;
     s.store.set_native_discovery(id, request.enabled)?;
+    s.agent_network.changed.notify_one();
+    if !request.enabled {
+        s.agent_network.withdraw(id);
+    }
     if !request.enabled
         && let Ok(peer) = s.store.peer(id)
         && let Ok(client) = s.peer_client(&peer)
@@ -1047,6 +1061,9 @@ async fn control(
             .apply_native_start_checks(peer, local, &request.start_permits)?;
     }
     let discovery = s.store.native_discovery_enabled(peer)?;
+    if !discovery || !request.discovery {
+        s.agent_network.withdraw(peer);
+    }
     if discovery && (!request.discovery || request.cards.is_some()) {
         s.store
             .save_native_cards(peer, request.cards.as_deref().filter(|_| request.discovery))?;
@@ -1093,6 +1110,9 @@ async fn exchange(s: &AppState, peer: &Peer) -> Result<()> {
         s.store
             .save_native_cards(remote, reply.cards.as_deref().filter(|_| reply.discovery))?;
     }
+    if !discovery || !reply.discovery {
+        s.agent_network.withdraw(remote);
+    }
     request.revocations.clear();
     if discovery && reply.discovery {
         request.cards = Some(cards(s, remote)?);
@@ -1114,22 +1134,28 @@ async fn exchange(s: &AppState, peer: &Peer) -> Result<()> {
 pub(super) async fn run(s: AppState) {
     let mut stop = s.shutdown.subscribe();
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = stop.changed() => break,
-            _ = tick.tick() => {
-                sessions::reap_native_pending(&s);
-                sessions::reap_running_native_sessions(&s);
-                let Ok(peers)=s.store.peers() else { continue; };
-                let peers=peers.into_iter().filter(|peer| peer.status=="trusted" && s.reaches(peer));
-                use futures_util::{StreamExt,stream};
-                let state=&s;
-                let exchanges=stream::iter(peers).for_each_concurrent(8, |peer| async move {
-                    let _=tokio::time::timeout(std::time::Duration::from_secs(4),exchange(state,&peer)).await;
-                });
-                tokio::select! { _=stop.changed()=>break,_=exchanges=>{} }
-            }
+            _ = tick.tick() => {},
+            _ = s.agent_network.changed.notified() => {},
         }
+        sessions::reap_native_pending(&s);
+        sessions::reap_running_native_sessions(&s);
+        let Ok(peers) = s.store.peers() else {
+            continue;
+        };
+        let peers = peers
+            .into_iter()
+            .filter(|peer| peer.status == "trusted" && s.reaches(peer));
+        use futures_util::{StreamExt, stream};
+        let state = &s;
+        let exchanges = stream::iter(peers).for_each_concurrent(8, |peer| async move {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(4), exchange(state, &peer))
+                .await;
+        });
+        tokio::select! { _ = stop.changed() => break, _ = exchanges => {} }
     }
 }
 

@@ -105,7 +105,7 @@ fn legacy_pi(config: &AgentConfig) -> bool {
         })
 }
 
-fn executable_present(config: &AgentConfig) -> bool {
+pub(super) fn executable_present(config: &AgentConfig) -> bool {
     let Ok(executable) = hmesh_adapters::executable::resolve_configured_executable(config) else {
         return false;
     };

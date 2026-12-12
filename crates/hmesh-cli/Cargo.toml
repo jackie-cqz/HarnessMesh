@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+acceptance-faults = ["hmesh-daemon/acceptance-faults"]
+
 [[bin]]
 name = "hmesh"
 path = "src/main.rs"

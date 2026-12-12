@@ -160,7 +160,7 @@ try {
   assert(init.result?.protocolVersion === '2025-06-18', 'Client protocol version not honored');
   mcp.notify('notifications/initialized');
   const tools = (await mcp.request('tools/list', {})).result.tools.map(t => t.name);
-  assert(JSON.stringify(tools) === JSON.stringify(['mesh_list_agents', 'mesh_list_sessions', 'mesh_send', 'mesh_wait', 'mesh_get_session', 'mesh_cancel', 'mesh_close', 'mesh_report', 'mesh_list_test_recipes', 'mesh_preflight_task', 'mesh_submit_task', 'mesh_list_requests', 'mesh_get_request', 'mesh_get_artifacts', 'mesh_verify_task']), 'Unexpected tool list');
+  assert(JSON.stringify(tools) === JSON.stringify(['mesh_list_agents', 'mesh_find_candidates', 'mesh_list_sessions', 'mesh_send', 'mesh_wait', 'mesh_get_session', 'mesh_cancel', 'mesh_close', 'mesh_report', 'mesh_list_test_recipes', 'mesh_preflight_task', 'mesh_submit_task', 'mesh_recover_task', 'mesh_list_requests', 'mesh_get_request', 'mesh_get_artifacts', 'mesh_verify_task']), 'Unexpected tool list');
   pass(stage);
 
   stage = 'mcp-lists-agents-by-reference';

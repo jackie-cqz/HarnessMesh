@@ -20,6 +20,42 @@ impl Backend for Mock {
         })
     }
 }
+
+#[test]
+fn candidate_lookup_accepts_only_supported_read_only_constraints() {
+    let mut query = json!({
+        "operation":"test",
+        "project_ref":"sample-project",
+        "requirements":{
+            "os":"windows",
+            "toolchain":{"key":"windows-sdk","version":"10.0.26100"},
+            "git_commit":"a".repeat(40),
+            "recipe":{"key":"build-check","revision":1},
+            "artifact_kind":"test-evidence"
+        }
+    });
+    assert!(matches!(
+        parse_call("mesh_find_candidates", query.clone()).unwrap(),
+        ToolCall::FindCandidates(_)
+    ));
+    query["requirements"]["toolchain"]["sdk_root"] = json!("untrusted path");
+    assert!(parse_call("mesh_find_candidates", query).is_err());
+    assert!(
+        parse_call(
+            "mesh_find_candidates",
+            json!({"operation":"test","project_ref":"sample-project"})
+        )
+        .is_err()
+    );
+    assert!(parse_call("mesh_find_candidates", json!({"operation":"session","project_ref":"sample-project","requirements":{"os":"windows"}})).is_ok());
+    assert!(
+        parse_call(
+            "mesh_recover_task",
+            json!({"request_id":Uuid::new_v4(),"node_id":Uuid::new_v4()})
+        )
+        .is_err()
+    );
+}
 async fn initialized(version: &str) -> (Protocol<Mock>, Value) {
     let mut server = Protocol::new(Mock);
     let reply = server
@@ -56,6 +92,7 @@ async fn handshake_tool_list_notifications_and_errors_follow_mcp_boundaries() {
         names,
         [
             "mesh_list_agents",
+            "mesh_find_candidates",
             "mesh_list_sessions",
             "mesh_send",
             "mesh_wait",
@@ -66,6 +103,7 @@ async fn handshake_tool_list_notifications_and_errors_follow_mcp_boundaries() {
             "mesh_list_test_recipes",
             "mesh_preflight_task",
             "mesh_submit_task",
+            "mesh_recover_task",
             "mesh_list_requests",
             "mesh_get_request",
             "mesh_get_artifacts",

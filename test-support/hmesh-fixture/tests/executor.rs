@@ -37,6 +37,7 @@ impl Fixture {
             project: ProjectOptions {
                 root: project,
                 allowed_tools: vec!["read".into(), "write".into(), "edit".into()],
+                logical_ref: None,
                 require_remote_task_approval: true,
                 artifact_paths: vec!["out/health.json".into()],
                 workspace_mode: "shared".into(),

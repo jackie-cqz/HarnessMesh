@@ -1,12 +1,16 @@
 //! Owner and peer RPC boundaries. Every request rechecks current trust/policy.
 mod acceptance;
+#[cfg(feature = "acceptance-faults")]
+mod acceptance_faults;
 mod addresses;
 mod agent_access;
 mod agent_inventory;
+mod agent_network;
 mod artifact_delivery;
 mod capabilities;
 mod development;
 mod discovery;
+mod executor_capability;
 pub mod finding;
 mod input_patches;
 mod integration;
@@ -70,6 +74,7 @@ pub struct AppState {
     pub store: Store,
     inventory_scanning: Arc<std::sync::atomic::AtomicBool>,
     native_connections: Arc<Mutex<native_delegation::NativeConnections>>,
+    agent_network: Arc<agent_network::DirectoryState>,
     execution_ledger: Uuid,
     restore_review: Option<hmesh_store::RestoreReview>,
     maintenance: Arc<tokio::sync::RwLock<Option<NodeMaintenance>>>,
@@ -274,6 +279,7 @@ impl AppState {
             store,
             inventory_scanning: Arc::default(),
             native_connections: Arc::default(),
+            agent_network: Arc::new(agent_network::DirectoryState::new()?),
             policy: Arc::new(RwLock::new(policy)),
             handshake_requests: Arc::default(),
             pairing: Arc::new(Mutex::new(passcode::PairingWindow::started())),
@@ -592,6 +598,7 @@ impl AppState {
         )?;
         agent_access::require_use(self, origin, task.agent_id, &task.project_id)?;
         preflight::enforce_artifacts(self, &task.request)?;
+        executor_capability::enforce_evidence(self, origin, &task.request)?;
         if test_recipes::resolve(self, preflight::origin_actor(self, task), &task.request)?
             .is_some()
         {
@@ -656,10 +663,11 @@ pub fn router(state: AppState) -> Router {
             .fallback(|| async { restore_review_required() })
             .with_state(state);
     }
-    Router::new()
+    let router = Router::new()
         .merge(maintenance::routes())
         .merge(agent_access::routes())
         .merge(native_delegation::routes())
+        .merge(agent_network::routes())
         .merge(services::routes())
         .merge(integration::routes())
         .merge(development::routes())
@@ -766,8 +774,13 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.maintenance.clone(),
             maintenance::gate,
-        ))
-        .with_state(state)
+        ));
+    #[cfg(feature = "acceptance-faults")]
+    let router = router.layer(middleware::from_fn_with_state(
+        state.clone(),
+        acceptance_faults::apply_partition,
+    ));
+    router.with_state(state)
 }
 const RESTORE_REVIEW_MESSAGE: &str =
     "restored node requires local review. Use hmesh backup review to inspect the restore";
@@ -1453,6 +1466,7 @@ async fn revoke(
 /// computer asks for), so never hands the new key to the computer revoked.
 pub(crate) fn revoke_pairing(s: &AppState, id: Uuid) -> hmesh_core::Result<()> {
     s.store.revoke_peer(id)?;
+    s.agent_network.changed.notify_one();
     s.store.expire_revoked_tasks()?;
     sessions::close_for_peer(s, id);
     if let Err(error) = s.rotate_find_key() {
@@ -1504,6 +1518,7 @@ async fn register_config(
     .map_err(internal)?;
     let card = registered_card(s, id, &config, probe);
     s.store.register_agent(&card, &config)?;
+    s.agent_network.changed.notify_one();
     Ok(card)
 }
 
@@ -1538,7 +1553,9 @@ async fn retire_agent(
     Path(id): Path<Uuid>,
 ) -> ApiResult<AgentCard> {
     s.owner(&headers, &c)?;
-    Ok(Json(s.store.retire_agent(id, false)?))
+    let card = s.store.retire_agent(id, false)?;
+    s.agent_network.changed.notify_one();
+    Ok(Json(card))
 }
 async fn restore_agent(
     State(s): State<AppState>,
@@ -1547,7 +1564,9 @@ async fn restore_agent(
     Path(id): Path<Uuid>,
 ) -> ApiResult<AgentCard> {
     s.owner(&headers, &c)?;
-    Ok(Json(s.store.retire_agent(id, true)?))
+    let card = s.store.retire_agent(id, true)?;
+    s.agent_network.changed.notify_one();
+    Ok(Json(card))
 }
 async fn archive_task_events(
     State(s): State<AppState>,
@@ -1610,6 +1629,7 @@ async fn update_agent(
             Some("configuration changed; explicit model verification required".into());
     }
     s.store.replace_agent(&card, &config)?;
+    s.agent_network.changed.notify_one();
     Ok(Json(card))
 }
 async fn disable_agent(
@@ -1624,6 +1644,7 @@ async fn disable_agent(
     card.probe.managed_run = "not_checked".into();
     card.probe.unavailable_reason = Some("disabled by owner".into());
     s.store.replace_agent(&card, &config)?;
+    s.agent_network.changed.notify_one();
     Ok(Json(card))
 }
 
@@ -1667,6 +1688,7 @@ async fn set_policy(
         .map_err(internal)?;
         s.adopt_policy(&mut current, policy.clone())?;
     }
+    s.agent_network.changed.notify_one();
     s.store.expire_revoked_tasks()?;
     sessions::reap_shared_pending(&s);
     s.store.audit(
@@ -1999,10 +2021,20 @@ async fn submit_task(
     Extension(c): Extension<ConnectionIdentity>,
     headers: HeaderMap,
     Json(envelope): Json<Envelope<TaskSubmit>>,
-) -> ApiResult<TaskRecord> {
+) -> std::result::Result<Response, ApiError> {
     let actor = s.actor(&headers, &c)?;
     capabilities::check_ledger(&s, envelope.expected_ledger)?;
-    Ok(Json(admit_task(&s, actor, envelope)?))
+    #[cfg(feature = "acceptance-faults")]
+    let request_id = envelope.request_id;
+    let task = admit_task(&s, actor, envelope)?;
+    #[cfg(feature = "acceptance-faults")]
+    if !actor.owner
+        && let Some(response) =
+            acceptance_faults::drop_task_reply(&s.instance.dir, request_id, &task)
+    {
+        return Ok(response);
+    }
+    Ok(Json(task).into_response())
 }
 fn validate_source_session(
     s: &AppState,
@@ -2062,6 +2094,46 @@ fn admit_task(
             envelope.trace_id,
         )?;
         return Err(agent_access::denied().into());
+    }
+    if let Some(contract) = &envelope.payload.network {
+        if envelope.request_id != envelope.payload.task_id
+            || contract.selection.node_id != s.card().node_id
+            || contract.selection.sender_node_id != actor.node_id
+            || contract.selection.origin != envelope.origin_authorization
+        {
+            return Err(MeshError::new(
+                ErrorCode::TaskConflict,
+                "network submission does not match its original target and caller",
+            )
+            .into());
+        }
+        match s.store.task(envelope.payload.task_id) {
+            Ok(existing)
+                if existing.origin_node_id == actor.node_id
+                    && serde_json::to_vec(&existing.request).map_err(internal)?
+                        == serde_json::to_vec(&envelope.payload).map_err(internal)? =>
+            {
+                // The stored exact request already passed selection and admission. Its
+                // receipt remains replayable when the admission lease or facts change.
+                return Ok(existing);
+            }
+            Ok(_) => {
+                return Err(MeshError::new(
+                    ErrorCode::TaskConflict,
+                    "task ID belongs to another request",
+                )
+                .into());
+            }
+            Err(error) if error.code == ErrorCode::TaskUnknown => {}
+            Err(error) => return Err(error.into()),
+        }
+        agent_network::verify_selection(
+            s,
+            &contract.selection,
+            envelope.sender_node_id,
+            envelope.origin_authorization,
+        )?;
+        executor_capability::enforce_task(s, actor, &envelope.payload)?;
     }
     validate_source_session(s, actor, &envelope.payload)?;
     let (agent, config) = s.store.agent(envelope.payload.target_agent_id)?;
@@ -2218,6 +2290,18 @@ async fn dispatch_task_from(
     proof: Option<hmesh_core::native_delegation::OriginAuthorization>,
 ) -> std::result::Result<TaskRecord, ApiError> {
     body.task.validate()?;
+    if let Some(contract) = &body.task.network
+        && (contract.selection.node_id != body.peer_id
+            || contract.selection.sender_node_id != s.card().node_id
+            || contract.selection.origin != proof
+            || body.request_id != body.task.task_id)
+    {
+        return Err(MeshError::new(
+            ErrorCode::TaskConflict,
+            "network task must use the selected node, original caller, and a single request ID",
+        )
+        .into());
+    }
     if body.peer_id == s.instance.card.node_id {
         let mut envelope = Envelope::new(s.instance.card.node_id, "task.submit", body.task);
         envelope.request_id = body.request_id;
@@ -2325,6 +2409,27 @@ async fn post_remote_task(
     }
     let mut wire = envelope.clone();
     wire.expected_ledger = ledger;
+    if wire.payload.network.is_some() {
+        // Confirm the receiving endpoint recognizes the selection before sending patch bytes.
+        let mut check = wire.clone();
+        check.operation = "task.preflight".into();
+        let report: preflight::Report = client
+            .post(
+                "/hmesh/v1/tasks/preflight?observe_git=true&observe_delivery=true",
+                &check,
+            )
+            .await?;
+        if !report.ready
+            || !report.requires_approval
+            || report.agent_id != wire.payload.target_agent_id
+            || report.project_id != wire.payload.project_id
+        {
+            return Err(MeshError::new(
+                ErrorCode::PermissionDenied,
+                "selected executor no longer passes the network task preflight",
+            ));
+        }
+    }
     input_patches::upload(s, client, peer, &wire).await?;
     let task: TaskRecord = client.post("/hmesh/v1/tasks", &wire).await?;
     check_task_receipt(peer, envelope, &task)?;
@@ -2717,8 +2822,21 @@ async fn recover_request(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<TaskRecord> {
-    s.owner(&headers, &c)?;
+    let profile = native_delegation::require_request(
+        &s,
+        &headers,
+        &c,
+        hmesh_core::native_delegation::DelegationKind::Task,
+        id,
+    )?;
     let (peer, envelope) = s.store.outbound_request(id)?;
+    if profile.is_some() && envelope.payload.network.is_none() {
+        return Err(MeshError::new(
+            ErrorCode::PermissionDenied,
+            "native profile recovery requires an original network task",
+        )
+        .into());
+    }
     let client = outbound_client(&s, envelope.payload.task_id)?;
     let found = observe_task_request(&s, peer, &envelope, client.as_ref()).await?;
     if let Some(client) = client.as_ref() {

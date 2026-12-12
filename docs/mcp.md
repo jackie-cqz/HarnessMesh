@@ -168,6 +168,34 @@ append = true
 
 恢复原任务或会话轮次时，执行端在同一次回执查询中确认它查到的记录和账本。原账本确认未接收后，才可用相同请求重试。旧节点仍能返回已有回执。若旧节点查无记录且无法证明对应账本，或执行端正等待备份恢复核对，回执显示 `result_unconfirmed`。此时先核对原执行及其副作用。
 
+## 按项目和能力发现 Agent
+
+在执行电脑的 Agent 配置 `[project]` 中设置 `logical_ref = "example-app"`。更新已有 Agent 时，用 `hmesh agent update AGENT_ID --config agent.toml` 保存配置，再按本机接单流程重新验证。相同逻辑项目可对应不同电脑上的本地项目 ID。两端通过已有的配对和发现同意交换目录。接单继续检查调用配置档、项目和具体操作的授权。
+
+原生 Agent 用 `mesh_find_candidates` 查询具备相应能力的候选。下面的查询要求执行端已登记配方、持有指定的 Git commit、可用指定 SDK 并能交付封存测试证据。
+
+```json
+{
+  "operation": "test",
+  "project_ref": "example-app",
+  "requirements": {
+    "os": "windows",
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "recipe": { "key": "windows-tests", "revision": 1 },
+    "toolchain": { "key": "windows-sdk", "version": "10.0.26100.0" },
+    "artifact_kind": "test-evidence"
+  }
+}
+```
+
+执行端可把固定 SDK 探测器写进配方 JSON。`toolchain_probe` 接受 `key`、`version` 和本机 `sdk_root`。Windows SDK 的键为 `windows-sdk`，根目录指向安装好的 Windows Kits 目录，例如 `C:\Program Files (x86)\Windows Kits\10`。Daemon 用固定输入检查资源编译器，并用 `HMESH_WINDOWS_SDK_ROOT`、`HMESH_WINDOWS_SDK_RC`、`HMESH_WINDOWS_SDK_VERSION` 和 `HMESH_WINDOWS_SDK_ARCH` 向本机 runner 提供已验证的 SDK。交付证据记录版本、架构与指纹，探测路径留在执行电脑。
+
+- 固定测试使用候选的 `node_id`、`agent_id`、`project_id`，并把该候选的整个 `selection` 原样放进任务参数 `network.selection`。一起传入匹配的 `test_recipe`、`git_version` 和唯一 `request_id`，先预检再提交。原生 MCP 配置档用这一入口提交已授权的固定测试。交接未提交改动时，按 [Git 交接](#交接未提交的-git-改动) 先确认相同目标与输入摘要。
+- 新原生会话用 `operation: "session"`，可选 `requirements.os`。在 `mesh_send` 里使用候选的 `agent_ref` 和 `project_id`，然后按原请求等待。是否能开会话由执行端本机策略决定。
+- 提交响应丢失时用 `mesh_get_request` 查询原请求。需要主动恢复时，`mesh_recover_task` 使用已保存的原目标、原参数和原账本观测。此操作有条件地重送原任务，先查询已确认状态再调用。
+
+owner 可用 `hmesh --json agent-network candidates --file query.json` 只读排查目录。原生调用以自己的配置档执行查询，固定测试的选择凭证也绑定同一个配置档。选择凭证有有效期。发出前若凭证过期，可重新查询同一目标并重新预检。
+
 ## 结构化任务与回执
 
 原生客户端通过本机 owner 接入时，可用任务工具提交需要固定 Git 版本或工件契约的一次性任务。`mesh_list_agents` 提供 `node_id`、`agent_id` 和该 Agent 已登记的 `projects`。选择一个已登记的项目 ID，为本次委派生成并保存一个唯一的 `request_id`。
@@ -179,6 +207,7 @@ append = true
 | `mesh_list_test_recipes` | 可选 `node_id`。列出当前调用方获准使用的配方修订、目标 Agent、项目和脚本 SHA-256 |
 | `mesh_preflight_task` | 提供 `request_id`、`node_id`、`agent_id`、`project`、`goal`。可附 `git_version`、`expected_artifacts`、`acceptance`、`limits`、`requires_approval`、`test_recipe`。只读检查，返回观察到的版本、检查结果、审批要求和可下载路径 `exportable_artifacts`。旧节点未报告该字段时交付能力未知 |
 | `mesh_submit_task` | 使用同一份参数。新任务在发送前重新预检。预检阻塞时返回 `preflight_blocked` 和检查结果。执行端确认原请求已接收时，相同参数返回原任务状态。接收成功后返回任务 ID、状态及已分配的 attempt ID |
+| `mesh_recover_task` | 通过 `request_id` 主动恢复已保存的原请求，使用原执行端账本观测。先用 `mesh_get_request` 只读核对当前状态 |
 | `mesh_get_request` | 用 `request_id` 只读查询，可用 `kind: "task"` 指定任务。`include_result` 可返回当前确认的终态任务的最终答复。对端暂时不可达时返回 `executor_unreachable` 及最后一次确认的任务状态和时间。执行端缺少已经确认过的任务时返回 `result_unconfirmed`，需要核对原执行 |
 | `mesh_verify_task` | 用 `request_id` 核验执行端封存的测试证据或冻结的 JSON 断言，读取快照并记录结果 |
 | `mesh_get_artifacts` | 用 `request_id` 读取当前可交付的工件清单。再用清单里的 `artifact_id` 和字节 `offset` 分段读取 `data_base64`，按 `next_offset` 继续。取完后核对 `size_bytes` 和 `sha256` |

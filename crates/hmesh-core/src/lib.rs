@@ -6,8 +6,10 @@ pub use network::{
     default_allowed_sources, forget_network, is_private_address, is_tailnet_ip,
     normalize_hardware_address, recognize, trust_network,
 };
+pub mod agent_network;
 pub mod agents;
 pub mod development;
+pub mod executor_capability;
 mod git_version;
 pub mod input_patch;
 pub mod managed;
@@ -361,6 +363,9 @@ pub struct TaskSubmit {
     pub acceptance_contract: Option<TaskAcceptanceContract>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_recipe: Option<test_recipe::RecipeRef>,
+    /// Executor-issued capability selection. Ordinary task requests omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<executor_capability::NetworkTaskContract>,
     /// A new, explicitly approved request replacing a proven pre-launch stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_request_id: Option<Uuid>,
@@ -389,6 +394,7 @@ impl TaskSubmit {
             source_session_id: None,
             acceptance_contract: None,
             test_recipe: None,
+            network: None,
             replaces_request_id: None,
         }
     }
@@ -426,6 +432,9 @@ impl TaskSubmit {
             return Err(MeshError::input(
                 "the test evidence path is reserved for a registered test recipe",
             ));
+        }
+        if let Some(network) = &self.network {
+            network.selection.validate_task_shape(self)?;
         }
         if let Some(patch) = &self.input_patch {
             patch.validate()?;
@@ -1148,6 +1157,9 @@ fn managed() -> String {
 pub struct ProjectOptions {
     pub root: PathBuf,
     pub allowed_tools: Vec<String>,
+    /// Owner-registered cross-device project reference for capability discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_ref: Option<String>,
     #[serde(default = "yes")]
     pub require_remote_task_approval: bool,
     #[serde(default)]
@@ -1230,6 +1242,9 @@ impl AgentConfig {
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.agent.name)?;
         validate_name(&self.agent.project_id)?;
+        if let Some(reference) = &self.project.logical_ref {
+            validate_name(reference)?;
+        }
         if self.is_legacy_dsh() {
             return Err(MeshError::input(
                 "legacy headless DSH registration; update this Agent with the official dsh executable to probe its ACP profile, or register it under a new name",

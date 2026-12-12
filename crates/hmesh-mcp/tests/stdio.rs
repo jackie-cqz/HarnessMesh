@@ -84,7 +84,13 @@ async fn server_starts_before_the_daemon_and_stdout_carries_only_json_rpc() {
     let records = records(&result);
     assert_eq!(records.len(), 4);
     assert_eq!(records[0]["error"]["code"], -32700);
-    assert_eq!(records[2]["result"]["tools"].as_array().unwrap().len(), 15);
+    let tools = records[2]["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "mesh_find_candidates")
+    );
+    assert!(tools.iter().any(|tool| tool["name"] == "mesh_list_agents"));
     let listed = &records[3]["result"];
     assert_eq!(listed["isError"], true);
     assert_eq!(

@@ -58,6 +58,14 @@ CLI `task send --artifact RELATIVE_PATH` 可重复指定路径；有契约时先
 
 `task-approval-replacement-v1` 的执行端在审批时记录执行配置摘要和模型服务配置引用。schema 22 要求升级前已批准且仍排队的请求重新审批。审批到期或确认配置、授权、版本变化致使未启动时，owner 与仍获准访问的原始发起方可用 GET `/hmesh/v1/tasks/{id}/approval-stop` 读取 `{reason,attempt_id,observed_at}`，缺少证据时返回 `null`。发起端在当前回执确认后显示此证据。支持该能力的节点可接收 `TaskSubmit.replaces_request_id`，绑定同一发起方、执行电脑、Agent 和项目的旧请求。新请求必须进入执行端本机审批，仍使用各自请求 ID 去重。省略该字段时保持原有 wire 格式。
 
+原生名片沿用双向同意的 `/hmesh/v1/native/control`。Agent 接入、接单与访问权限变化会唤醒同步，正常连接下每秒刷新一次，名片缓存的有效期为 15 秒。新能力查询走独立协商。它只在当前调用方主动请求时读取已授权的能力事实。名片心跳可以送达发现撤回，作废早于它的在途候选答复。名片心跳不会续期任务能力观测或选择凭证。
+
+`agent-network-v1` 的 POST `/local/agent-network/candidates` 按逻辑项目、操作和能力约束返回调用方可见的目录。发起端只向已配对、启用发现且声明该能力的对端发送 POST `/hmesh/v1/agent-network/candidates`。请求传送约束、目标节点和原生身份。执行端先筛发现权限，再检查对应项目、操作和原生配置档的接单权限，然后核对实际能力。无发现权的项目省略。只获准发现的结果可以显示权限阻塞，能力细节留在执行端。响应使用 `node_id/agent_id` 引用、按受众过滤的项目 ID、检查码和观测信息。阻塞时 `blocked_by` 表明需要发起方选择其他候选，或由执行端 owner 核对环境和授权。候选的 `queued` 表示该 Agent 当前繁忙。请求实际受理和排队状态以原回执为准。
+
+快照使用执行端的发布代际与递增修订。对端重启会换代际，旧代际与旧修订的迟到响应无法覆盖已经确认的较新观测。发起端用自己的时钟记录收取时间。不可达时立即清空可选候选，15 秒后的历史观测标记为过期。缺少新能力声明的节点显示未知。已授权的固定测试候选向该原生配置档签发选择凭证，绑定节点、Agent、项目、查询约束、源配置档及授权代际。首次提交须在签发节点计时五分钟内完成，且签发 Daemon 未重启。要求工具链时，凭证还绑定实际探测的 SDK 指纹。
+
+`agent-network-task-v1` 的任务携带 `TaskSubmit.network.selection` 和原执行账本。发起端在定向上传前使用同一目标预检。执行端校验凭证及当前授权，按原配置档和原请求保存回执。执行端审批及开工复查当前版本、配方、能力和交付条件。省略 `network` 时使用原有任务契约。 [查询与调用](mcp.md#按项目和能力发现-agent)
+
 | 边界 | 路由 | 授权 |
 |---|---|---|
 | 配对引导 | GET `/hmesh/v1/hello`, GET `/hmesh/v1/pair/challenge`, POST `/hmesh/v1/pair/requests` | 匿名 TLS 客户端可请求；仍须验证目标证书 pin，受速率限制 |
@@ -66,6 +74,7 @@ CLI `task send --artifact RELATIVE_PATH` 可重复指定路径；有契约时先
 | 共享项目 | GET `/hmesh/v1/projects` | 当前配对的 mTLS 身份；返回仍共享且调用者有权发现的项目 `{project_id,name}`，路径留在执行端。老版本返回 404 时调用方当作没有共享项目 |
 | 入站提交 | POST `/hmesh/v1/tasks` | 当前信任、项目与 Agent 的使用权、可运行验证和本机审批 |
 | 执行条件预检 | POST `/hmesh/v1/tasks/preflight` | 当前可信 mTLS 身份及对应项目与 Agent 的使用权 |
+| 能力候选 | POST `/hmesh/v1/agent-network/candidates` | 当前可信 mTLS 身份、双向发现许可及按 Agent／项目／配置档过滤的使用权 |
 | 任务读取 | GET `/hmesh/v1/tasks/{id}`, `/events?after=N`, `/verification` | 仍获准使用对应范围的原始发起 Node，或执行端 owner |
 | 原任务预检 | GET `/hmesh/v1/tasks/{id}/preflight` | 任务读取权限及当前项目/Agent 授权检查 |
 | 工件核验 | GET `/hmesh/v1/tasks/{id}/artifacts`, POST `/hmesh/v1/tasks/{id}/verify` | 原始发起 Node，当前信任、项目与 Agent 的使用权及执行端 artifact_paths；下载正文另查 export grant |

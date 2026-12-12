@@ -29,6 +29,7 @@ pub(super) struct TaskDraft {
     input_patch: Option<hmesh_core::input_patch::InputPatch>,
     source_session_id: Option<Uuid>,
     test_recipe: Option<hmesh_core::test_recipe::RecipeRef>,
+    network: Option<hmesh_core::executor_capability::NetworkTaskContract>,
     replaces_request_id: Option<Uuid>,
 }
 
@@ -53,6 +54,7 @@ impl TaskDraft {
         task.input_patch = self.input_patch;
         task.source_session_id = self.source_session_id;
         task.test_recipe = self.test_recipe;
+        task.network = self.network;
         task.replaces_request_id = self.replaces_request_id;
         if task.test_recipe.is_some() {
             task.requires_approval = true;
@@ -93,6 +95,9 @@ pub(super) fn draft_properties() -> Value {
         }},
         "test_recipe":{"type":"object","additionalProperties":false,"required":["recipe_id","revision"],"description":"An executor-authorized fixed checker from mesh_list_test_recipes. Requires a pinned Git commit and local approval.","properties":{
             "recipe_id":{"type":"string","maxLength":128},"revision":{"type":"integer","minimum":1,"maximum":10000}
+        }},
+        "network":{"type":"object","additionalProperties":false,"required":["selection"],"properties":{
+            "selection":{"type":"object","description":"Copy the complete selection from the chosen mesh_find_candidates result unchanged. Required when a native Agent profile submits a fixed test."}
         }},
         "input_patch":{"type":"object","additionalProperties":false,"required":["base_commit","paths","sha256","size_bytes"],"description":"Manifest confirmed by the local owner with hmesh workspace input for this request and target. The matching pinned git_version and executor approval are required.","properties":{
             "base_commit":commit,"paths":{"type":"array","minItems":1,"maxItems":hmesh_core::input_patch::MAX_PATHS,"items":{"type":"string","maxLength":512}},

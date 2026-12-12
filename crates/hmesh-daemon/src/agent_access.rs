@@ -120,6 +120,7 @@ async fn set(
         mode: change.mode,
     };
     s.store.set_agent_access(&grant)?;
+    s.agent_network.changed.notify_one();
     s.store.expire_revoked_tasks()?;
     sessions::reap_shared_pending(&s);
     Ok(Json(grant))

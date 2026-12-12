@@ -87,6 +87,11 @@ enum Commands {
         #[command(subcommand)]
         command: TestRecipeCommand,
     },
+    /// Inspect authorized candidates without submitting work.
+    AgentNetwork {
+        #[command(subcommand)]
+        command: AgentNetworkCommand,
+    },
     Workflow {
         #[command(subcommand)]
         command: WorkflowCommand,
@@ -379,6 +384,13 @@ enum TestRecipeCommand {
     List {
         #[arg(long)]
         peer: Option<Uuid>,
+    },
+}
+#[derive(Subcommand)]
+enum AgentNetworkCommand {
+    Candidates {
+        #[arg(long)]
+        file: PathBuf,
     },
 }
 #[derive(Subcommand)]
@@ -2184,6 +2196,16 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
     }
     let client = local_client(&instance)?;
     let value: Value = match cli.command {
+        Commands::AgentNetwork {
+            command: AgentNetworkCommand::Candidates { file },
+        } => {
+            client
+                .post(
+                    "/local/agent-network/candidates",
+                    &read_spec::<hmesh_core::agent_network::CandidateQuery>(&file)?,
+                )
+                .await?
+        }
         Commands::TestRecipe { command } => match command {
             TestRecipeCommand::Register { file } => {
                 client
