@@ -1898,7 +1898,8 @@ footer{margin-top:28px}
 #agents-view .segmented button{display:flex;align-items:center;gap:6px}
 .agent-search{margin-inline-start:auto;min-width:0;width:180px;padding:0 10px}
 .agent-search input{min-width:0;width:100%}
-.agent-inspector{display:grid;grid-template-columns:208px minmax(0,1fr);min-height:380px;overflow:hidden;margin-bottom:12px}
+.agent-inspector{display:grid;grid-template-columns:fit-content(240px) minmax(0,1fr);min-height:380px;overflow:hidden;margin-bottom:12px}
+@media(min-width:741px){#agent-inspector-list{min-width:208px}}
 #agent-inspector-list{display:flex;flex-direction:column;align-items:stretch;gap:3px;padding:8px;border-right:1px solid var(--border);background:var(--sidebar)}
 .agent-inspector-item{display:flex;align-items:center;gap:9px;min-height:53px;padding:7px 9px;text-align:left;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--foreground)}
 .agent-inspector-item:hover{background:var(--sidebar-accent)}
