@@ -1898,15 +1898,15 @@ footer{margin-top:28px}
 #agents-view .segmented button{display:flex;align-items:center;gap:6px}
 .agent-search{margin-inline-start:auto;min-width:0;width:180px;padding:0 10px}
 .agent-search input{min-width:0;width:100%}
-.agent-inspector{display:grid;grid-template-columns:clamp(178px,27%,270px) minmax(0,1fr);min-height:380px;overflow:hidden;margin-bottom:12px}
+.agent-inspector{display:grid;grid-template-columns:208px minmax(0,1fr);min-height:380px;overflow:hidden;margin-bottom:12px}
 #agent-inspector-list{display:flex;flex-direction:column;align-items:stretch;gap:3px;padding:8px;border-right:1px solid var(--border);background:var(--sidebar)}
 .agent-inspector-item{display:flex;align-items:center;gap:9px;min-height:53px;padding:7px 9px;text-align:left;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--foreground)}
 .agent-inspector-item:hover{background:var(--sidebar-accent)}
 .agent-inspector-item[aria-current="true"]{background:var(--card);border-color:var(--input)}
 .agent-inspector-item:focus-visible{outline-offset:-2px}
 .agent-inspector-item .product-icon{width:31px;height:31px;padding:5px;flex:none;background:var(--card);border:1px solid var(--border);border-radius:7px}
-.agent-inspector-labels{display:grid;gap:2px;min-width:0}
-.agent-inspector-labels strong{font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.agent-inspector-labels{display:grid;gap:2px;flex:1;min-width:0}
+.agent-inspector-labels strong{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .agent-inspector-labels small{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
 #agent-inspector-detail{display:flex;min-width:0}
 #agent-inspector-detail>.entity-card{width:100%;min-width:0;border:0;border-radius:0;box-shadow:none}
@@ -2033,10 +2033,8 @@ footer{margin-top:28px}
 #agents-view .agent-toolbar{gap:8px}
 #agents-view .agent-search{margin-inline-start:0;width:154px}
 #agents-view #new-agent{margin-inline-start:auto}
-@media(min-width:741px){.agent-inspector{grid-template-columns:148px minmax(0,1fr)}}
 #agents-view .agent-inspector{min-height:324px}
 #agents-view .agent-inspector:has(.guide-tab[aria-selected="true"][aria-controls$="-panel-delegation"]){min-height:0}
-#agents-view .agent-inspector-labels strong{white-space:normal}
 #agent-inspector-detail>.guide-tabbed{padding:16px 20px 18px}
 .guide-tabs{display:flex;flex-wrap:wrap;gap:0 11px;border-bottom:1px solid var(--border);margin-top:5px}
 .guide-tab{min-height:36px;padding:0 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);font:inherit;font-size:13px;cursor:pointer}

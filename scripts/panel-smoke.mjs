@@ -42,7 +42,7 @@ async function checkProductArtwork(page, theme){
  if(await page.locator('#onboard-dialog[open]').count()===0)await page.evaluate(()=>openOnboarding());
  await page.locator('#onboard-dialog[open]').waitFor({timeout:20000});
  await choices.locator('.product-icon').first().waitFor({state:'visible',timeout:20000});
- for(const kind of ['pi','opencode','dsh','codex','claude-code']){
+ for(const kind of ['pi','opencode','dsh','codex','claude-code','hermes','kimi','minimax']){
   const image=choices.locator(`[data-product="${kind}"] img:visible`);
   // The dialog animates open; on a slow runner the first image is not laid
   // out yet when this runs, so give it a moment before counting.
@@ -54,10 +54,8 @@ async function checkProductArtwork(page, theme){
    assert((await image.getAttribute('class'))==='product-'+theme,'Wrong theme asset for '+kind);
   }
  }
- for(const kind of ['acp','hermes','kimi','minimax']){
-  const choice=choices.locator('label').filter({has:page.locator(`input[value="${kind}"]`)});
-  assert(await choice.locator('[data-product="acp"] svg use[href="#i-terminal"]').count()===1,`Missing terminal icon for ${kind}`);
- }
+ const custom=choices.locator('label').filter({has:page.locator('input[value="acp"]')});
+ assert(await custom.locator('[data-product="acp"] svg use[href="#i-terminal"]').count()===1,'Missing terminal icon for custom ACP');
 }
 async function checkTabIcon(page){
  const primary=page.locator('link[rel="icon"]');

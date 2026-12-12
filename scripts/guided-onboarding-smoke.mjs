@@ -127,6 +127,9 @@ try{
  const cardRows=await cards.evaluateAll(cards=>cards.map(card=>card.getBoundingClientRect().top));
  assert(cardRows.length>=4&&cardRows[0]===cardRows[2]&&cardRows[3]>cardRows[2],'Desktop Agent picker does not have three columns');
  assert(await cards.first().evaluate(card=>getComputedStyle(card).borderRadius)==='8px','Agent picker inherited the capsule button style');
+ const pickerIcons=cards.locator('img:visible');
+ assert(await pickerIcons.count()===await cards.count(),'Missing product artwork in the Agent picker');
+ await pickerIcons.evaluateAll(images=>Promise.all(images.map(image=>image.decode())));
  await exact(a.locator('#agent-picker'),'Pi').click();
  const pi=a.locator(`.agent-guide[data-native-profile="${oldPi.profile_id}"]`);
  await pi.waitFor();
@@ -557,6 +560,11 @@ try{
  const alternateCard=b.locator(`.agent-guide[data-native-profile="${alternate.profile_id}"]`);
  const directory=b.locator('#agent-inspector-list');
  await directory.getByRole('button',{name:new RegExp('^'+dshLabel)}).click();
+ assert(await directory.getByText(dshLabel,{exact:true}).evaluate(label=>{
+  const text=document.createRange();
+  text.selectNodeContents(label);
+  return text.getClientRects().length===1&&label.scrollWidth<=label.clientWidth;
+ }),'DeepSeek Harness does not fit on one line in the desktop Agent list');
  await originalCard.getByRole('tab',{name:'委派与授权'}).click();
  await originalCard.getByText('已完成接入 · 可发起委派并接单',{exact:true}).waitFor();
  assert(await originalCard.getByLabel('委派范围',{exact:true}).inputValue()==='local','Completion and scope selector showed different saved states');

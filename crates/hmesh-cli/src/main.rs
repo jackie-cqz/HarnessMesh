@@ -193,8 +193,8 @@ enum Commands {
         command: NativeCommand,
     },
     Init {
-        #[arg(long, default_value = "local-node")]
-        name: String,
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long, default_value_t = 38880)]
         port: u16,
         /// loopback (one computer), tailscale, or direct (a LAN, ZeroTier,
@@ -645,6 +645,10 @@ enum IntegrationCommand {
 #[derive(Subcommand)]
 enum NodeCommand {
     Show,
+    /// Set the name shown on this computer's panel and in node show.
+    Rename {
+        name: String,
+    },
 }
 #[derive(Subcommand)]
 enum DaemonCommand {
@@ -1498,7 +1502,10 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
     } = cli.command
     {
         let mut config = NodeConfig::default();
-        config.node.name = name;
+        let label = name.is_none().then(setup::default_display_name);
+        if let Some(name) = name {
+            config.node.name = name;
+        }
         config.node.listen_port = port;
         config.node.network = network.clone();
         config.node.tailscale_executable = tailscale_executable;
@@ -1564,13 +1571,17 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
         } else if let Some(address) = listen_address {
             config.node.listen_address = address;
         }
-        let instance = Instance::init(&dir, config)?;
+        let instance = Instance::init_named(&dir, config, label.as_deref())?;
         if instance.config.node.network != network {
             anyhow::bail!(
                 "existing instance uses a different network; create a fresh --data-dir instead of changing identity/configuration"
             );
         }
-        return Ok(Some(serde_json::to_value(instance.card)?));
+        let mut card = instance.card;
+        if let Some(name) = hmesh_security::local_display_name(&instance.dir) {
+            card.display_name = name;
+        }
+        return Ok(Some(serde_json::to_value(card)?));
     }
     if matches!(
         cli.command,
@@ -2083,6 +2094,15 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             "protocol":PROTOCOL,"network":instance.config.node.network,"tailscale":tailscale,"identity":"loaded","daemon":daemon,"harness_execution":"not_checked","peer_diagnostics":peer_diagnostics}),
         ));
     }
+    if let Commands::Node {
+        command: NodeCommand::Rename { name },
+    } = &cli.command
+    {
+        instance.set_display_name(name)?;
+        return Ok(Some(
+            json!({"node_id":instance.card.node_id,"display_name":name}),
+        ));
+    }
     if matches!(
         cli.command,
         Commands::Node {
@@ -2091,10 +2111,19 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             command: PairCommand::Show
         }
     ) {
-        let card = fs::read(instance.dir.join("daemon.json"))
+        let mut card = fs::read(instance.dir.join("daemon.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<NodeCard>(&bytes).ok())
             .unwrap_or(instance.card.clone());
+        if matches!(
+            cli.command,
+            Commands::Node {
+                command: NodeCommand::Show
+            }
+        ) && let Some(name) = hmesh_security::local_display_name(&instance.dir)
+        {
+            card.display_name = name;
+        }
         let mut value = serde_json::to_value(&card)?;
         if matches!(
             cli.command,

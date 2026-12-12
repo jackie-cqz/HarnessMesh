@@ -21,7 +21,11 @@ const FILES: [&str; 7] = [
     "policy.toml",
     "state.sqlite3",
 ];
-const OPTIONAL: [&str; 2] = ["startup.json", "login-task.xml"];
+const OPTIONAL: [&str; 3] = [
+    "startup.json",
+    "login-task.xml",
+    hmesh_security::NODE_DISPLAY_NAME_FILE,
+];
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
