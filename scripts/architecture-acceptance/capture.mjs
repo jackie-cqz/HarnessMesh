@@ -10,7 +10,7 @@ export const EVIDENCE_PATH = 'out/hmesh-test-evidence.json';
 export const TOOLS = new Set([
   'mesh_find_candidates', 'mesh_preflight_task', 'mesh_submit_task',
   'mesh_get_request', 'mesh_get_artifacts', 'mesh_verify_task', 'mesh_recover_task',
-  'mesh_list_agents', 'mesh_send', 'mesh_wait',
+  'mesh_list_agents', 'mesh_send', 'mesh_wait', 'mesh_live_session',
 ]);
 
 export function mcpCall(binary, nodeDir, profile, name, args) {

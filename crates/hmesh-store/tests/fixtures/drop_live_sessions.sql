@@ -1,0 +1,12 @@
+DROP TRIGGER live_discovery_disabled;
+DROP TRIGGER live_device_disabled;
+DROP TRIGGER live_peer_lost;
+DROP TRIGGER live_hidden;
+DROP TRIGGER live_project_removed;
+DROP TRIGGER live_detach;
+DROP TABLE live_plugins;
+DROP TABLE live_defaults;
+DROP TABLE live_shares;
+DROP TABLE live_hosts;
+DROP TABLE live_orders;
+DROP TABLE live_origins;

@@ -14,6 +14,7 @@ mod executor_capability;
 pub mod finding;
 mod input_patches;
 mod integration;
+mod live;
 pub mod maintenance;
 mod native_delegation;
 mod nearby;
@@ -667,6 +668,7 @@ pub fn router(state: AppState) -> Router {
         .merge(maintenance::routes())
         .merge(agent_access::routes())
         .merge(native_delegation::routes())
+        .merge(live::routes())
         .merge(agent_network::routes())
         .merge(services::routes())
         .merge(integration::routes())

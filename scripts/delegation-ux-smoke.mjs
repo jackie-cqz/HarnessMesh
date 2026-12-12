@@ -39,7 +39,7 @@ async function makeNode(name) {
 }
 
 async function makePanel(node) {
-  const child = start(['--json', '--data-dir', node.dir, 'panel', '--port', '0'], 'pipe');
+  const child = start(['--json', '--data-dir', node.dir, 'panel', '--admin', '--port', '0'], 'pipe');
   const lines = createInterface({ input: child.stdout });
   let timer;
   try {

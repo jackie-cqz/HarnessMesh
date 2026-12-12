@@ -34,7 +34,7 @@ function seed(state,id,cwd,history,ageSeconds){
  const at=Date.now()/1000-ageSeconds;utimesSync(file,at,at);
 }
 async function panel(node,env){
- const child=start(['--json','--data-dir',node.dir,'panel','--port','0'],'pipe',env);
+ const child=start(['--json','--data-dir',node.dir,'panel','--admin','--port','0'],'pipe',env);
  const lines=createInterface({input:child.stdout});
  const[line]=await Promise.race([once(lines,'line'),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Panel startup timeout')),20000);t.unref();})]);
  lines.close();return JSON.parse(line).url;
@@ -352,8 +352,25 @@ try{
  assert(await page.locator('.side-menu').getByRole('menuitem',{name:'移除'}).count()===0,'an agent\'s own folder offers to be removed');
  await page.keyboard.press('Escape');
  await projectMenu(page,'notes');await page.locator('.side-menu').getByRole('menuitem',{name:'移除'}).click();
+ // Redraw while the post-removal list is still in flight, as a session
+ // update can do. Let the real server handle both removal and refresh.
+ const removedId=await page.evaluate(()=>proj.list.find(p=>p.name==='notes').project_id);
+ let removed=false,redrawn=false;
+ const onRemove=resp=>{if(resp.url().endsWith('/'+removedId+'/remove')&&resp.ok())removed=true;};
+ const redraw=async route=>{
+  if(removed&&!redrawn){
+   await page.evaluate(()=>renderSessionList());
+   redrawn=true;
+  }
+  await route.continue();
+ };
+ page.on('response',onRemove);
+ await page.route('**/api/projects',redraw);
  await page.getByRole('button',{name:'确认',exact:true}).click();
- await until(async()=>(await projectBlock(page,'notes').count())===0,10,'a removed project is still listed');
+ await until(async()=>redrawn&&(await projectBlock(page,'notes').count())===0,10,'a removed project is still listed after redraw');
+ await page.unroute('**/api/projects',redraw);
+ page.off('response',onRemove);
+ assert(await page.evaluate(id=>!proj.history.has(id),removedId),'a redraw queried history for a removed project');
  await page.locator('#session-list .project.other .session-row').filter({hasText:'把读书笔记按主题归类'}).waitFor();
  assert((await projectNames(page)).join('|')==='shop-app|网站|blog','removing a project changed the others');
 

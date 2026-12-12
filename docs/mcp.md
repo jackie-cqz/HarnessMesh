@@ -95,6 +95,16 @@ tool_timeout_sec = 660
 
 八款产品的 ACP 命令与 MCP 接入方式见 [README 的 Agent 表](../README_CN.md#支持的-agent)。本机验收使用 Mac 上两个独立回环节点，逐款验证原生 MCP、ACP 接单、双向委派、解除和重接。DSH 发起端用真实 headless 客户端加载 Web MCP 配置。物理双机的执行、续接和用量见 [历史验收与规格](proposals/mcp-first-agent-mesh-spec.md#真实-pidsh-与服务重启)。
 
+## 委派给已经打开的原生会话
+
+通过 `hmesh mcp --profile PROFILE_ID` 连接的客户端可以使用 `mesh_live_session`。接单端需先[验证并共享窗口](native-hosts.md)。每次请求都带目标 `node_id`，由接单端检查来源、目录、会话和当前授权。
+
+1. 传 `action=find` 和 `mode=live`，核对返回的项目、标题和会话引用。找不到窗口时先检查接单端，不能改投另一个同名窗口。
+2. 传 `action=send`、同一模式、候选的 `session_ref` 和 `selection`、新 UUID 作为 `request_id`，再附上 `message`。排队或待审批时工作还没有完成。
+3. 用 `action=get` 和原请求号查收。断线后仍然查原请求。需要停止时用 `action=cancel`，等到终态再确认是否已停止。
+
+后台入口支持 `create`、`default` 和 `resume`，各自用对应模式查找和提交。接收端明确发布后方可使用。仅有 MCP 时主动查收，向原会话自动投递需要额外宿主能力和授权。详见[交付与恢复](live-delivery.md)。
+
 ## 会话和上报工具
 
 | 工具 | 参数 | 作用 |

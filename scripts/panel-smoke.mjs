@@ -1,7 +1,7 @@
 import {openPanelAdvanced,openPanelTaskHistory} from './acceptance/common.mjs';
 // Real browser + two real TLS Nodes; the only executable Agent is the test fixture.
 import {spawn,spawnSync} from 'node:child_process';
-import {copyFileSync,existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';
+import {copyFileSync,existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {delimiter,join,resolve} from 'node:path';
 import {once} from 'node:events';
@@ -14,9 +14,19 @@ const fixture=resolve('target/debug',process.platform==='win32'?'hmesh-fixture.e
 const clientBin=join(root,'native-bin'), clientHome=join(root,'profiles');
 mkdirSync(clientBin);mkdirSync(clientHome);
 copyFileSync(fixture,join(clientBin,process.platform==='win32'?'pi.exe':'pi'));
+// Inventory must scan this test's Pi, not probe every installed personal CLI.
+if(process.platform==='win32')copyFileSync(process.execPath,join(clientBin,'node.exe'));
+else symlinkSync(process.execPath,join(clientBin,'node'));
+const clientEnv={
+ HOME:clientHome,USERPROFILE:clientHome,PI_CODING_AGENT_DIR:clientHome,
+ PATH:[clientBin,...process.platform==='win32'?[]:['/usr/bin','/bin']].join(delimiter),
+};
+for(const key of ['SystemRoot','WINDIR','TEMP','TMP','TMPDIR']){
+ if(process.env[key])clientEnv[key]=process.env[key];
+}
 const owned=[];let browser;let stage='setup';
 function start(args,stdout='ignore'){
- const child=spawn(binary,args,{env:{...process.env,PI_CODING_AGENT_DIR:clientHome,PATH:[clientBin,process.env.PATH].filter(Boolean).join(delimiter)},stdio:['ignore',stdout,'ignore'],windowsHide:true});owned.push(child);return child;
+ const child=spawn(binary,args,{env:clientEnv,stdio:['ignore',stdout,'ignore'],windowsHide:true});owned.push(child);return child;
 }
 async function node(name){
  const dir=join(root,name),init=spawnSync(binary,['--json','--data-dir',dir,'init','--name',name,'--port','0'],{encoding:'utf8'});
@@ -25,7 +35,7 @@ async function node(name){
  return{mesh,card,dir};
 }
 async function panel(node){
- const child=start(['--json','--data-dir',node.dir,'panel','--port','0'],'pipe');
+ const child=start(['--json','--data-dir',node.dir,'panel','--admin','--port','0'],'pipe');
  const lines=createInterface({input:child.stdout});
  const[line]=await Promise.race([once(lines,'line'),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Panel startup timeout')),20000);t.unref();})]);
  const ready=JSON.parse(line);lines.close();return ready;

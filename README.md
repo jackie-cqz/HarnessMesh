@@ -4,7 +4,9 @@
 
 HarnessMesh lets coding agents delegate work across computers you own. From Pi on your laptop, you can ask DeepSeek Harness on a paired workstation to run a project's tests, then retrieve the result using the original request ID. The same workflow works between agents on one computer.
 
-The originating agent uses MCP. The receiving computer uses [ACP](https://agentclientprotocol.com) to run its local agent. Use the panel to connect agents, pair computers, grant access, handle approvals, and follow execution.
+Use MCP or Pi’s `/mesh` command to reach a shared Pi or DeepSeek Harness window. The owner chooses the window and the source profile that can use it. Pi also supports a separately verified background worker. [ACP](https://agentclientprotocol.com) remains available for managed execution.
+
+With a running daemon, `hmesh panel` opens the read-only monitor. Use `hmesh panel --admin` for the existing owner controls. The setup command below, `panel --start-daemon`, also opens owner controls. [Native sessions](docs/native-hosts.md) · [Integration packs](docs/integrations.md) · [Protocol and recovery](docs/live-delivery.md)
 
 ![HarnessMesh Agent onboarding showing the separate MCP and ACP setup steps](docs/images/native-profile-onboarding.png)
 
@@ -89,14 +91,18 @@ HarnessMesh uses mutual TLS with pinned certificates between peers. For two comp
 
 ## Follow work in the panel
 
+The read-only monitor groups active and waiting tasks by computer and project under **当前任务**. Expand a row to read its summary. Open **委派关系** to trace a request from sender to executor and inspect its receipt. Select an agent in the sidebar to filter the list, or **全部进展** to return to the overview.
+
+![Read-only monitor showing Codex, DeepSeek Harness, and Pi tasks grouped by computer and project](docs/images/native-agent-reports.png)
+
+For setup, permissions, and approvals, open the following management pages with `hmesh panel --admin`.
+
 | Page | Use it to |
 |---|---|
 | **运行与进展** | See session summaries, the latest authorized reply preview, measured usage, and original receipts. Select an agent in the sidebar to view its reports. |
 | **工作待办** | Handle local pairing requests, task and session approvals, tool permissions, and artifact acceptance. |
 | **Agent 接入** | Connect local clients, enable reception, manage execution directories and reporting, and disconnect an agent. |
 | **电脑与授权** | Pair computers, check connectivity, grant or revoke access, and share existing sessions. |
-
-![A DeepSeek Harness progress report from an isolated two-node test](docs/images/native-agent-reports.png)
 
 Managed sessions record progress from ACP. Native clients can also report with `mesh_report`, completion hooks, or a supported usage observer. Codex records completion status by default, and its latest reply preview is opt-in. Token totals, cache reads and writes, and costs are shown when the client reports them. Cache hit rates require comparable inputs. [Progress, usage, and privacy](docs/progress-reports.md)
 
@@ -123,9 +129,15 @@ npm ci --ignore-scripts
 npx playwright install chromium
 npm run test:guided-onboarding
 npm run test:progress-panel
+node --test scripts/native-hosts.test.mjs
+node scripts/live-sessions-smoke.mjs
+node scripts/live-recovery-smoke.mjs
+node scripts/monitor-smoke.mjs
 ```
 
-The automated suite uses isolated nodes and protocol fixtures without model calls. Real-client acceptance on one Mac used two separate loopback nodes to check all eight named products through onboarding, bidirectional delegation, disconnection, and reconnection. The macOS native folder dialog was also checked for adding two folders at once, making zero writes on cancel, and adding a folder after reopening.
+The native path has been exercised on one Mac with three isolated daemons, Pi 1.4.0 and DSH Web 0.2.2-rc.5. A real Codex CLI used a scripted local model to drive MCP while Pi used a real model. Native delivery across physical Mac and Windows computers still needs validation. The 12 integration manifests describe individual entry points and their verification requirements. A manifest alone never opens an incoming connection.
+
+The managed ACP suite uses isolated nodes and protocol fixtures without model calls. Real-client acceptance on one Mac used two separate loopback nodes to check all eight named products through onboarding, bidirectional delegation, disconnection, and reconnection. The macOS native folder dialog was also checked for adding two folders at once, making zero writes on cancel, and adding a folder after reopening.
 
 ## Status
 

@@ -48,7 +48,7 @@ async function makeNode(name) {
   return startNode({dir, mesh});
 }
 async function panel(node) {
-  const child = start(['--json', '--data-dir', node.dir, 'panel', '--port', '0'], 'pipe');
+  const child = start(['--json', '--data-dir', node.dir, 'panel', '--admin', '--port', '0'], 'pipe');
   const lines = createInterface({input: child.stdout});
   let deadline;
   try {

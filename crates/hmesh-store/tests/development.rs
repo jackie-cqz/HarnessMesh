@@ -108,7 +108,10 @@ fn snapshot_purge_preserves_history_and_marks_unavailable_instead_of_reading_cur
     drop(s);
     let legacy = rusqlite::Connection::open(&path).unwrap();
     legacy
-        .execute_batch(include_str!("fixtures/drop_write_grants.sql"))
+        .execute_batch(concat!(
+            include_str!("fixtures/drop_live_sessions.sql"),
+            include_str!("fixtures/drop_write_grants.sql")
+        ))
         .unwrap();
     legacy
         .execute_batch(

@@ -1,0 +1,18 @@
+id = "workbuddy"
+label = "WorkBuddy"
+program = "workbuddy"
+version = "1.0.0"
+protocol = 1
+os = ["macos", "windows"]
+
+[[entry]]
+kind = "mcp"
+offers = ["call"]
+permissions = ["native-profile"]
+route = "local"
+
+[[entry]]
+kind = "platform"
+offers = ["call", "report"]
+permissions = ["vendor-network", "explicit-consent"]
+route = "vendor"

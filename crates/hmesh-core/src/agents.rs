@@ -345,6 +345,31 @@ pub static CATALOG: &[&AgentSpec] = &[
     &OTHER_ACP,
 ];
 
+/// Product identities for native clients that have no managed ACP launch
+/// recipe. Keep these out of ACP detection, installation and agent cards.
+pub static NATIVE_ONLY_CATALOG: &[&AgentSpec] = &[
+    &AgentSpec {
+        kind: "zcode",
+        label: "ZCode",
+        ..BLANK
+    },
+    &AgentSpec {
+        kind: "trae",
+        label: "TRAE",
+        ..BLANK
+    },
+    &AgentSpec {
+        kind: "qoder",
+        label: "Qoder",
+        ..BLANK
+    },
+    &AgentSpec {
+        kind: "workbuddy",
+        label: "WorkBuddy",
+        ..BLANK
+    },
+];
+
 /// Which agent an Agent registration launches: one row of the catalog.
 /// Written as the row's kind (`"pi"`, `"claude-code"`); the names of the
 /// original six stay usable as `HarnessKind::Pi` and so on.
@@ -431,6 +456,7 @@ impl Serialize for HarnessKind {
 static KINDS: LazyLock<&'static [&'static str]> = LazyLock::new(|| {
     CATALOG
         .iter()
+        .chain(NATIVE_ONLY_CATALOG)
         .map(|spec| spec.kind)
         .collect::<Vec<_>>()
         .leak()
@@ -438,7 +464,9 @@ static KINDS: LazyLock<&'static [&'static str]> = LazyLock::new(|| {
 impl<'de> Deserialize<'de> for HarnessKind {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let kind = String::deserialize(deserializer)?;
-        Self::find(CATALOG, &kind).ok_or_else(|| serde::de::Error::unknown_variant(&kind, *KINDS))
+        Self::find(CATALOG, &kind)
+            .or_else(|| Self::find(NATIVE_ONLY_CATALOG, &kind))
+            .ok_or_else(|| serde::de::Error::unknown_variant(&kind, *KINDS))
     }
 }
 

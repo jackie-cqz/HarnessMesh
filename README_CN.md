@@ -4,7 +4,9 @@
 
 HarnessMesh 让你自己的电脑上的编程 Agent 互相派活。你可以在笔记本的 Pi 里请工作站的 DeepSeek Harness 跑项目测试，再用原请求 ID 找回结果。同一台电脑上的不同 Agent 也能用同样的方式协作。
 
-委派由原生客户端通过 MCP 发起。执行电脑通过 [ACP](https://agentclientprotocol.com) 运行它自己的 Agent。面板负责接入、配对、授权、审批和查看执行进度。
+通过 MCP 或 Pi 的 `/mesh` 命令，可以把工作交给已经打开的 Pi 或 DeepSeek Harness 会话。接单端选择共享哪个窗口、允许哪个来源使用。Pi 也可以单独开启经过验证的后台执行。原有的 [ACP](https://agentclientprotocol.com) 受管执行继续可用。
+
+Daemon 已运行时，`hmesh panel` 默认打开只读监控。`hmesh panel --admin` 可进入兼容管理界面。下方用于首次设置的 `panel --start-daemon` 也会打开管理界面。[原生会话接单](docs/native-hosts.md) · [集成包](docs/integrations.md) · [交付与恢复](docs/live-delivery.md)
 
 ![HarnessMesh Agent 接入面板展示 MCP 发起与 ACP 接单的步骤](docs/images/native-profile-onboarding.png)
 
@@ -89,14 +91,18 @@ Pi、Codex 和 Claude Code 使用独立 ACP 适配器，面板可安装推荐版
 
 ## 在面板跟进工作
 
+在默认的只读面板里，「当前任务」同时列出正在执行和等待处理的任务。点击任务名展开摘要，或切到「委派关系」按发起电脑、执行电脑和项目查看原回执。左侧选择 Agent 可以缩小范围，点「全部进展」恢复总览。
+
+![只读进展面板按电脑和项目列出 Codex、DeepSeek Harness 和 Pi 的任务](docs/images/native-agent-reports.png)
+
+需要接入、授权或审批时，使用 `hmesh panel --admin` 打开下面的管理页面。
+
 | 页面 | 用途 |
 |---|---|
 | **运行与进展** | 查看会话摘要、最近一条获准回复、实际用量和原请求回执。点击左侧 Agent 查看对应上报。 |
 | **工作待办** | 处理本机待批的配对、任务、会话、工具授权和工件验收。 |
 | **Agent 接入** | 接入本机客户端、开启接单、管理执行目录和上报，也可解除接入。 |
 | **电脑与授权** | 配对电脑、检查连通性、开启或撤回设备授权、共享已有会话。 |
-
-![双隔离节点测试中的 DeepSeek Harness 进展上报](docs/images/native-agent-reports.png)
 
 受管会话由 ACP 记录进展。原生客户端还可通过 `mesh_report`、结束钩子或受支持的采集插件上报。Codex 默认记录完成状态，可以选择保留最近回复的预览。Token、缓存读写和费用按实际采集展示，缓存命中率需要同口径的输入计数。 [上报、用量与隐私](docs/progress-reports.md)
 
@@ -123,7 +129,13 @@ npm ci --ignore-scripts
 npx playwright install chromium
 npm run test:guided-onboarding
 npm run test:progress-panel
+node --test scripts/native-hosts.test.mjs
+node scripts/live-sessions-smoke.mjs
+node scripts/live-recovery-smoke.mjs
+node scripts/monitor-smoke.mjs
 ```
+
+原生会话在一台 Mac 的三个隔离节点中验证，使用 Pi 1.4.0、DSH Web 0.2.2-rc.5 和真实模型。Codex CLI 另用本地脚本模型驱动 MCP。新路径仍待 Mac 与 Windows 双机验证。内置的 12 份集成清单列出各入口的验证要求，只有通过验证并获得授权的入口能接单。
 
 自动回归使用隔离节点和协议替身，过程无需调用模型。真实客户端验收在同一台 Mac 的两个独立回环节点上跑完八款 Agent 的接入、双向派活、解除和重接。macOS 文件夹弹窗也实测了同窗多选、取消零写入、重开后再次添加。
 

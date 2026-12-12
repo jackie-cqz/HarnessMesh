@@ -173,6 +173,7 @@ pub struct ReportProgress {
 }
 #[derive(Debug)]
 pub enum ToolCall {
+    Live(Value),
     Agents(ListAgents),
     FindCandidates(hmesh_core::agent_network::CandidateQuery),
     Sessions(SessionDirectoryQuery),
@@ -199,6 +200,21 @@ pub fn parse_call(name: &str, args: Value) -> Result<ToolCall> {
     }
     let wait_ok = |wait: Option<u64>| wait.is_none_or(|w| w <= MAX_WAIT_SECONDS);
     Ok(match name {
+        "mesh_live_session" => {
+            let mut op = args;
+            let node: Uuid = decode(
+                op.as_object_mut()
+                    .and_then(|o| o.remove("node_id"))
+                    .unwrap_or_default(),
+            )?;
+            if !matches!(
+                op["action"].as_str(),
+                Some("find" | "send" | "get" | "cancel")
+            ) {
+                return Err(MeshError::input("unknown live action"));
+            }
+            ToolCall::Live(json!({"node_id":node,"op":op}))
+        }
         "mesh_list_agents" => {
             let args: ListAgents = decode(args)?;
             if args
@@ -863,6 +879,15 @@ impl OwnerBackend {
         }
         let client = self.connect().await?;
         match call {
+            ToolCall::Live(body) => {
+                if self.profile.is_none() || self.session.is_some() {
+                    return Err(MeshError::new(
+                        ErrorCode::PermissionDenied,
+                        "requires a native profile",
+                    ));
+                }
+                client.post("/local/native-sessions/route", &body).await
+            }
             ToolCall::FindCandidates(query) => {
                 client.post("/local/agent-network/candidates", &query).await
             }
@@ -1738,6 +1763,15 @@ impl<B: Backend> Protocol<B> {
                     && let Some(entries) = list["tools"].as_array_mut()
                 {
                     entries.retain(|entry| entry["name"] != "mesh_list_test_recipes");
+                    entries.push(json!({
+                        "name":"mesh_live_session",
+                        "description":"Find explicitly shared original windows on one node. For send use session_ref and selection from find, a fresh request_id and message. Use get or cancel with the same node_id and request_id. Never retry with a new ID on disconnect. No history or new-session fallback.",
+                        "inputSchema":{"type":"object","additionalProperties":false,"required":["node_id","action"],"properties":{
+                            "node_id":{"type":"string","format":"uuid"},"action":{"type":"string","enum":["find","send","get","cancel"]},
+                            "session_ref":{"type":"string","format":"uuid"},"request_id":{"type":"string","format":"uuid"},
+                            "mode":{"type":"string","enum":["live","create","default","resume"],"description":"Use the same explicit mode in find and send. Default live. No fallback."},"selection":{"type":"string"},"message":{"type":"string","maxLength":65536}
+                        }}
+                    }));
                 }
                 list
             }

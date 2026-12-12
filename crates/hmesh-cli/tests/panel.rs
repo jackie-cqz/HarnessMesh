@@ -10,10 +10,13 @@ use tokio::{
 };
 
 async fn start_panel(dir: &std::path::Path) -> (tokio::process::Child, Value) {
+    start_panel_mode(dir, "--start-daemon").await
+}
+async fn start_panel_mode(dir: &std::path::Path, mode: &str) -> (tokio::process::Child, Value) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_hmesh"))
         .arg("--data-dir")
         .arg(dir)
-        .args(["--json", "panel", "--start-daemon", "--port", "0"])
+        .args(["--json", "panel", mode, "--port", "0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -44,6 +47,101 @@ async fn stop_panel(http: &reqwest::Client, ready: &Value) {
             .status(),
         200
     );
+}
+
+#[tokio::test]
+async fn monitor_and_owner_have_distinct_credentials_and_routes() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut owner, owner_ready) = start_panel(root.path()).await;
+    let (mut monitor, ready) = start_panel_mode(root.path(), "--monitor").await;
+    assert_eq!(ready["scope"], "loopback-monitor");
+    assert!(ready["owned_daemon_pid"].is_null());
+    let (origin, token) = ready["url"]
+        .as_str()
+        .unwrap()
+        .split_once("/#access=")
+        .unwrap();
+    let (admin, owner_token) = owner_ready["url"]
+        .as_str()
+        .unwrap()
+        .split_once("/#access=")
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for (url, wrong_token) in [
+        (format!("{admin}/api/overview"), token),
+        (format!("{origin}/api/monitor"), owner_token),
+    ] {
+        assert_eq!(
+            client
+                .get(url)
+                .bearer_auth(wrong_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    for path in [
+        "overview",
+        "progress",
+        "history",
+        "sessions",
+        "tasks",
+        "agents/install",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{origin}/api/{path}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    let id = uuid::Uuid::new_v4();
+    for path in [
+        "monitor".to_owned(),
+        "panel/stop".to_owned(),
+        "tasks".to_owned(),
+        "sessions".to_owned(),
+        format!("peers/{id}/access"),
+        format!("tasks/{id}/approve"),
+    ] {
+        let response = client
+            .post(format!("{origin}/api/{path}"))
+            .bearer_auth(token)
+            .header("origin", origin)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "MONITOR_READ_ONLY"
+        );
+    }
+    let response = client
+        .get(format!("{origin}/api/monitor"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let snapshot = response.text().await.unwrap();
+    assert!(!snapshot.contains(owner_token) && !snapshot.contains(token));
+    assert!(serde_json::from_str::<Value>(&snapshot).unwrap()["rows"].is_array());
+    monitor.kill().await.unwrap();
+    stop_panel(&client, &owner_ready).await;
+    assert!(owner.wait().await.unwrap().success());
 }
 
 #[tokio::test]
@@ -741,6 +839,7 @@ async fn panel_requires_launch_access_and_same_origin_before_mutating_a_task() {
             "--data-dir",
             instance.dir.to_str().unwrap(),
             "panel",
+            "--admin",
             "--port",
             "0",
         ])

@@ -36,7 +36,7 @@ async function node(name,agent,network,port='0'){
  return{mesh,card,dir};
 }
 async function panel(node){
- const child=start(['--json','--data-dir',node.dir,'panel','--port','0'],'pipe');
+ const child=start(['--json','--data-dir',node.dir,'panel','--admin','--port','0'],'pipe');
  const lines=createInterface({input:child.stdout});
  const[line]=await Promise.race([once(lines,'line'),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Panel startup timeout')),20000);t.unref();})]);
  lines.close();return JSON.parse(line).url;

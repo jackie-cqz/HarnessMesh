@@ -317,13 +317,13 @@ pub async fn run(dir: &Path, options: Options, json_output: bool) -> Result<Valu
     }
     let next = match (mode, &place) {
         (Mode::McpOnly, _) => {
-            "Next: run `hmesh panel`, open 配对节点 → 配对新电脑 and paste another computer's pairing code. This computer only connects out, so pairing starts here."
+            "Next: run `hmesh panel --admin`, open 配对节点 → 配对新电脑 and paste another computer's pairing code. This computer only connects out, so pairing starts here."
         }
         (Mode::Full, Place::Direct(_) | Place::Networks(_)) => {
-            "Next: run `hmesh panel` and open 配对节点 → 配对新电脑: for 10 minutes, other computers can pair with the code it shows (`hmesh pair show` does the same)."
+            "Next: run `hmesh panel --admin` and open 配对节点 → 配对新电脑: for 10 minutes, other computers can pair with the code it shows (`hmesh pair show` does the same)."
         }
         (Mode::Full, _) => {
-            "Next: run `hmesh panel` to pair with other computers and talk to agents. Others can pair with this computer's code (`hmesh pair show`)."
+            "Next: run `hmesh panel --admin` to pair with other computers and manage agents. Others can pair with this computer's code (`hmesh pair show`)."
         }
     };
     if !json_output {

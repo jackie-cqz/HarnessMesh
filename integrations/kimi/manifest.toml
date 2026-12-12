@@ -1,0 +1,24 @@
+id = "kimi"
+label = "Kimi Code CLI"
+program = "kimi"
+version = "1.0.0"
+protocol = 1
+os = ["macos", "windows", "linux"]
+
+[[entry]]
+kind = "mcp"
+offers = ["call"]
+permissions = ["native-profile"]
+route = "local"
+
+[[entry]]
+kind = "cli"
+offers = ["create", "resume", "report"]
+permissions = ["registered-project", "local-model"]
+route = "local"
+
+[[entry]]
+kind = "acp"
+offers = ["create", "resume", "report"]
+permissions = ["registered-project", "local-model"]
+route = "local"

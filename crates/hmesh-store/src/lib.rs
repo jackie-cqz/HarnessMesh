@@ -17,6 +17,7 @@ mod development;
 mod device_grants;
 mod execution_ledger;
 mod input_patches;
+pub mod live;
 pub mod native_delegation;
 mod outbound_input_reviews;
 mod progress;
@@ -48,7 +49,7 @@ pub struct Store {
     artifact_retention_seconds: u32,
 }
 /// The database schema this build creates and reads (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 35;
 /// Event kind of a message sent while a session's earlier history is not
 /// loaded yet. Stored at once; shown as a `user_message` after the history
 /// (see `Store::release_queued_messages`).
@@ -155,6 +156,7 @@ impl Store {
                 include_str!("../migrations/032_native_primary.sql"),
                 include_str!("../migrations/033_device_grants.sql"),
                 include_str!("../migrations/034_manual_native_primary.sql"),
+                include_str!("../migrations/035_live_sessions.sql"),
             ];
             for migration in migrations.iter().skip(version as usize) {
                 tx.execute_batch(migration).map_err(internal)?;
