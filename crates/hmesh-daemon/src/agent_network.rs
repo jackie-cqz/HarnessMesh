@@ -22,7 +22,7 @@ pub(super) struct DirectoryState {
     epoch: Uuid,
     revision: AtomicU64,
     lookups: AtomicU64,
-    seal: hmac::Key,
+    pub(super) seal: hmac::Key,
     known: Mutex<HashMap<Uuid, PeerObservation>>,
     inspections: Arc<tokio::sync::Semaphore>,
     pub(super) changed: tokio::sync::Notify,

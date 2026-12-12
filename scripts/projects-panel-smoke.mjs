@@ -34,7 +34,7 @@ function seed(state,id,cwd,history,ageSeconds){
  const at=Date.now()/1000-ageSeconds;utimesSync(file,at,at);
 }
 async function panel(node,env){
- const child=start(['--json','--data-dir',node.dir,'panel','--port','0'],'pipe',env);
+ const child=start(['--json','--data-dir',node.dir,'panel','--admin','--port','0'],'pipe',env);
  const lines=createInterface({input:child.stdout});
  const[line]=await Promise.race([once(lines,'line'),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Panel startup timeout')),20000);t.unref();})]);
  lines.close();return JSON.parse(line).url;

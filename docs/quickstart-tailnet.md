@@ -14,7 +14,7 @@ cargo build --release --locked -p hmesh-cli
 ./target/release/hmesh setup --mcp-only    # 只装 MCP：本机 agent 调用别的电脑，不接受任何连入
 ```
 
-setup 从 Tailscale 取本机 IP（Mac App Store 版的 CLI 位置同下文；也可 `--tailnet-address`），在 `~/.harnessmesh` 建节点，在后台启动 daemon（日志在节点目录的 `daemon.log`）。`--full` 还会登记本机已装的每个 ACP agent，选项 `--agents`、`--project` 和下面脚本的同名选项含义相同。开机自启和接入 Claude Code、Codex 都先问你，细节见 [MCP 说明](mcp.md#用-hmesh-setup-安装)。之后用 `hmesh panel` 打开面板。
+setup 从 Tailscale 取本机 IP（Mac App Store 版的 CLI 位置同下文；也可 `--tailnet-address`），在 `~/.harnessmesh` 建节点，在后台启动 daemon（日志在节点目录的 `daemon.log`）。`--full` 还会登记本机已装的每个 ACP agent，选项 `--agents`、`--project` 和下面脚本的同名选项含义相同。开机自启和接入 Claude Code、Codex 都先问你，细节见 [MCP 说明](mcp.md#用-hmesh-setup-安装)。之后用 `hmesh panel --admin` 配对与授权，用 `hmesh panel` 查看只读进展。
 
 只装 MCP 的电脑不开 Tailnet 监听，所以不需要防火墙放行，但配对只能从它发起：在它的面板里粘贴完整安装那台电脑的配对码。两台只装 MCP 的电脑之间不能配对。
 
@@ -40,10 +40,10 @@ node scripts/start-tailnet.mjs --name mac-a
 - `--project /absolute/dir`：agent 工作的项目目录（默认 `<root>/project`）。
 - `--root`、`--port`（默认 39880）、`--tailscale-executable`、`--skip-build`，完整说明见 `--help`。
 
-默认 Node 目录是仓库内 `.hmesh-v0/tailnet-<平台>/node`。启动后打开面板：
+默认 Node 目录是仓库内 `.hmesh-v0/tailnet-<平台>/node`。启动后可按以下方式打开管理面板。
 
 ```sh
-./target/debug/hmesh --data-dir "$PWD/.hmesh-v0/tailnet-darwin/node" panel
+./target/debug/hmesh --data-dir "$PWD/.hmesh-v0/tailnet-darwin/node" panel --admin
 ```
 
 Tailscale CLI 自动发现常规位置。Mac App Store 版使用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale` 并设置 `TAILSCALE_BE_CLI=1`；也可传 `--tailscale-executable /absolute/path`。

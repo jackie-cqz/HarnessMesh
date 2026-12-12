@@ -13,6 +13,8 @@ use std::{fs, path::PathBuf, process::ExitCode};
 use uuid::Uuid;
 mod artifact_download;
 mod folder_picker;
+mod integrations;
+mod live;
 mod maintenance;
 mod native_observer;
 mod panel;
@@ -76,6 +78,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Manage product integrations and check their native capabilities.
+    Integrations {
+        #[command(subcommand)]
+        command: integrations::Command,
+    },
     /// Show build and supported database schema without opening a node.
     Version,
     Template {
@@ -131,13 +138,19 @@ enum Commands {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
-    /// Serve the owner management panel on 127.0.0.1 only. No model is called at startup.
+    /// Show the read-only monitor on 127.0.0.1. Management is an explicit compatibility mode.
     Panel {
         #[arg(long, default_value_t = 38900)]
         port: u16,
-        /// Initialize an empty local instance if needed and own a Daemon only when not running.
+        /// Legacy owner panel with automatic daemon startup for local setup.
         #[arg(long)]
         start_daemon: bool,
+        /// Serve only the read-only monitor.
+        #[arg(long, conflicts_with = "start_daemon")]
+        monitor: bool,
+        /// Explicitly serve the legacy owner management routes.
+        #[arg(long, conflicts_with = "monitor")]
+        admin: bool,
     },
     /// Tell the panel's 进展 page where an agent's work stands. Hooks run it
     /// after every turn with --from; it then never fails the agent.
@@ -827,6 +840,13 @@ enum PairCommand {
 }
 #[derive(Subcommand)]
 enum NativeCommand {
+    /// Connect a native host over newline-delimited JSON on stdio.
+    Bridge(live::Bridge),
+    /// Manage, discover, dispatch and reconcile original live sessions.
+    Live {
+        #[command(subcommand)]
+        command: live::Command,
+    },
     Profiles,
     /// Preview or enable completion reporting for a previously connected Codex profile.
     CodexNotifications {
@@ -1353,6 +1373,9 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
         )
         .into());
     }
+    if let Commands::Integrations { command } = &cli.command {
+        return Ok(Some(integrations::execute(&dir, command).await?));
+    }
     if let Commands::Agent {
         command: AgentCommand::Catalog,
     } = &cli.command
@@ -1610,8 +1633,21 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
         hmesh_daemon::run(&dir).await?;
         return Ok(None);
     }
-    if let Commands::Panel { port, start_daemon } = cli.command {
-        panel::run(&dir, port, start_daemon, cli.json).await?;
+    if let Commands::Panel {
+        port,
+        start_daemon,
+        monitor,
+        admin,
+    } = cli.command
+    {
+        panel::run(
+            &dir,
+            port,
+            start_daemon,
+            cli.json,
+            monitor || !(start_daemon || admin),
+        )
+        .await?;
         return Ok(None);
     }
     // A relay keeps its own directory: no computer is involved.
@@ -1709,6 +1745,13 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             let instance = Instance::load(&dir)?;
             let client = hmesh_daemon::local_client(&instance)?;
             let value: Value = match command {
+                NativeCommand::Bridge(args) => {
+                    Box::pin(live::bridge(client, &instance, args)).await?;
+                    return Ok(None);
+                }
+                NativeCommand::Live { command } => {
+                    Box::pin(live::run(&client, &dir, command)).await?
+                }
                 NativeCommand::Profiles => client.get("/local/native/profiles").await?,
                 NativeCommand::Observe { .. } | NativeCommand::CodexNotify { .. } => unreachable!(),
                 NativeCommand::CodexNotifications {

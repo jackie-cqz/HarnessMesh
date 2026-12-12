@@ -4,7 +4,9 @@
 
 HarnessMesh lets coding agents delegate work across computers you own. From Pi on your laptop, you can ask DeepSeek Harness on a paired workstation to run a project's tests, then retrieve the result using the original request ID. The same workflow works between agents on one computer.
 
-The originating agent uses MCP. The receiving computer uses [ACP](https://agentclientprotocol.com) to run its local agent. Use the panel to connect agents, pair computers, grant access, handle approvals, and follow execution.
+Use MCP or Pi’s `/mesh` command to reach a shared Pi or DeepSeek Harness window. The owner chooses the window and the source profile that can use it. Pi also supports a separately verified background worker. [ACP](https://agentclientprotocol.com) remains available for managed execution.
+
+With a running daemon, `hmesh panel` opens the read-only monitor. Use `hmesh panel --admin` for the existing owner controls. The setup command below, `panel --start-daemon`, also opens owner controls. [Native sessions](docs/native-hosts.md) · [Integration packs](docs/integrations.md) · [Protocol and recovery](docs/live-delivery.md)
 
 ![HarnessMesh Agent onboarding showing the separate MCP and ACP setup steps](docs/images/native-profile-onboarding.png)
 
@@ -123,9 +125,15 @@ npm ci --ignore-scripts
 npx playwright install chromium
 npm run test:guided-onboarding
 npm run test:progress-panel
+node --test scripts/native-hosts.test.mjs
+node scripts/live-sessions-smoke.mjs
+node scripts/live-recovery-smoke.mjs
+node scripts/monitor-smoke.mjs
 ```
 
-The automated suite uses isolated nodes and protocol fixtures without model calls. Real-client acceptance on one Mac used two separate loopback nodes to check all eight named products through onboarding, bidirectional delegation, disconnection, and reconnection. The macOS native folder dialog was also checked for adding two folders at once, making zero writes on cancel, and adding a folder after reopening.
+The native path has been exercised on one Mac with three isolated daemons, Pi 1.4.0 and DSH Web 0.2.2-rc.5. A real Codex CLI used a scripted local model to drive MCP while Pi used a real model. Native delivery across physical Mac and Windows computers still needs validation. The 12 integration manifests describe individual entry points and their verification requirements. A manifest alone never opens an incoming connection.
+
+The managed ACP suite uses isolated nodes and protocol fixtures without model calls. Real-client acceptance on one Mac used two separate loopback nodes to check all eight named products through onboarding, bidirectional delegation, disconnection, and reconnection. The macOS native folder dialog was also checked for adding two folders at once, making zero writes on cancel, and adding a folder after reopening.
 
 ## Status
 

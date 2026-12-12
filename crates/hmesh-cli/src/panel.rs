@@ -1,4 +1,6 @@
 //! Loopback browser bridge. Owner TLS credentials never leave this process.
+mod monitor;
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
@@ -73,6 +75,7 @@ const KNOWN_FEATURES: &[&str] = &[
 struct Panel {
     client: Client,
     data_dir: PathBuf,
+    monitor: bool,
     host: String,
     origin: String,
     token: String,
@@ -87,7 +90,12 @@ pub async fn run(
     port: u16,
     start_daemon: bool,
     json_output: bool,
+    monitor: bool,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !(monitor && start_daemon),
+        "monitor requires an independently running Daemon"
+    );
     // Bind first: a port conflict must not start a Daemon or execute its queued work.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let instance = if start_daemon && !dir.join("identity.json").exists() {
@@ -145,6 +153,7 @@ pub async fn run(
     let state = Panel {
         client,
         data_dir: instance.dir.clone(),
+        monitor,
         host,
         origin,
         token,
@@ -152,7 +161,108 @@ pub async fn run(
         stop,
         picking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
-    let app = Router::new()
+    let app = if monitor {
+        monitor::routes()
+    } else {
+        owner_routes()
+    };
+    let app = app
+        .route(
+            "/assets/panel.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../../../web/panel/panel.css"),
+                )
+            }),
+        )
+        .route(
+            "/assets/brand.svg",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("../../../web/panel/brand.svg"),
+                )
+            }),
+        )
+        .route("/assets/agent-icons/{name}", get(agent_icon))
+        .route(
+            "/favicon.ico",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/x-icon")],
+                    include_bytes!("../../../web/panel/favicon.ico").as_slice(),
+                )
+            }),
+        )
+        .route(
+            "/assets/theme.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/panel/theme.js"),
+                )
+            }),
+        )
+        .route(
+            "/assets/progress.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../../../web/panel/progress.css"),
+                )
+            }),
+        )
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "NOT_FOUND") })
+        .layer(DefaultBodyLimit::max(524288))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .with_state(state);
+    if json_output {
+        println!(
+            "{}",
+            json!({"url":url,"pid":std::process::id(),"owned_daemon_pid":owned_pid,"scope":if monitor {"loopback-monitor"} else {"loopback-owner-panel"}})
+        );
+    } else if monitor {
+        println!(
+            "HarnessMesh 本机只读监控\n{url}\n访问链接仅供本机使用。Ctrl+C 关闭监控，任务继续运行。"
+        );
+    } else {
+        println!(
+            "HarnessMesh 本机管理面板\n{url}\n访问链接仅供本机使用。Ctrl+C 正常关闭面板；仅本次启动的 Daemon 会一并停止。"
+        );
+    }
+    let served = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                // Ctrl+C or a stop signal also ends what waits on the panel's
+                // stop, such as an open folder dialog.
+                _ = shutdown_signal() => { let _ = on_signal.send(true); },
+                _ = stopping.changed() => {}
+            }
+        })
+        .await;
+    if let Some(mut child) = owned {
+        if matches!(child.try_wait(), Ok(None))
+            && let Ok(owner) = hmesh_daemon::local_client(&instance)
+            && let Ok(status) = owner.get::<Value>("/local/status").await
+            && status["pid"].as_u64() == child.id().map(u64::from)
+        {
+            let _ = owner.post::<_, Value>("/local/stop", &json!({})).await;
+        }
+        if tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+    served?;
+    Ok(())
+}
+
+fn owner_routes() -> Router<Panel> {
+    Router::new()
         .route(
             "/assets/agents.js",
             get(|| async {
@@ -202,43 +312,6 @@ pub async fn run(
         .route(
             "/",
             get(|| async { Html(include_str!("../../../web/panel/index.html")) }),
-        )
-        .route(
-            "/assets/panel.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../../../web/panel/panel.css"),
-                )
-            }),
-        )
-        .route(
-            "/assets/brand.svg",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/svg+xml")],
-                    include_str!("../../../web/panel/brand.svg"),
-                )
-            }),
-        )
-        .route("/assets/agent-icons/{name}", get(agent_icon))
-        .route(
-            "/favicon.ico",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/x-icon")],
-                    include_bytes!("../../../web/panel/favicon.ico").as_slice(),
-                )
-            }),
-        )
-        .route(
-            "/assets/theme.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../web/panel/theme.js"),
-                )
-            }),
         )
         .route(
             "/assets/panel.js",
@@ -378,15 +451,6 @@ pub async fn run(
             }),
         )
         .route(
-            "/assets/progress.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../../../web/panel/progress.css"),
-                )
-            }),
-        )
-        .route(
             "/assets/inbox.js",
             get(|| async {
                 (
@@ -515,49 +579,8 @@ pub async fn run(
             post(session_permission),
         )
         .route("/api/sessions/{id}/{action}", post(session_action))
-        .fallback(|| async { error(StatusCode::NOT_FOUND, "NOT_FOUND") })
-        .layer(DefaultBodyLimit::max(524288))
-        .layer(middleware::from_fn_with_state(state.clone(), guard))
-        .with_state(state);
-    if json_output {
-        println!(
-            "{}",
-            json!({"url":url,"pid":std::process::id(),"owned_daemon_pid":owned_pid,"scope":"loopback-owner-panel"})
-        );
-    } else {
-        println!(
-            "HarnessMesh 本机管理面板\n{url}\n访问链接仅供本机使用。Ctrl+C 正常关闭面板；仅本次启动的 Daemon 会一并停止。"
-        );
-    }
-    let served = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                // Ctrl+C or a stop signal also ends what waits on the panel's
-                // stop, such as an open folder dialog.
-                _ = shutdown_signal() => { let _ = on_signal.send(true); },
-                _ = stopping.changed() => {}
-            }
-        })
-        .await;
-    if let Some(mut child) = owned {
-        if matches!(child.try_wait(), Ok(None))
-            && let Ok(owner) = hmesh_daemon::local_client(&instance)
-            && let Ok(status) = owner.get::<Value>("/local/status").await
-            && status["pid"].as_u64() == child.id().map(u64::from)
-        {
-            let _ = owner.post::<_, Value>("/local/stop", &json!({})).await;
-        }
-        if tokio::time::timeout(Duration::from_secs(10), child.wait())
-            .await
-            .is_err()
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-    }
-    served?;
-    Ok(())
 }
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -874,6 +897,13 @@ async fn guard(State(s): State<Panel>, req: Request, next: Next) -> Response {
             .unwrap_or("");
         if !bool::from(token.as_bytes().ct_eq(s.token.as_bytes())) {
             error(StatusCode::UNAUTHORIZED, "PANEL_ACCESS_REQUIRED")
+        } else if s.monitor {
+            // Never enter the management bridge, including its compatibility checks.
+            if req.method() != Method::GET {
+                error(StatusCode::FORBIDDEN, "MONITOR_READ_ONLY")
+            } else {
+                next.run(req).await
+            }
         } else if req.method() == Method::POST
             && req
                 .headers()

@@ -4,7 +4,9 @@
 
 HarnessMesh 让你自己的电脑上的编程 Agent 互相派活。你可以在笔记本的 Pi 里请工作站的 DeepSeek Harness 跑项目测试，再用原请求 ID 找回结果。同一台电脑上的不同 Agent 也能用同样的方式协作。
 
-委派由原生客户端通过 MCP 发起。执行电脑通过 [ACP](https://agentclientprotocol.com) 运行它自己的 Agent。面板负责接入、配对、授权、审批和查看执行进度。
+通过 MCP 或 Pi 的 `/mesh` 命令，可以把工作交给已经打开的 Pi 或 DeepSeek Harness 会话。接单端选择共享哪个窗口、允许哪个来源使用。Pi 也可以单独开启经过验证的后台执行。原有的 [ACP](https://agentclientprotocol.com) 受管执行继续可用。
+
+Daemon 已运行时，`hmesh panel` 默认打开只读监控。`hmesh panel --admin` 可进入兼容管理界面。下方用于首次设置的 `panel --start-daemon` 也会打开管理界面。[原生会话接单](docs/native-hosts.md) · [集成包](docs/integrations.md) · [交付与恢复](docs/live-delivery.md)
 
 ![HarnessMesh Agent 接入面板展示 MCP 发起与 ACP 接单的步骤](docs/images/native-profile-onboarding.png)
 
@@ -123,7 +125,13 @@ npm ci --ignore-scripts
 npx playwright install chromium
 npm run test:guided-onboarding
 npm run test:progress-panel
+node --test scripts/native-hosts.test.mjs
+node scripts/live-sessions-smoke.mjs
+node scripts/live-recovery-smoke.mjs
+node scripts/monitor-smoke.mjs
 ```
+
+原生会话在一台 Mac 的三个隔离节点中验证，使用 Pi 1.4.0、DSH Web 0.2.2-rc.5 和真实模型。Codex CLI 另用本地脚本模型驱动 MCP。新路径仍待 Mac 与 Windows 双机验证。内置的 12 份集成清单列出各入口的验证要求，只有通过验证并获得授权的入口能接单。
 
 自动回归使用隔离节点和协议替身，过程无需调用模型。真实客户端验收在同一台 Mac 的两个独立回环节点上跑完八款 Agent 的接入、双向派活、解除和重接。macOS 文件夹弹窗也实测了同窗多选、取消零写入、重开后再次添加。
 

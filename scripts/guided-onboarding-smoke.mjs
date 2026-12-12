@@ -33,7 +33,7 @@ async function node(name,product){
  const daemon=start(['--data-dir',dir,'daemon','start'],env);
  await until(()=>{try{return mesh.call(['daemon','status']);}catch{return null;}});
  const card=mesh.call(['node','show']);
- const child=start(['--data-dir',dir,'--json','panel','--port','0'],env,['ignore','pipe','inherit']);
+ const child=start(['--data-dir',dir,'--json','panel','--admin','--port','0'],env,['ignore','pipe','inherit']);
  const lines=createInterface({input:child.stdout});
  const [line]=await once(lines,'line',{signal:AbortSignal.timeout(20000)});lines.close();
  return {dir,mesh,card,work,env,daemon,url:JSON.parse(line).url};
@@ -695,7 +695,18 @@ try{
  const detachResult=b.locator('.agent-detach-result');
  await detachResult.getByRole('heading',{name:/已解除接入$/}).waitFor();
  assert(await detachResult.getByText('已清理',{exact:true}).count()===2,'Detach receipt did not show both cleanup results');
- if(screenshots)await detachResult.screenshot({path:join(screenshots,'detach-complete.png'),animations:'disabled'});
+ // The inventory refresh can replace the receipt between the assertion and
+ // Playwright's scroll. Re-resolve only that stale DOM node, never retry detach.
+ if(screenshots)await until(async()=>{
+  if(await detachResult.getByText('已清理',{exact:true}).count()!==2)return false;
+  try{
+   await detachResult.screenshot({path:join(screenshots,'detach-complete.png'),animations:'disabled',timeout:4000});
+   return true;
+  }catch(error){
+   if(!error.message.includes('Element is not attached to the DOM'))throw error;
+   return false;
+  }
+ },8,'Could not capture the completed detach receipt');
  await directory.getByRole('button',{name:/Alternative Codex/}).click();
  await alternateCard.waitFor();
  await originalSidebar.waitFor({state:'detached'});

@@ -16,7 +16,7 @@ fn denied() -> MeshError {
     )
 }
 
-fn profile_in(c: &Connection, id: Uuid) -> Result<NativeProfile> {
+pub(super) fn profile_in(c: &Connection, id: Uuid) -> Result<NativeProfile> {
     let body: Option<String> = c
         .query_row(
             "SELECT profile_json FROM native_profiles WHERE profile_id=?1",
@@ -53,7 +53,7 @@ fn primary_in(c: &Connection, harness: HarnessKind) -> Result<Option<NativeProfi
     .transpose()
 }
 
-fn profile_selected(c: &Connection, profile: &NativeProfile) -> Result<bool> {
+pub(super) fn profile_selected(c: &Connection, profile: &NativeProfile) -> Result<bool> {
     if !single_product(profile.harness) {
         return Ok(true);
     }
@@ -240,6 +240,12 @@ pub(super) fn bind_in(
     execution: Option<Uuid>,
     from_origin: bool,
 ) -> Result<()> {
+    // A live delivery cannot also be attached to an ACP turn.
+    if execution.is_some() && binding.kind==DelegationKind::Session && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM live_orders WHERE id=?1 UNION ALL SELECT 1 FROM live_origins WHERE id=?1)",
+        [binding.request_id.to_string()],|r|r.get::<_,bool>(0)).map_err(internal)?{
+        return Err(MeshError::new(ErrorCode::TaskConflict,"request is bound to a native host"))
+    }
     if from_origin
         && origin_in(tx, binding.origin.profile_id, sender != executor)? != binding.origin
     {

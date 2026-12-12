@@ -20,7 +20,9 @@ pub(crate) const AGENT_PROJECT_ACCESS: &str = "agent-project-access-v1";
 pub(crate) const NATIVE_AGENT_DIRECTORY: &str = "native-agent-directory-v1";
 pub(crate) use hmesh_core::task_approval::REPLACEMENT_FEATURE as TASK_REPLACEMENT;
 
+pub(crate) const LIVE_SESSIONS: &str = "live-sessions-v1";
 const FEATURES: &[&str] = &[
+    LIVE_SESSIONS,
     SESSION_DIRECTORY,
     SESSION_REQUESTS,
     SESSION_DEFAULT_PROJECT,

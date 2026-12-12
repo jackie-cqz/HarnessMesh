@@ -27,7 +27,7 @@ mkdir -p "$HMESH_RUN"/{a-pi-manual,a-pi-auto,b-dsh}
 "$HMESH_BIN" --data-dir "$HMESH_RUN/b-node" init --name mesh-test-b --network loopback --port 0
 ```
 
-把相同的 `HMESH_BIN` 和 `HMESH_RUN` 绝对路径带到各终端。A 的终端执行 `export PI_CODING_AGENT_DIR="$HMESH_RUN/a-pi-manual"`，B 的终端执行 `export DSH_HOME="$HMESH_RUN/b-dsh"`。分别以各自的节点目录运行 `"$HMESH_BIN" --data-dir "$HMESH_RUN/a-node" daemon start` 和 B 的对应命令。在另开的终端沿用各自的环境，将 `daemon start` 换成 `panel --port 0` 启动面板。用实际启动链接进入各自面板。关闭时在本轮进程的终端按 Ctrl+C。 [面板启动参数](local-panel.md#启动与关闭)
+把相同的 `HMESH_BIN` 和 `HMESH_RUN` 绝对路径带到各终端。A 的终端执行 `export PI_CODING_AGENT_DIR="$HMESH_RUN/a-pi-manual"`，B 的终端执行 `export DSH_HOME="$HMESH_RUN/b-dsh"`。分别以各自的节点目录运行 `"$HMESH_BIN" --data-dir "$HMESH_RUN/a-node" daemon start` 和 B 的对应命令。在另开的终端沿用各自的环境，将 `daemon start` 换成 `panel --admin --port 0` 启动面板。用实际启动链接进入各自面板。关闭时在本轮进程的终端按 Ctrl+C。 [面板启动参数](local-panel.md#启动与关闭)
 
 ## 接入与派活
 

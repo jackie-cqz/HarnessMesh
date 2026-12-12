@@ -663,7 +663,10 @@ fn recent_requests_upgrade_preserves_a_legacy_turn_without_inventing_times() {
     drop(store);
     let legacy = rusqlite::Connection::open(&path).unwrap();
     legacy
-        .execute_batch(include_str!("fixtures/drop_write_grants.sql"))
+        .execute_batch(concat!(
+            include_str!("fixtures/drop_live_sessions.sql"),
+            include_str!("fixtures/drop_write_grants.sql")
+        ))
         .unwrap();
     legacy
         .execute_batch(
@@ -713,8 +716,11 @@ fn upgrading_preserves_each_legacy_active_session_on_a_shared_directory() {
     drop(store);
 
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("fixtures/drop_write_grants.sql"))
-        .unwrap();
+    db.execute_batch(concat!(
+        include_str!("fixtures/drop_live_sessions.sql"),
+        include_str!("fixtures/drop_write_grants.sql")
+    ))
+    .unwrap();
     db.execute_batch("DROP TABLE outbound_input_reviews; DROP TABLE session_workspace_waits; DROP TABLE session_workspace_leases; PRAGMA user_version=24;").unwrap();
     let legacy_turn = Uuid::new_v4();
     for (status, body) in [
@@ -777,8 +783,11 @@ fn migration_requires_review_for_preexisting_owner_approval_only() {
         .unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("fixtures/drop_write_grants.sql"))
-        .unwrap();
+    db.execute_batch(concat!(
+        include_str!("fixtures/drop_live_sessions.sql"),
+        include_str!("fixtures/drop_write_grants.sql")
+    ))
+    .unwrap();
     db
         .execute_batch(
             "DROP TABLE task_approvals; DROP TABLE test_delivery; DROP TABLE agent_inventory_profiles; DROP TABLE agent_inventory_settings;
@@ -1099,6 +1108,8 @@ fn schema_31_duplicate_native_profiles_require_owner_selection() {
     drop(Store::open(&path).unwrap());
     {
         let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("fixtures/drop_live_sessions.sql"))
+            .unwrap();
         db.execute_batch("DROP VIEW native_device_projects; DROP TABLE device_grants; DROP TABLE native_agent_primary; PRAGMA user_version=31;")
             .unwrap();
         for (id, harness) in [

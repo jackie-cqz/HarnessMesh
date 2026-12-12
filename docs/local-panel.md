@@ -2,11 +2,17 @@
 
 页面内置在 CLI 中，无前端构建、外部字体或云服务依赖。浏览器通过本机桥接进程访问 owner mTLS API，仅监听 127.0.0.1。
 
+## 只读监控
+
+已运行 Daemon 时，直接执行 `hmesh panel` 或 `hmesh panel --monitor`。浏览器只访问进展、获准的回执和用量，无法发起委派、审批、写入配置或停止 Daemon。关闭网页或监控进程不影响正在执行的任务。原生会话管理见[原生接单与查收](native-hosts.md)。
+
 ## 启动与关闭
+
+以下说明适用于兼容管理模式。`--admin` 显式开放本机管理操作。沿用旧启动器的 `--start-daemon` 也会开放管理界面，适合初始化节点。
 
 ```sh
 cargo +stable build --locked -p hmesh-cli
-./target/debug/hmesh --data-dir "$PWD/.hmesh-v0/tailnet-darwin/node" panel
+./target/debug/hmesh --data-dir "$PWD/.hmesh-v0/tailnet-darwin/node" panel --admin
 ```
 
 默认连接已有 Daemon。加 `--start-daemon` 可初始化新的空目录，并在没有 Daemon 时启动一个。已有身份、策略和凭据不会被重建。端口默认 38900，支持 `--port 38901` 或自动分配的 `--port 0`；没有对公网、局域网或 Tailnet 监听的选项。Windows 使用 `.exe` 和现有 Node 路径。
