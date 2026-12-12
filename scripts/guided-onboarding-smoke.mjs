@@ -2,11 +2,12 @@
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {chmodSync,copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {chmodSync,copyFileSync,cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {delimiter,join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {Mesh,assert,openPanelAdvanced,until} from './acceptance/common.mjs';
+import {prepare} from './architecture-acceptance/fixture.mjs';
 
 const {chromium}=await import(process.env.HMESH_PLAYWRIGHT_MODULE||'playwright');
 const root=mkdtempSync(join(process.platform==='darwin'?'/tmp':tmpdir(),'hmesh-guided-'));
@@ -57,6 +58,36 @@ function pair(a,b){
  b.mesh.call(['pair','approve',request.request_id,'--expect-fingerprint',a.card.fingerprint]);
  a.mesh.call(['pair','approve',request.request_id,'--expect-fingerprint',b.card.fingerprint]);
 }
+// Provision only the fixed test and its evidence. The panel still has to grant
+// this device access to the enrolled receiver, and revoking it must stop both.
+function registerFixedTest(win,mac,id){
+ const files=prepare(join(root,'guided-test'),'B');
+ cpSync(files.project,win.work,{recursive:true});
+ const {agent,project_id}=win.mesh.call(['agent','summary',id]);
+ const project_ref='guided-work',evidence='out/hmesh-test-evidence.json';
+ const recipe={recipe_id:'guided-check',revision:1};
+ const config=join(files.owner,'agent.toml');
+ writeFileSync(config,[
+  '[agent]',`name=${JSON.stringify(agent.name)}`,'harness="dsh"',`project_id="${project_id}"`,
+  '[project]',`root=${JSON.stringify(win.work)}`,`logical_ref="${project_ref}"`,'allowed_tools=["read"]',`artifact_paths=["${evidence}"]`,
+  '[adapter]',`executable=${JSON.stringify(join(win.env.HOME,'bin','dsh'+ext))}`,'env_allowlist=[]'
+ ].join('\n'));
+ win.mesh.call(['agent','update',id,'--config',config]);
+ const registration=join(files.owner,'recipe.json');
+ writeFileSync(registration,JSON.stringify({
+  card:{reference:recipe,agent_id:id,project_id,checker_sha256:files.checker_sha256},
+  runner:process.execPath,checker:files.checker
+ }));
+ win.mesh.call(['test-recipe','register','--file',registration]);
+ const policy=join(files.owner,'policy.toml');
+ writeFileSync(policy,[
+  '[[artifact_exports]]',`peer="${mac.card.node_id}"`,`agent="${id}"`,`project="${project_id}"`,`paths=["${evidence}"]`,
+  '[[test_recipe_grants]]',`peer="${mac.card.node_id}"`,`recipe={recipe_id="${recipe.recipe_id}",revision=${recipe.revision}}`
+ ].join('\n'));
+ win.mesh.call(['policy','--file',policy]);
+ win.mesh.call(['peers','access',mac.card.node_id,'confirm']);
+ return {project_ref,recipe,commit:files.base};
+}
 function stdio(node,profile){
  const idValue=typeof profile==='string'?profile:profile.profile_id;
  const installation=typeof profile==='string'?null:profile.installation;
@@ -80,7 +111,6 @@ try{
  mkdirSync(mac.env.CODEX_HOME,{recursive:true});
  writeFileSync(codexPath,codexLegacy);
  pair(mac,win);
- win.mesh.call(['peers','access',mac.card.node_id,'confirm']);
  for(const [node,other] of [[mac,win],[win,mac]])node.mesh.call(['native','discovery',other.card.node_id,'enable']);
  browser=await chromium.launch({headless:true,...(process.env.HMESH_CHROME?{executablePath:process.env.HMESH_CHROME}:{})});
  const a=await open(mac),b=await open(win);
@@ -332,6 +362,7 @@ try{
  await exact(dsh,'检查 ACP 并登记').click();
  await b.locator('#agent-inspector-detail [data-harness="dsh"][data-agent-id]').waitFor();
  await currentStep(receiverPanel).getByText('验证运行',{exact:true}).waitFor();
+ const fixed=registerFixedTest(win,mac,dshProfile.profile_id);
  let verificationId;
  const verifyPattern='**/api/agents/*/verify';
  await b.route(verifyPattern,async route=>{
@@ -477,7 +508,16 @@ try{
  await exact(deviceSettings,'关闭原生 MCP 设置').click();
  const pending=await second.tool('mesh_send',{agent:target.ref,project:extraProject.project_id,message:'pending when revoked'});
  assert(pending.status==='pending_approval','The next session did not wait for confirmation');
- const taskDraft={request_id:randomUUID(),node_id:win.card.node_id,agent_id:target.agent_id,project:target.default_project_id,goal:'Fixture task pending at revocation'};
+ const query={operation:'test',project_ref:fixed.project_ref,requirements:{git_commit:fixed.commit,
+  recipe:{key:fixed.recipe.recipe_id,revision:fixed.recipe.revision},artifact_kind:'test-evidence'}};
+ const found=await second.tool('mesh_find_candidates',query);
+ const candidate=found.nodes?.find(node=>node.node_id===win.card.node_id)?.candidates.find(c=>
+  c.agent_id===target.agent_id&&c.project_id===target.default_project_id);
+ assert(candidate?.selection&&candidate.requires_approval,
+  `No approvable fixed test for the enrolled receiver: ${JSON.stringify(candidate?.checks??found.error)}`);
+ const taskDraft={request_id:randomUUID(),node_id:win.card.node_id,agent_id:target.agent_id,project:target.default_project_id,
+  goal:'Fixture task pending at revocation',git_version:{mode:'pinned',commit:fixed.commit},
+  test_recipe:fixed.recipe,network:{selection:candidate.selection}};
  const task=await second.tool('mesh_submit_task',taskDraft);
  assert(task.status==='PENDING_APPROVAL',`Device grant did not authorize one-shot tasks: ${JSON.stringify(task)}`);
  const running=await second.tool('mesh_send',{agent:target.ref,project:extraProject.project_id,message:'fixture:wait-after-output'});
