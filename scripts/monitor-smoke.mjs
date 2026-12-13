@@ -31,7 +31,7 @@ async function node(name){
  return {dir,mesh,daemon,card:mesh.call(['node','show'])};
 }
 async function panel(node,monitor){
- const child=start(node.dir,['panel','--port','0',...monitor?[]:['--admin']]);
+ const child=start(node.dir,['panel','--port','0',...monitor?[]:['--monitor']]);
  const lines=createInterface({input:child.stdout});
  const line=await Promise.race([once(lines,'line'),once(child,'exit').then(()=>null),new Promise(resolve=>{
   const timer=setTimeout(()=>resolve(null),12000);timer.unref();
@@ -195,21 +195,25 @@ try{
  report(mac,'complete','Codex','整理测试报告','已核对。','done');
  const conflict=spawnSync(binary,['--data-dir',mac.dir,'panel','--monitor','--start-daemon'],{timeout:3000});
  assert.equal(conflict.status,2,'Monitor must never own a daemon');
- const owner=await panel(mac,false);
+ const other=await panel(mac,false);
  browser=await chromium.launch({headless:true,...process.env.HMESH_CHROME?{executablePath:process.env.HMESH_CHROME}:{}});
- const page=await browser.newPage({viewport:{width:1280,height:800},deviceScaleFactor:2,reducedMotion:'reduce'});
+ const page=await browser.newPage({locale:'zh-CN',viewport:{width:1280,height:800},deviceScaleFactor:2,reducedMotion:'reduce'});
  page.on('pageerror',e=>errors.push(e.message));page.setDefaultTimeout(17000);
- await page.goto(owner.url.href);
+ await page.goto(other.url.href);
  await page.locator('#progress-view').getByText('复查退款失败用例',{exact:true}).first().waitFor();
- const before=await shotsOf(page,'before');
+ const before=await shotsOf(page,'explicit');
+ assert.equal(other.scope,'loopback-monitor');
+ assert.equal(before['.sidebar'].width,263);
+ assert.equal(before['#page-title'].font,'24px');
+ assert.equal(before['.brand'].font,'15px');
  const monitor=await panel(mac,true);
  assert.equal(monitor.scope,'loopback-monitor');
- assert.equal((await call(owner,'/api/overview','GET',monitor.token)).status,401);
+ assert.equal((await call(other,'/api/overview','GET',monitor.token)).status,401);
  assert.equal((await call(monitor,'/api/monitor','GET','')).status,401);
  assert.equal((await fetch(monitor.url.origin+'/api/monitor',{headers:{Authorization:'Bearer '+monitor.token,Origin:'https://example.invalid'}})).status,403);
  for (const method of ['PATCH','DELETE','PUT']) assert.equal((await call(monitor,'/api/monitor',method)).status,403);
- assert.equal((await call(monitor,'/api/monitor','GET',owner.token)).status,401);
- for(const path of ['/api/overview','/api/runtime','/api/tasks','/api/progress','/api/history','/assets/panel.js']){
+ assert.equal((await call(monitor,'/api/monitor','GET',other.token)).status,401);
+ for(const path of ['/api/overview','/api/runtime','/api/tasks','/api/progress','/api/history','/assets/panel.js','/assets/onboarding.js','/assets/admin-preferences.js','/api/startup','/api/agents/detect','/api/native/profiles','/api/pairs/request']){
   assert.equal((await call(monitor,path)).status,404,'unexpected route '+path);
  }
  const id=randomUUID();
@@ -222,7 +226,7 @@ try{
  assert.doesNotMatch(raw,/HIDDEN_PRIVATE_PROMPT|private-job|owner_token|history|fingerprint/);
  assert.equal(JSON.parse(raw).tasks_unavailable,false);
  assert.equal(JSON.parse(raw).native_unavailable,false);
- assert.ok(!raw.includes(owner.token)&&!raw.includes(monitor.token));
+ assert.ok(!raw.includes(other.token)&&!raw.includes(monitor.token));
  await page.goto(monitor.url.href);
  const content=page.locator('#progress-view');
  const delegated=content.locator('details').filter({hasText:'复查退款失败用例'});
@@ -231,6 +235,9 @@ try{
  assert.equal(await page.locator('nav button').count(),1);
  assert.equal(await content.getByText('整理测试报告',{exact:true}).count(),0);
  const after=await shotsOf(page,'after');
+ if(process.argv.includes('--readme')){
+  await page.screenshot({path:resolve('docs/images/native-agent-reports.png'),animations:'disabled'});
+ }
  assert.deepEqual(after,before,'Progress page shell dimensions changed');
  await page.getByRole('button',{name:'当前任务 3'}).waitFor();
  assert.equal(await content.locator('.progress-list').count(),2);
@@ -312,11 +319,11 @@ try{
  assert.equal(mac.daemon.exitCode,null);
  assert.ok(mac.mesh.call(['daemon','status']));
  const finished=await until(async()=>{
-  const row=(await (await call(owner,'/api/progress')).json()).progress.data.threads.find(t=>t.request?.request_id===request);
-  return row?.state==='done'&&row;
+  const row=(await (await call(other,'/api/monitor')).json()).rows.find(t=>t.request_id===request);
+  return row?.status==='done'&&row;
  },10,'Task did not complete after monitor closed');
- assert.match(finished.reply_preview,/step by step done/);
- const evidence={passed:true,scope:'read-only monitor',model_calls:0,before,after,request,nativeRequest,final:finished.state,
+ assert.match(finished.preview,/step by step done/);
+ const evidence={passed:true,scope:'read-only monitor',model_calls:0,before,after,request,nativeRequest,final:finished.status,
   checks:['isolated-token','read-allowlist','write-denied','redacted','offline-clear','revoked','layout','title-alignment','agent-filter','keyboard-summary','empty-filter','narrow-receipt','absent-usage','long-title','measured-usage','native-approval','native-bridge-receipt','native-revoked','delegation-receipt','in-flight-completion-after-close']};
  if(shots)writeFileSync(join(shots,'monitor-evidence.json'),JSON.stringify(evidence,null,2)+'\n');
  console.log(JSON.stringify(evidence));

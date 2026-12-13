@@ -243,7 +243,7 @@ pub fn routes() -> Router<AppState> {
 fn no_passcode() -> ApiError {
     ApiError(MeshError::new(
         ErrorCode::PermissionDenied,
-        "this computer has no passcode open: open 配对新电脑 in its panel (or run `hmesh pair show` there) for a new one",
+        "this computer has no passcode open: run `hmesh pair show` there for a new one",
     ))
 }
 fn mismatch() -> ApiError {

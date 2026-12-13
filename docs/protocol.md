@@ -102,11 +102,11 @@ owner POST `/local/tasks/preflight` 接受 `{peer_id,request_id,task}`，由本�
 
 `POST /hmesh/v1/input-patches/cursor` 只接收 `binding` 和 `expected_ledger`，返回已存偏移 `next_offset` 和 `prefix_sha256`。与上传使用同样的授权检查。发起端比对相同长度的本机冻结内容后继续传输。支持输入但缺少该路由的旧节点仍可从零重送相同分段。schema 26 在发起端记录 owner 已审阅的准确绑定。预览 ID 和本机原路径留在发起端，旧暂存记录不充当 owner 的传输确认。 [Git 交接操作](mcp.md#交接未提交的-git-改动)
 
-### 面板版本与交接
+### 只读监控与管理权限
 
-浏览器的 GET `/api/runtime` 是本机面板桥接接口，只返回 CLI 版本/schema、Daemon 版本/PID/schema/网络/已知能力和手工升级说明。Daemon 版本未报告时保持未知；不会用 CLI 版本推测。缺少基础任务工作流或预检的旧 Daemon 可只读观察；服务器拒绝除关闭本次面板以外的写操作，开发能力单独判定。能力会重新读取；失联进入只读但不推断必须升级。面板不执行备份、迁移或重启。
+`hmesh panel` 仅监听本机回环。浏览器用本次监控的令牌访问 `GET /api/monitor` 和按需查询版本的 `GET /api/release`。浏览器无法通过监控进程调用管理路由，也无法启动、停止、迁移 Daemon。监控退出不影响后台工作。
 
-审批待办和固定任务交接说明只引用任务身份及执行端本机操作，不共享 owner 访问链接、token 或远程批准权。执行成功和工件验收分开呈现；终态后的核验记录继续观察，编辑中的核验表单保留输入。面板的预检、兼容模式与待办流程见 [本机面板](local-panel.md)。
+执行端 owner 通过本机 CLI 使用 `hmesh inbox` 检查并处理待办。任务执行成功和工件核验分开记录。跨机交接只传请求或任务 ID，不共享 owner 凭据和监控令牌。见[只读监控与本机管理](local-panel.md)。
 
 受管资源 owner 路由包括 GET/POST `/local/services`、`/local/tunnels`、`/local/connections`，指定 id 的 revoke/restart，以及 `/local/services/remote/{peer}`。联调为 GET/POST `/local/integrations`、GET `/{id}`、POST `/{id}/cancel`。HTTP 数据包为 method/path/content_type/body_base64 和 status/content_type/body_base64，每边正文最多 256 KiB；连接是本机回环 HTTP 到 peer mTLS RPC 的受控桥接，不是通用 TCP。参数、授权和恢复规则见 [受管服务说明](managed-services.md)。
 

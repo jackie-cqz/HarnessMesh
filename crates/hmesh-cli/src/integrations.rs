@@ -108,6 +108,10 @@ struct Entry {
     offers: Vec<String>,
 }
 
+pub(super) fn known(id: &str) -> Result<bool> {
+    Ok(packs()?.iter().any(|pack| pack.id == id))
+}
+
 fn packs() -> Result<Vec<Pack>> {
     macro_rules! builtin {
         ($($id:literal),+ $(,)?) => {

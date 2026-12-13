@@ -214,7 +214,7 @@ const PAIRING_WINDOW_SECONDS: i64 = 600;
 fn pairing_closed() -> ApiError {
     ApiError(MeshError::new(
         ErrorCode::PermissionDenied,
-        "pairing is closed on this computer: open 配对新电脑 in its panel (or run `hmesh pair show` there), then pair within 10 minutes",
+        "pairing is closed on this computer: run `hmesh pair show` there, then pair within 10 minutes",
     ))
 }
 /// Ctrl-C, or SIGTERM on Unix (a login item or service manager stopping
@@ -1386,7 +1386,7 @@ async fn outgoing_pair(
         {
             return Err(ApiError(MeshError::new(
                 ErrorCode::PermissionDenied,
-                "pairing is closed on that computer: open 配对新电脑 in its panel (or run `hmesh pair show` there), then pair within 10 minutes",
+                "pairing is closed on that computer: run `hmesh pair show` there, then pair within 10 minutes",
             )));
         }
         answered => answered?,

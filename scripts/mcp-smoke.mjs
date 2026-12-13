@@ -192,9 +192,17 @@ try {
   assert(repeated.task_id === submitted.task_id && repeated.status === 'PENDING_APPROVAL', 'Retry did not reuse the task');
   const changed = await mcp.tool('mesh_submit_task', { ...draft, goal: 'fixture:reply' });
   assert(changed.isError && changed.structuredContent.error.code === 'TASK_CONFLICT', 'Reusing an ID with different input was allowed');
-  worker.mesh.call(['task', 'approve', submitted.task_id]);
+  assert(worker.mesh.call(['inbox']).items.some(row=>row.id==='task:'+submitted.task_id),'No local task approval');
+  assert(!origin.mesh.call(['inbox']).items.some(row=>row.id==='task:'+submitted.task_id),'Task approval leaked to sender');
+  worker.mesh.call(['inbox', 'approve', 'task:'+submitted.task_id]);
   const executed = await finished(worker, submitted.task_id);
+  const check=worker.mesh.call(['inbox','show','artifact:'+submitted.task_id]);
+  assert(check.item.acceptance==='pending','Artifact check should be pending');
+  worker.mesh.call(['inbox','verify',check.item.id,'--artifact',draft.acceptance.artifact,'--expect-json',JSON.stringify(draft.acceptance.expected)]);
+  assert(!worker.mesh.call(['inbox']).items.some(row=>row.id===check.item.id),'Verified task remained pending');
   const receipt = (await mcp.tool('mesh_get_request', { request_id: draft.request_id })).structuredContent;
+  const taskReceipt = origin.mesh.call(['request', 'show', draft.request_id, '--kind', 'task']);
+  assert(taskReceipt.attempt_id === receipt.attempt_id && taskReceipt.task_id === receipt.task_id, 'CLI task receipt mismatch');
   assert(receipt.observation === 'confirmed' && receipt.status === 'SUCCEEDED' && receipt.attempt_id === executed.last_attempt_id, 'Original attempt receipt missing');
   pass(stage);
 
@@ -280,7 +288,8 @@ try {
   assert(parked.status === 'pending_approval', 'Confirm mode did not park the session');
   const still = (await mcp.tool('mesh_wait', { session_id: parked.session_id, wait_seconds: 1 })).structuredContent;
   assert(still.done === false && still.status === 'pending_approval', 'Parked session advanced without approval');
-  worker.mesh.call(['session', 'approve', parked.session_id]);
+  assert(worker.mesh.call(['inbox','show',parked.session_id]).item.kind==='session','Expected local session approval');
+  worker.mesh.call(['inbox', 'approve', 'session:'+parked.session_id]);
   const approved = (await mcp.tool('mesh_wait', { session_id: parked.session_id, wait_seconds: 60 })).structuredContent;
   assert(approved.status === 'idle' && approved.final_text === 'Final answer: the build is green.', 'Approved session did not return its reply');
   worker.mesh.call(['peers', 'access', 'mcp-origin', 'auto']);
@@ -970,6 +979,12 @@ try {
   worker.mesh.call(['session', 'approve', original.session_id]);
   const firstReply = (await restored.tool('mesh_wait', { request_id: opening.request_id, wait_seconds: 30 })).structuredContent;
   assert(firstReply.status === 'completed' && firstReply.final_text === 'Echo #1: first tracked turn', 'Approved tracked turn did not finish exactly once');
+  const byCli = origin.mesh.call(['request', 'list', '--kind', 'session', '--node-id', target.node_id, '--limit', '1']);
+  assert(byCli.requests[0].request_id === opening.request_id, 'CLI could not find the original reservation');
+  const byId = origin.mesh.call(['request', 'show', opening.request_id, '--kind', 'session', '--include-result']);
+  assert(byId.turn_id === original.turn_id && byId.final_text === firstReply.final_text, 'Wrong CLI turn receipt');
+  const localReceipt = worker.mesh.call(['progress', 'receipt', original.session_id, '--request-id', opening.request_id, '--source-node-id', origin.card.node_id]);
+  assert(localReceipt.turn_id === original.turn_id, 'Worker CLI returned the wrong execution receipt');
   pass(stage);
 
   stage = 'tracked-append-keeps-per-turn-results-and-rejects-conflict';
@@ -1031,6 +1046,8 @@ try {
   }, 15);
   const lateCancel = (await restored.tool('mesh_cancel', { request_id: following.request_id })).structuredContent;
   assert(lateCancel.turn_id === second.turn_id && lateCancel.status === 'completed', 'Stale cancellation changed a completed receipt');
+  const oldReceipt = origin.mesh.call(['request', 'cancel', following.request_id, '--kind', 'session']);
+  assert(oldReceipt.turn_id === second.turn_id && oldReceipt.status === 'completed', 'CLI stale cancellation changed the earlier turn');
   const stillRunning = (await restored.tool('mesh_get_request', { request_id: stoppable.request_id })).structuredContent;
   assert(stillRunning.status === 'running', 'Stale cancellation stopped the later turn');
   const stopping = (await restored.tool('mesh_cancel', { request_id: stoppable.request_id })).structuredContent;

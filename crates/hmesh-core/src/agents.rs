@@ -1,6 +1,6 @@
 //! The agent catalog: what HarnessMesh knows about each agent it can find,
-//! install and start, one row each. Detection, the one-click install, launch
-//! arguments, the panel's onboarding dialog, the CLI and
+//! install and start, one row each. Detection, installation, launch
+//! arguments, the CLI and
 //! `scripts/start-tailnet.mjs` (through `hmesh agent catalog`) read this
 //! table, so another ACP agent is another row:
 //!
@@ -92,7 +92,7 @@ pub struct Install {
     pub download_mb: Option<u32>,
     /// How long `npm install` may take, in seconds.
     pub timeout_s: u64,
-    /// Place in install lists (`hmesh agent install`, the panel's offers and
+    /// Place in install lists (`hmesh agent install` and
     /// the scan of managed installs). Rows with the same place keep catalog
     /// order.
     pub order: u8,
@@ -332,7 +332,7 @@ pub const OTHER_ACP: AgentSpec = AgentSpec {
 };
 
 /// Every agent HarnessMesh knows, in the order it looks for them on PATH and
-/// lists them in the panel. The generic ACP row comes last.
+/// lists them in the CLI. The generic ACP row comes last.
 pub static CATALOG: &[&AgentSpec] = &[
     &OPENCODE,
     &CLAUDE_CODE,
@@ -591,9 +591,8 @@ impl AgentSpec {
             _ => Some(format!("node_modules/{}/{}", self.package?, self.entry?)),
         }
     }
-    /// How tools outside Rust see this row: the panel's onboarding dialog
-    /// (`/assets/agents.js`) and `hmesh agent catalog`, which
-    /// `scripts/start-tailnet.mjs` reads. A row without a command is filled
+    /// The row returned by `hmesh agent catalog` for external tools including
+    /// `scripts/start-tailnet.mjs`. A row without a command is filled
     /// in by hand (`custom`); `setup_name` is resolved.
     pub fn view(&self) -> serde_json::Value {
         serde_json::json!({

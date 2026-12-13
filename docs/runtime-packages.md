@@ -16,9 +16,9 @@ Windows 在包目录使用系统 Windows PowerShell：
 powershell -NoProfile -File .\start-windows.ps1 -DataDir 'C:\absolute\existing\node'
 ```
 
-默认数据目录是包内 `data`。空的独立目录初始化为 loopback Node；已有目录保留身份、项目、策略和凭据。默认面板端口 38900；Windows 可加 `-Port 38901`，其他平台可直接执行 `./hmesh --data-dir PATH panel --start-daemon --port 38901`。
+默认数据目录是包内 `data`。启动器先执行 `daemon ensure --init`，然后打开只读监控。空目录初始化为仅供本机使用的节点，已有目录沿用身份、项目、策略和凭据。默认监控端口为 38900。Windows 可传 `-Port 38901`，其他平台可指定第二个参数，或在 Daemon 已启动时执行 `./hmesh --data-dir PATH panel --port 38901`。
 
-完整访问链接仅在本机终端显示，请勿转发。顶部关闭按钮或 Ctrl+C 正常关闭面板和它启动的 Daemon。面板会复用已有的兼容 Daemon，退出时让它继续运行。旧 Daemon 需要在本机显式升级并重启。升级已有实例前请先[备份节点](local-reliability.md#离线备份与恢复)。当前版本使用 schema 35，迁移后请勿用旧版程序写入该数据库。
+完整访问链接仅在本机终端显示，请勿转发。Ctrl+C 只关闭监控。确认任务结束后，使用同一运行包和数据目录单独执行 `hmesh --data-dir PATH daemon stop`。旧 Daemon 需要在本机显式升级并重启。升级已有实例前请先[备份节点](local-reliability.md#离线备份与恢复)。当前版本使用 schema 35，迁移后请勿用旧版程序写入该数据库。
 
 包不含 Harness、其 Node.js 运行时、模型密钥或 Tailscale。真实任务需要执行端 owner 独立配置这些依赖、Agent 与项目授权。不会复制个人配置、扩大策略或自动调用模型。
 
@@ -34,6 +34,6 @@ node scripts/package-smoke.mjs --archive-dir target/my-new-bundle
 
 只复制固定 CLI/MCP 二进制，生成启动器、说明、NOTICE、manifest 和校验清单。输出目录必须新建，避免旧文件混入。Windows 使用系统 Compress-Archive；Mac 使用 tar。manifest 包含 OS/CPU、源 commit、dirty 标记和文件 hash；未提交源码构建会标 dirty，CI 包绑定 PR commit。
 
-回归实际解压压缩包、核对清单/hash、执行独立 CLI，分别直接启动面板和通过平台启动器启动，初始化临时 Node 与自建 Daemon、鉴权读取状态、正常关闭并确认 Daemon 不再可达。启动失败保留有界错误摘要并隐藏面板访问令牌。测试子进程 PATH 不含 Rust 或 Node，无模型调用、无个人 Harness 配置，不等于新的真实跨机验收。
+回归解压运行包、核对清单与哈希，分别用独立 CLI 和平台启动器启动临时节点，鉴权读取监控数据，确认关闭监控后 Daemon 仍在运行，再显式停止 Daemon。启动失败保留有界错误摘要并隐藏面板访问令牌。测试子进程 PATH 不含 Rust 或 Node，无模型调用、无个人 Harness 配置，不等于新的真实跨机验收。
 
 升级预检、离线备份恢复与登录自启命令见 [本机可靠性与接入](local-reliability.md)。自启安装必须由 owner 显式执行，不会在解压或打开面板时启用。

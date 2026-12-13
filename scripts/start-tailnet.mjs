@@ -109,8 +109,9 @@ try {
   const receipt = { node: card, agents: registered.map(a => ({ agent_id: a.agent_id, name: a.name, harness: a.harness, acp: a.probe?.protocol_probe })), data_dir: nodeDir, project };
   writeFileSync(join(root, 'startup.json'), JSON.stringify(receipt, null, 2), { mode: 0o600 });
   console.log(JSON.stringify(receipt, null, 2));
-  console.log("Keep this terminal open. Pair by comparing both Node fingerprints. Paired computers see this node's agents and can open sessions with them right away; use `hmesh peers access <peer> confirm` to approve each one here first. Ctrl+C stops only this daemon. No model has been called.");
-  console.log(`Open the panel: ${binary} --data-dir ${JSON.stringify(nodeDir)} panel`);
+  console.log("Keep this terminal open. Run `hmesh pair show` on the receiver and `hmesh pair request --code` on the sender. Verify the full sender fingerprint before approval. Configure access separately. Ctrl+C stops only this daemon. No model has been called.");
+  console.log(`Review requests: ${binary} --data-dir ${JSON.stringify(nodeDir)} inbox`);
+  console.log(`Read-only monitor: ${binary} --data-dir ${JSON.stringify(nodeDir)} panel`);
   process.on('SIGINT', stopOwnedDaemon);
   process.on('SIGTERM', stopOwnedDaemon);
   const result = await exited;

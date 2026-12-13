@@ -4,7 +4,7 @@
 
 - [安装和解除集成包](integrations.md)
 - [在 Pi、DSH 和 Codex 中操作](native-hosts.md)
-- [只读监控与兼容管理界面](local-panel.md)
+- [只读监控与本机管理](local-panel.md)
 
 ## 选到唯一的目标
 

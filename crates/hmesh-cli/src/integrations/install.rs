@@ -356,6 +356,23 @@ pub(super) async fn detach(local: &Local<'_>, confirm: Option<&str>) -> Result<V
         Some(route) => local.client.get(route).await?,
         None => Value::Null,
     };
+    // Pre-profile registrations (including disabled ones) cannot be found
+    // by looking at the native profile table. Bind their file digest to the
+    // same owner confirmation as every other component.
+    let legacy_route = format!("/local/agent-inventory/legacy-mcp/{}/detach", local.pack.id);
+    // An ACP-only retry already handles the legacy file in plan_detach.
+    let legacy = if preview["cleanup"]["legacy_mcp"] != true
+        && hmesh_core::agent_inventory::MCP_INSTALL_KINDS.contains(&local.pack.id.as_str())
+        && local
+            .client
+            .get::<Vec<String>>("/local/agent-inventory/legacy-mcp")
+            .await?
+            .contains(&local.pack.id)
+    {
+        Some(local.client.get::<Value>(&legacy_route).await?)
+    } else {
+        None
+    };
     let files = owned
         .files
         .keys()
@@ -367,7 +384,7 @@ pub(super) async fn detach(local: &Local<'_>, confirm: Option<&str>) -> Result<V
         .collect::<Vec<_>>();
     let mut response = plan(
         local,
-        json!({"action":"detach","daemon":preview,"files":files}),
+        json!({"action":"detach","daemon":preview,"legacy_mcp":legacy,"files":files}),
         confirm,
     )?;
     if confirm.is_none() {
@@ -383,6 +400,13 @@ pub(super) async fn detach(local: &Local<'_>, confirm: Option<&str>) -> Result<V
             .await?;
         revoked = result["detached"] == true;
         response["daemon"] = result;
+    }
+    if let Some(legacy) = legacy {
+        let removed: Value = local
+            .client
+            .post(&legacy_route, &json!({"confirm":legacy["confirm"]}))
+            .await?;
+        response["legacy_mcp"] = removed;
     }
     let pending = owned.remove(&local.root)?;
     response["detached"] = json!(revoked && pending.is_empty());

@@ -2,22 +2,15 @@
   "name": "harnessmesh-regression-tools",
   "private": true,
   "scripts": {
-    "test:panel": "node scripts/panel-smoke.mjs",
-    "test:guided-onboarding": "node scripts/guided-onboarding-smoke.mjs",
-    "test:development-panel": "node scripts/development-panel-smoke.mjs",
-    "test:delegation-ux": "node scripts/delegation-ux-smoke.mjs",
-    "test:project-work": "node scripts/project-work-smoke.mjs",
-    "test:sessions-panel": "node scripts/sessions-panel-smoke.mjs",
-    "test:session-stream": "node scripts/session-stream-smoke.mjs",
-    "test:projects-panel": "node scripts/projects-panel-smoke.mjs",
-    "test:pairing-panel": "node scripts/pairing-panel-smoke.mjs",
-    "test:pairing-nearby": "node scripts/pairing-nearby-smoke.mjs",
-    "test:pairing-address": "node scripts/pairing-address-smoke.mjs",
-    "test:progress-panel": "node scripts/progress-panel-smoke.mjs",
     "test:real-agent-commands": "node scripts/real-agent-commands-smoke.mjs",
     "test:real-dsh": "node scripts/real-dsh-smoke.mjs",
     "test:provider-protocols": "node scripts/real-provider-protocols-smoke.mjs",
-    "screenshots:readme": "node scripts/readme-screenshots.mjs"
+    "test:panel": "node --test scripts/panel-i18n.test.mjs && node scripts/preferences-smoke.mjs && node scripts/monitor-smoke.mjs",
+    "test:management": "node scripts/management-smoke.mjs",
+    "screenshots:readme": "node scripts/monitor-smoke.mjs --readme"
   },
-  "devDependencies": {"playwright": "1.62.1"}
+  "devDependencies": {
+    "acorn": "8.19.0",
+    "playwright": "1.62.1"
+  }
 }

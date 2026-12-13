@@ -36,14 +36,30 @@ let child,origin,headers;try{
  const lines=createInterface({input:child.stdout});
  const url=await Promise.race([new Promise((resolve,reject)=>{lines.on('line',line=>{const match=line.match(/http:\/\/127\.0\.0\.1:\d+\/#access=[a-f0-9]+/);if(match)resolve(match[0]);});child.once('error',reject);child.once('close',(code,signal)=>reject(Error(label+' exited before readiness (code='+code+', signal='+signal+'): '+redact(output))));}),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error(label+' startup timeout: '+redact(output))),30000);t.unref();})]);lines.close();
  const u=new URL(url),token=new URLSearchParams(u.hash.slice(1)).get('access');origin=u.origin;headers={Authorization:'Bearer '+token};
- const snapshot=await fetch(u.origin+'/api/overview',{headers}).then(r=>r.json());assert(snapshot.node?.data?.running===true&&snapshot.agents?.data?.length===0,'Fresh package snapshot invalid');
- const exit=once(child,'exit');const stopped=await fetch(u.origin+'/api/panel/stop',{method:'POST',headers:{...headers,origin:u.origin,'content-type':'application/json'},body:'{}'});assert(stopped.status===200,'Packaged stop failed');
- await Promise.race([exit,new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Packaged stop deadline')),20000);t.unref();})]);assert(child.exitCode===0,'Packaged panel failed shutdown');
- const ownStatus=spawnSync(binary,['--json','--data-dir',dataDir,'daemon','status'],{encoding:'utf8',env:childEnv});assert(ownStatus.status!==0,'Owned Daemon remained reachable');
-}finally{if(child&&child.exitCode===null){if(origin)try{await fetch(origin+'/api/panel/stop',{method:'POST',headers:{...headers,origin,'content-type':'application/json'},body:'{}'});}catch{}child.kill();}}
+ const snapshot=await fetch(origin+'/api/monitor',{headers}).then(r=>r.json());
+ assert(Array.isArray(snapshot.rows)&&snapshot.computers?.length===1,'Fresh monitor snapshot invalid');
+ assert((await fetch(origin+'/api/overview',{headers})).status===404,'Unexpected management route');
+ assert((await fetch(origin+'/api/panel/stop',{method:'POST',headers:{...headers,origin}})).status===403,'Unexpected write access');
+ const status=()=>spawnSync(binary,['--json','--data-dir',dataDir,'daemon','status'],{encoding:'utf8',env:childEnv});
+ const pid=JSON.parse(status().stdout).pid;
+ const exit=once(child,'exit');
+ if(win&&command!==binary){
+    // PowerShell is the parent of the monitor. The daemon is detached.
+    const stopMonitor=spawnSync(command,['-NoProfile','-NonInteractive','-Command',
+      'Get-CimInstance Win32_Process -Filter "ParentProcessId = '+child.pid+'" | Where-Object Name -eq "hmesh.exe" | ForEach-Object { Stop-Process -Id $_.ProcessId }']);
+    assert(stopMonitor.status===0,'could not stop the monitor');
+ }else child.kill();
+ await Promise.race([exit,new Promise((_,reject)=>{setTimeout(()=>reject(Error('Monitor shutdown deadline')),20000).unref();})]);
+ assert(JSON.parse(status().stdout).pid===pid,'Closing the monitor interrupted daemon');
+}finally{
+ if(child&&child.exitCode===null&&child.signalCode===null)child.kill();
+ spawnSync(binary,['--data-dir',dataDir,'daemon','stop'],{env:childEnv,timeout:15000});
 }
-await checkStartup(binary,['--data-dir',join(root,'direct instance'),'panel','--start-daemon','--port','0'],join(root,'direct instance'),'Standalone panel');
+}
+const direct=join(root,'direct instance');
+assert(spawnSync(binary,['--data-dir',direct,'daemon','ensure','--init'],{env:childEnv}).status===0,'Background daemon startup failed');
+await checkStartup(binary,['--data-dir',direct,'panel','--port','0'],direct,'Standalone panel');
  const launcher=win?join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'):'/bin/sh';
  const args=win?['-NoProfile','-NonInteractive','-File',join(dir,'start-windows.ps1'),'-DataDir',join(root,'fresh instance'),'-Port','0']:[join(dir,process.platform==='darwin'?'start-mac.command':'start.sh'),join(root,'fresh instance'),'0'];
 await checkStartup(launcher,args,join(root,'fresh instance'),'Packaged launcher');
-console.log(JSON.stringify({passed:true,platform:process.platform,arch:process.arch,model_calls:0,checks:['archive-extraction','manifest-hashes','no-instance-material','standalone-cli','standalone-panel','upgrade-preflight','actual-launcher','fresh-panel-and-daemon','authenticated-snapshot','owned-shutdown']}));
+console.log(JSON.stringify({passed:true,platform:process.platform,arch:process.arch,model_calls:0,checks:['archive-extraction','manifest-hashes','no-instance-material','standalone-cli','standalone-panel','upgrade-preflight','actual-launcher','fresh-panel-and-daemon','authenticated-snapshot','daemon-isolation']}));

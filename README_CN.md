@@ -1,4 +1,6 @@
-<h1 align="center"><img src="web/panel/brand.svg" width="32" height="32" alt="" align="absmiddle"> HarnessMesh</h1>
+<p align="center"><img src="docs/images/harnessmesh.svg" width="112" height="112" alt=""></p>
+
+<h1 align="center">HarnessMesh</h1>
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
@@ -38,26 +40,40 @@ HarnessMesh 通过 [MCP](https://modelcontextprotocol.io/) 让现有客户端发
 git clone https://github.com/jackie-cqz/HarnessMesh.git
 cd HarnessMesh
 cargo build --release --locked -p hmesh-cli
-./target/release/hmesh panel --start-daemon
+./target/release/hmesh daemon ensure --init
 ```
 
-保持终端开启，打开它打印的完整本机链接。首次启动会创建仅本机可访问的节点，打开管理面板。**链接含访问令牌，请勿分享。**
+首次启动创建仅限本机的节点，Daemon 在后台独立运行。想查看进度时可另开终端运行 `hmesh panel`。浏览器访问链接包含令牌，请勿分享。
 
 下文用 `hmesh` 指代可执行文件，源码构建后在 macOS / Linux 用 `./target/release/hmesh`，Windows 用 `.\target\release\hmesh.exe`。开发包启动器默认用包内 `data` 目录，手动运行命令时用 `hmesh --data-dir <同一目录的绝对路径> …` 访问原节点。已有节点升级前请先[备份](docs/local-reliability.md#离线备份与恢复)。
 
 ### 2. 接入两个 Agent
 
-1. **Codex 发起。** 在「Agent 接入」选择 Codex，进入「委派与授权 → 发起委派」。预览并确认 MCP 配置，在 Codex 里重新加载。看到已连接后，选择「仅本机」。
-2. **Pi 接单。** 选择 Pi，在「接收委派」添加一个测试目录。按提示安装 `pi-acp`，检查并登记 ACP，完成「验证运行」后开启接单。
-3. **回到 Codex。** 在原来的客户端输入下面这段话。
+先用 `hmesh --json integrations install codex` 预览。核对后追加 `--confirm HASH`，其中 HASH 为预览返回的确认值。让 Codex 重新加载 MCP，通过 `hmesh native profiles` 找到配置档 ID。
+
+下面的命令使用已有的测试目录。将大写参数替换为实际返回值。Pi 已有 ACP 适配器时可跳过安装。
+
+```sh
+hmesh agent verify-mcp PROFILE_ID
+hmesh native scope PROFILE_ID local
+hmesh agent install pi
+hmesh --json project add "/absolute/path/to/test-project"
+hmesh --json agent prepare pi --project PROJECT_ID
+hmesh agent verify AGENT_ID --allow-model
+hmesh task watch TASK_ID
+```
+
+验证会调用模型。成功后运行 `hmesh native receive AGENT_ID enable`，用 `hmesh agent status pi` 确认接单状态。
+
+回到 Codex，发送以下请求。
 
 > 请用 HarnessMesh 列出可接单的 Agent。找到本机的 Pi，在刚才授权的测试项目中新建会话，请它只回复 HMESH_OK。若有多个项目，先让我选。发出前保存请求号，最后把请求号和 Pi 的原回复给我。
 
-看到请求号和 `HMESH_OK` 就跑通了。如果还在等审批，去执行端管理面板的「工作待办」处理。配置预览和 ACP 握手不调用模型，运行验证和实际对话会使用客户端的模型额度。[接入、目录与解除步骤](docs/local-panel.md#接入本机-agent)
+核对请求号与 `HMESH_OK`。待审批时在执行端运行 `hmesh inbox`，核对具体请求再批准。配置预览与 ACP 握手不调用模型。[接入、目录与解除](docs/local-panel.md#接入本机-agent)
 
 ## 连接两台电脑
 
-如果单机试用的管理面板仍在运行，先关闭它。每台电脑选择下面一条命令。需要双向派活时，两端都选 `--full`。`setup` 会启动 Daemon，按提示核对信任的网络、客户端配置和登录自启选项。
+本机试用的回环节点不能直接切换为联网节点。请给联网节点选择独立的 `--data-dir`，后续命令使用相同目录。已有联网节点可沿用原目录。需要双向派活时两端都选 `--full`。
 
 | 使用方式 | 命令 |
 | --- | --- |
@@ -67,9 +83,9 @@ cargo build --release --locked -p hmesh-cli
 
 ### 配对电脑
 
-1. 两端分别运行 `hmesh panel --admin`。若一端只装了 MCP，从这一端发起配对。两台只装了 MCP 的电脑无法互连。
-2. 在「电脑与授权 → 配对新电脑」选择附近电脑，或使用对方生成的配对码。核对设备信息后确认。
-3. 在发起端把 Agent 的委派范围设为「允许跨电脑」。在执行端的「管理授权」为这台设备开放任务与会话，检查接单 Agent 的项目目录和审批方式。
+1. 接收端运行 `hmesh pair show`，发起端运行 `hmesh pair request --code`，按提示输入配对码。仅发起节点须主动配对。
+2. 接收端运行 `hmesh inbox`，独立核对发起端 `node show` 的指纹，再执行 `hmesh inbox approve pair:REQUEST_ID --expect-fingerprint FINGERPRINT`。
+3. 双方用 `hmesh peers list` 查对端 ID，分别运行 `hmesh native discovery PEER_ID enable`。发起端执行 `hmesh native scope PROFILE_ID cross-computer --discoverable`，接收端执行 `hmesh native live device PEER_ID enable`，用 `hmesh peers access PEER_ID confirm` 设置人工审批。
 
 配对确认电脑身份。能否派活、能否读取会话正文、能否取回工件，分别由接收端控制。节点之间使用固定证书的双向 TLS。[局域网与 Tailscale](docs/quickstart-tailnet.md) · [可选自建中继](docs/cloud-server.md) · [安全边界](docs/security.md)
 
@@ -95,7 +111,7 @@ cargo build --release --locked -p hmesh-cli
 
 ## 跟进进度与找回结果
 
-Daemon 已运行时，`hmesh panel` 打开只读面板。如果管理面板已占用默认端口，在另一个终端运行 `hmesh panel --port 38901`。
+在 Daemon 运行时用 `hmesh panel` 启动只读监控，或用 `hmesh panel --port 38901` 指定端口。关闭监控不停止任务。设置中可以更改语言和主题。[CLI 管理与监控](docs/local-panel.md)
 
 在左侧选择 Agent 可以筛选任务。「当前任务」包含执行中和等待中的工作，「近期结果」列出已结束的工作，「委派关系」显示发起电脑和执行电脑。点击一行展开摘要或原回执。
 
@@ -104,8 +120,8 @@ Daemon 已运行时，`hmesh panel` 打开只读面板。如果管理面板已�
 | 要找的记录 | 从发起端查询 |
 | --- | --- |
 | 共享原生会话 | `/mesh get` 或 `mesh_live_session` 的 `get`，保留原目标节点 |
-| 受管会话或任务 | `mesh_get_request`。等待一轮回复用 `mesh_wait` |
-| 受管请求号丢失 | `mesh_list_requests` 列出本机保留的近期请求 |
+| 受管会话或任务 | `hmesh request show REQUEST_ID --include-result` 或 `mesh_get_request`。等待一轮回复用 `mesh_wait` |
+| 受管请求号丢失 | `hmesh request list` 或 `mesh_list_requests` 列出本机保留的近期请求 |
 
 回复预览受当前权限限制。Token、缓存读写和费用只展示实际采集值，缺失数据不会算成零。[用量与隐私](docs/progress-reports.md) · [MCP 工具参考](docs/mcp.md)
 
@@ -129,7 +145,7 @@ Daemon 已运行时，`hmesh panel` 打开只读面板。如果管理面板已�
 
 ## 开发与验证
 
-项目处于实验阶段，面板为中文。CI 覆盖 Linux、macOS 和 Windows。原生窗口接单已在一台 Mac 的隔离节点上验证，使用 Pi 1.4.0 和 DSH Web 0.2.2-rc.5。该路径的 Mac 与 Windows 物理双机验收仍待完成。
+项目处于实验阶段。只读监控支持简体中文和英文，默认跟随系统，可在左下角「设置」切换。CI 覆盖 Linux、macOS 和 Windows。原生窗口接单已在一台 Mac 的隔离节点上验证，使用 Pi 1.4.0 和 DSH Web 0.2.2-rc.5。该路径的 Mac 与 Windows 物理双机验收仍待完成。
 
 以下回归使用临时节点和测试替身，不调用付费模型。
 
@@ -139,10 +155,11 @@ cargo build --locked -p hmesh-cli -p hmesh-fixture
 node scripts/live-sessions-smoke.mjs
 node scripts/live-recovery-smoke.mjs
 npm ci --ignore-scripts
+node scripts/management-smoke.mjs
 npx playwright install chromium
 node scripts/monitor-smoke.mjs
 ```
 
-[完整 CI](.github/workflows/ci.yml) · [协议](docs/protocol.md) · [面板操作](docs/local-panel.md) · [升级和恢复](docs/local-reliability.md) · [开发工作流](docs/development-workflows.md) · [受管 HTTP 服务](docs/managed-services.md)
+[完整 CI](.github/workflows/ci.yml) · [协议](docs/protocol.md) · [CLI 管理与监控](docs/local-panel.md) · [升级和恢复](docs/local-reliability.md) · [开发工作流](docs/development-workflows.md) · [受管 HTTP 服务](docs/managed-services.md)
 
 [Apache License 2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · [报告安全问题](SECURITY.md)

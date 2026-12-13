@@ -13,9 +13,11 @@ use std::{fs, path::PathBuf, process::ExitCode};
 use uuid::Uuid;
 mod artifact_download;
 mod folder_picker;
+mod inbox;
 mod integrations;
 mod live;
 mod maintenance;
+mod manage;
 mod native_observer;
 mod panel;
 mod relay;
@@ -138,21 +140,35 @@ enum Commands {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
-    /// Show the read-only monitor on 127.0.0.1. Management is an explicit compatibility mode.
+    /// Read-only monitor. Exiting never stops the Daemon.
     Panel {
         #[arg(long, default_value_t = 38900)]
         port: u16,
-        /// Legacy owner panel with automatic daemon startup for local setup.
+        /// Explicit alias for the default read-only mode.
         #[arg(long)]
-        start_daemon: bool,
-        /// Serve only the read-only monitor.
-        #[arg(long, conflicts_with = "start_daemon")]
         monitor: bool,
-        /// Explicitly serve the legacy owner management routes.
-        #[arg(long, conflicts_with = "monitor")]
-        admin: bool,
     },
-    /// Tell the panel's 进展 page where an agent's work stands. Hooks run it
+    /// Local approvals, tool permissions and artifact verification.
+    Inbox {
+        #[command(subcommand)]
+        command: Option<inbox::Command>,
+    },
+    /// Manage project folders without moving or deleting working files.
+    Project {
+        #[command(subcommand)]
+        command: manage::Project,
+    },
+    /// Inspect or cancel an original outbound task or managed turn by request ID.
+    Request {
+        #[command(subcommand)]
+        command: manage::Request,
+    },
+    /// Inspect progress and manage exact incoming turns on this computer.
+    Progress {
+        #[command(subcommand)]
+        command: Option<manage::Progress>,
+    },
+    /// Tell the monitor where an agent's work stands. Hooks run it
     /// after every turn with --from; it then never fails the agent.
     Report {
         /// working, waiting, blocked or done.
@@ -542,6 +558,11 @@ enum MaintenanceCommand {
 }
 #[derive(Subcommand)]
 enum StartupCommand {
+    /// Control whether local MCP connections may start this daemon.
+    OnDemand {
+        #[arg(value_parser=["enable","disable"])]
+        action: String,
+    },
     Plan,
     Install,
     Uninstall,
@@ -677,6 +698,12 @@ enum NodeCommand {
 }
 #[derive(Subcommand)]
 enum DaemonCommand {
+    /// Start a background daemon if none is running. Does not install a login item.
+    Ensure {
+        /// If missing, initialize a loopback-only node with a dynamic port.
+        #[arg(long)]
+        init: bool,
+    },
     Start,
     Status,
     Stop,
@@ -924,6 +951,8 @@ enum NativeCommand {
 
 #[derive(Subcommand)]
 enum AgentCommand {
+    #[command(flatten)]
+    Manage(manage::Agent),
     /// List the ACP agent commands installed on this computer (nothing is run).
     Detect,
     /// Show the latest owner-only startup scan.
@@ -1076,6 +1105,8 @@ enum AgentCommand {
 }
 #[derive(Subcommand)]
 enum SessionCommand {
+    #[command(flatten)]
+    Manage(manage::Session),
     /// Sessions here and the ones this computer opened on paired computers.
     List,
     Show {
@@ -1633,22 +1664,25 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
         hmesh_daemon::run(&dir).await?;
         return Ok(None);
     }
-    if let Commands::Panel {
-        port,
-        start_daemon,
-        monitor,
-        admin,
+    if let Commands::Panel { port, .. } = cli.command {
+        panel::run(&dir, port, cli.json).await?;
+        return Ok(None);
+    }
+    if let Commands::Daemon {
+        command: DaemonCommand::Ensure { init },
     } = cli.command
     {
-        panel::run(
-            &dir,
-            port,
-            start_daemon,
-            cli.json,
-            monitor || !(start_daemon || admin),
-        )
-        .await?;
-        return Ok(None);
+        if init && !dir.join("identity.json").exists() {
+            let mut config = NodeConfig::default();
+            config.node.listen_port = 0;
+            Instance::init_named(&dir, config, Some(&setup::default_display_name()))?;
+        }
+        let instance = Instance::load(&dir)?;
+        let client = setup::ensure_daemon(&instance.dir, &std::env::current_exe()?, false).await?;
+        let status: Value = client.get("/local/status").await?;
+        return Ok(Some(
+            json!({"node_id":instance.card.node_id,"pid":status["pid"],"running":true}),
+        ));
     }
     // A relay keeps its own directory: no computer is involved.
     match &cli.command {
@@ -2239,6 +2273,13 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
     }
     let client = local_client(&instance)?;
     let value: Value = match cli.command {
+        Commands::Request { command } => manage::request(&client, command).await?,
+        Commands::Progress { command } => manage::progress(&client, command).await?,
+        Commands::Project { command } => manage::project(&client, command).await?,
+        Commands::Inbox { command } => return inbox::run(&client, command, cli.json).await,
+        Commands::Agent {
+            command: AgentCommand::Manage(command),
+        } => manage::agent(&client, command).await?,
         Commands::AgentNetwork {
             command: AgentNetworkCommand::Candidates { file },
         } => {
@@ -2854,6 +2895,7 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             client.post("/local/policy", &policy).await?
         }
         Commands::Session { command } => match command {
+            SessionCommand::Manage(command) => manage::session(&client, command).await?,
             SessionCommand::List => client.get("/local/sessions").await?,
             SessionCommand::Show { session_id } => {
                 client.get(&format!("/local/sessions/{session_id}")).await?
