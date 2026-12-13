@@ -28,6 +28,7 @@ const preflight=spawnSync(binary,['--json','upgrade','check','--bundle',dir],{en
 // Keep failed startup actionable without publishing the panel capability URL.
 const redact=text=>text.replace(/#access=[^\s"']+/g,'#access=[REDACTED]').slice(-6000);
 async function checkStartup(command,args,dataDir,label){
+console.error('Testing '+label);
 let child,origin,headers;try{
  let output='';
  child=spawn(command,args,{stdio:['ignore','pipe','pipe'],env:childEnv,windowsHide:true});
@@ -35,29 +36,53 @@ let child,origin,headers;try{
  child.stderr.on('data',data=>{output=(output+data.toString()).slice(-12000);});
  const lines=createInterface({input:child.stdout});
  const url=await Promise.race([new Promise((resolve,reject)=>{lines.on('line',line=>{const match=line.match(/http:\/\/127\.0\.0\.1:\d+\/#access=[a-f0-9]+/);if(match)resolve(match[0]);});child.once('error',reject);child.once('close',(code,signal)=>reject(Error(label+' exited before readiness (code='+code+', signal='+signal+'): '+redact(output))));}),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error(label+' startup timeout: '+redact(output))),30000);t.unref();})]);lines.close();
+ console.error(label+' published a private monitor URL');
  const u=new URL(url),token=new URLSearchParams(u.hash.slice(1)).get('access');origin=u.origin;headers={Authorization:'Bearer '+token};
  const snapshot=await fetch(origin+'/api/monitor',{headers}).then(r=>r.json());
  assert(Array.isArray(snapshot.rows)&&snapshot.computers?.length===1,'Fresh monitor snapshot invalid');
  assert((await fetch(origin+'/api/overview',{headers})).status===404,'Unexpected management route');
  assert((await fetch(origin+'/api/panel/stop',{method:'POST',headers:{...headers,origin}})).status===403,'Unexpected write access');
- const status=()=>spawnSync(binary,['--json','--data-dir',dataDir,'daemon','status'],{encoding:'utf8',env:childEnv});
+ const status=()=>spawnSync(binary,['--json','--data-dir',dataDir,'daemon','status'],{encoding:'utf8',env:childEnv,timeout:15000});
  const pid=JSON.parse(status().stdout).pid;
  const exit=once(child,'exit');
  if(win&&command!==binary){
     // PowerShell is the parent of the monitor. The daemon is detached.
     const stopMonitor=spawnSync(command,['-NoProfile','-NonInteractive','-Command',
-      'Get-CimInstance Win32_Process -Filter "ParentProcessId = '+child.pid+'" | Where-Object Name -eq "hmesh.exe" | ForEach-Object { Stop-Process -Id $_.ProcessId }']);
+      "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process -Filter 'ParentProcessId = "+child.pid+"' | Where-Object Name -eq 'hmesh.exe' | ForEach-Object { Stop-Process -Id $_.ProcessId }"],{timeout:15000});
     assert(stopMonitor.status===0,'could not stop the monitor');
  }else child.kill();
  await Promise.race([exit,new Promise((_,reject)=>{setTimeout(()=>reject(Error('Monitor shutdown deadline')),20000).unref();})]);
  assert(JSON.parse(status().stdout).pid===pid,'Closing the monitor interrupted daemon');
 }finally{
  if(child&&child.exitCode===null&&child.signalCode===null)child.kill();
+ child?.stdout?.destroy();
+ child?.stderr?.destroy();
  spawnSync(binary,['--data-dir',dataDir,'daemon','stop'],{env:childEnv,timeout:15000});
 }
 }
 const direct=join(root,'direct instance');
-assert(spawnSync(binary,['--data-dir',direct,'daemon','ensure','--init'],{env:childEnv}).status===0,'Background daemon startup failed');
+// Check both process exit and EOF. A blocking spawnSync cannot diagnose a
+// pipe retained by an already detached grandchild on Windows.
+console.error('Checking that daemon ensure returns and closes its pipes');
+const ensure=spawn(binary,['--data-dir',direct,'--json','daemon','ensure','--init'],{env:childEnv,windowsHide:true});
+let diagnostic='';
+ensure.stdin.end();
+ensure.stdout.resume();
+ensure.stderr.on('data',chunk=>{diagnostic=(diagnostic+chunk).slice(-2000);});
+try{
+ const [code]=await Promise.race([
+   once(ensure,'close'),
+   new Promise((_,reject)=>setTimeout(()=>reject(Error('Daemon startup deadline, exit='+ensure.exitCode)),35000).unref())
+ ]);
+ assert(code===0,'Background daemon startup failed: '+redact(diagnostic));
+}catch(error){
+ if(ensure.exitCode===null&&ensure.signalCode===null)ensure.kill();
+ ensure.stdout.destroy();
+ ensure.stderr.destroy();
+ spawnSync(binary,['--data-dir',direct,'daemon','stop'],{env:childEnv,timeout:15000});
+ throw error;
+}
+console.error('Background daemon ready and startup pipes closed');
 await checkStartup(binary,['--data-dir',direct,'panel','--port','0'],direct,'Standalone panel');
  const launcher=win?join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'):'/bin/sh';
  const args=win?['-NoProfile','-NonInteractive','-File',join(dir,'start-windows.ps1'),'-DataDir',join(root,'fresh instance'),'-Port','0']:[join(dir,process.platform==='darwin'?'start-mac.command':'start.sh'),join(root,'fresh instance'),'0'];
