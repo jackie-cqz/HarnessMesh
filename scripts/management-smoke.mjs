@@ -255,10 +255,14 @@ try {
     prefs = join(base, 'history-agent.toml');
   mkdirSync(saved);
   const original = 'prior-conversation';
+  // The fixture filters session/list by the exact ACP cwd. Use the path the
+  // daemon passes to ACP, including the extended-length prefix on Windows.
+  const { project_id: known, path: registeredFolder } = projects[1];
+  assert.equal(realpathSync.native(registeredFolder), realpathSync.native(other));
   writeFileSync(
     join(saved, original + '.json'),
     JSON.stringify({
-      cwd: other,
+      cwd: registeredFolder,
       history: [
         ['user', 'recover prior context'],
         ['agent', 'prior reply'],
@@ -285,12 +289,17 @@ try {
     ].join('\n'),
   );
   const helper = b.call('agent', 'register', '--config', prefs);
-  const known = projects[1].project_id;
-  assert(JSON.stringify(b.call('project', 'folders', other, '--refresh')).includes(original));
+  const sessionIds = (result) => {
+    const agent = result.agents.find((row) => row.agent_id === helper.agent_id);
+    assert.equal(agent?.state, 'listed', agent?.message);
+    return agent.sessions.map((session) => session.agent_session_id);
+  };
+  assert.deepEqual(sessionIds(b.call('project', 'folders', other, '--refresh')), [original]);
+  assert.deepEqual(sessionIds(b.call('project', 'folders', work, '--refresh')), []);
   assert(b.call('project', 'folders').folders.length);
   assert(b.call('agent', 'git', helper.agent_id));
   const history = b.call('project', 'history', known, '--refresh');
-  assert(JSON.stringify(history).includes(original));
+  assert.deepEqual(sessionIds(history), [original]);
   const command = [
     'session',
     'adopt',
@@ -320,7 +329,7 @@ try {
   assert.equal(b.call('agent', 'workspace', prepared.agent_id).workspace_mode, 'shared');
   step = 'receiver run verification';
   // The only pi-acp in PATH is a copy of hmesh-fixture.
-  assert(realpathSync(prepared.adapter_path) === realpathSync(join(bin, 'pi-acp' + ext)));
+  assert.equal(realpathSync.native(prepared.adapter_path), realpathSync.native(join(bin, 'pi-acp' + ext)));
   const verification = b.call(
     'agent',
     'verify',
