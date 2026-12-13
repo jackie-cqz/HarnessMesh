@@ -200,7 +200,7 @@ tailscale ping <对方的名字或 100.x 地址>
 hmesh peers list
 ```
 
-对方的 `node_connectivity` 是 `online` 就通了。完整安装的电脑看只装 MCP 的那台，显示 `outbound_only`，这是正常的。`peers list` 探测时等待的时间很短，经中继、链路很慢时可能显示 `unreachable`，不一定是真不通，再试试在面板里开个会话。
+对方的 `node_connectivity` 是 `online` 就通了。完整安装的电脑看只装 MCP 的那台，显示 `outbound_only`，这是正常的。`peers list` 探测时等待的时间很短，经中继、链路很慢时可能显示 `unreachable`，不一定是真不通，再试试用原生客户端发起会话。
 
 ### 另一个选择：Tailscale Peer Relays
 
@@ -390,10 +390,10 @@ hmesh setup --mcp-only --network direct
 - 想收得更紧：B 加 `--allow-from 10.66.0.2/32`，只放 A 进来，ECS 自己（10.66.0.1）也进不来。
 - **先连上 WireGuard，再 setup、再启动 daemon。** 直连模式只绑一个具体地址，启动时网卡上没有 10.66.0.3 就会退出。开机自启时，要让 WireGuard 比 daemon 先起来。Linux 上 `wg-quick@wg0` 是开机服务；Windows、macOS 客户端怎么设开机自动连，没证实，照客户端界面来。启动失败了，连上 WireGuard 后再运行 `hmesh daemon start`。
 - 配对用配对码，和 [README](../README_CN.md#配对电脑) 里的步骤一样：
-  1. 在 B 的面板「配对节点」→「配对新电脑」打开配对窗口。直连网络里，B 只在打开后的 10 分钟内接受配对申请。复制「这台电脑的配对码」（里面是 `10.66.0.3:39880`）。
-  2. 在 A 的同一个弹窗里粘贴、发出申请。A 会显示一个 6 位校验码。
-  3. 回到 B，在「配对节点」或「工作待办」里找到这条申请，输入 A 上显示的校验码，核对无误再批准。A 几秒内会自己完成。
-- 「附近的电脑」靠 mDNS 多播，多播地址不在 `AllowedIPs` 里，WireGuard 不会把它发出去，所以多半列不出来（没实测）。
+  1. 在 B 执行 `hmesh pair show`，复制包含 `10.66.0.3:39880` 的配对码。直连网络配对窗口有效期 10 分钟。
+  2. 在 A 执行 `hmesh pair request --code`，按提示输入配对码。用 `hmesh node show` 查看完整指纹。
+  3. 在 B 运行 `hmesh inbox`，独立核对 A 的完整指纹后执行 `hmesh inbox approve pair:REQUEST_ID --expect-fingerprint FINGERPRINT`。A 自动完成配对。
+- `hmesh pair nearby` 靠 mDNS 多播，多播地址不在 `AllowedIPs` 里，WireGuard 不会把它发出去，所以多半列不出来（没实测）。
 - 从 Tailscale 换成 WireGuard 后，B 的地址变了。A 之后连不上 B 时，在 A 上重新配对一次。
 - macOS 的「本地网络」权限管不管 WireGuard 的地址，没证实。连不上、提示去开本地网络权限时，照 [安全说明](security.md) 去「系统设置 → 隐私与安全性 → 本地网络」打开。
 - Windows 把 WireGuard 网卡算成「专用」还是「公用」网络，没证实。B 是 Windows、A 连不进来时，先查 Windows 防火墙对 hmesh 的规则。
@@ -410,7 +410,7 @@ Windows 的防火墙默认不回 ping，B 是 Windows 时 ping 不通不一定�
 
 ## 做法三：内置中继（`hmesh relay`）
 
-> **只在一台电脑上模拟过**：中继和两台电脑都在同一台机器上，中继监听 127.0.0.1；另外在中继和 A 之间放过一个每个包都延迟、来回 150 毫秒的本机代理，A 的面板电脑列表用的接口（`/local/peers`）照样在时限内显示 B 在线、列出它的 Agent。没有在真实的 ECS、云安全组和运营商 NAT 下走过一遍。
+> **只在一台电脑上模拟过**：中继和两台电脑都在同一台机器上，中继监听 127.0.0.1；另外在中继和 A 之间放过一个每个包都延迟、来回 150 毫秒的本机代理，A 的节点列表接口（`/local/peers`）照样在时限内显示 B 在线、列出它的 Agent。没有在真实的 ECS、云安全组和运营商 NAT 下走过一遍。
 
 ```mermaid
 flowchart LR
@@ -497,7 +497,7 @@ hmesh-relay://203.0.113.10:7443/<中继证书指纹>/<令牌>/<B 的指纹>
 hmesh pair request --code     # 提示时粘贴 B 的中继配对码
 ```
 
-或者在 A 的面板「配对新电脑 → 粘贴对方的码」里粘贴同一行。B 照常在「配对节点」里核对校验码、批准。配对窗口关着时，B 不接没配对的电脑，A 会报 `pairing is closed on that computer`。之后 A 调用 B、开会话都经中继；A 的电脑卡片上写「上次连上：…，经 中继」。
+B 在 `hmesh inbox` 核对完整指纹并批准。配对窗口关着时，B 不接没配对的电脑，A 会报 `pairing is closed on that computer`。之后 A 调用 B、开会话都经中继；在 A 运行 `hmesh peers list` 查看最近连接地址。
 
 ### 5. 确认连通
 
@@ -507,7 +507,7 @@ hmesh peers list        # B 的 node_connectivity 是 online，routes.last_good 
 hmesh agents --peer <B 的节点 ID>
 ```
 
-连不上时，面板会说「中继没有接通它」：看 ECS 上中继在不在跑（`systemctl status hmesh-relay`）、B 的 `hmesh relay list` 是不是 connected、安全组有没有放行 7443。
+连不上时，可检查中继是否接通。看 ECS 上中继在不在跑（`systemctl status hmesh-relay`）、B 的 `hmesh relay list` 是不是 connected、安全组有没有放行 7443。
 
 ### 中继的限制
 

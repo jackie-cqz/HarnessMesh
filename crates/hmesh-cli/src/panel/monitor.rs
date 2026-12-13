@@ -260,11 +260,7 @@ async fn snapshot(State(s): State<Panel>) -> Response {
         let key = format!("{}:{}", thread.node_id, thread.thread_id);
         // Hook reports without an explicit title fall back to the prompt on
         // the owner board. Keep that input out of the monitor as well.
-        let title = if thread.detail.prompt.as_ref() == Some(&thread.title) {
-            "会话进展"
-        } else {
-            &thread.title
-        };
+        let title = (thread.detail.prompt.as_ref() != Some(&thread.title)).then_some(&thread.title);
         rows.push(json!({
             "key":hmesh_security::sha256_hex(key.as_bytes()),"kind":thread.source,
             "request_id":thread.request.as_ref().map(|r|r.request_id),
@@ -276,7 +272,7 @@ async fn snapshot(State(s): State<Panel>) -> Response {
             "usage":thread.detail.usage.as_ref().map(usage),"updated_at":thread.updated_at
         }));
     }
-    Json(json!({"observed_at":board.observed_at,"computers":computers,"rows":rows,
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"daemon_version":status["daemon_version"].as_str(),"observed_at":board.observed_at,"computers":computers,"rows":rows,
         "omitted":board.omitted,"native_unavailable":native_unavailable,"tasks_unavailable":tasks_unavailable})).into_response()
 }
 

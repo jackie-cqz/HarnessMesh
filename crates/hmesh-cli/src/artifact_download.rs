@@ -15,7 +15,6 @@ use std::{
 use uuid::Uuid;
 
 const MAX_CHECKPOINT_BYTES: u64 = 2048;
-pub use hmesh_core::ARTIFACT_DELIVERY_FEATURE as FEATURE;
 
 pub fn manifest_path(request: Uuid) -> String {
     format!("/local/requests/{request}/artifacts")

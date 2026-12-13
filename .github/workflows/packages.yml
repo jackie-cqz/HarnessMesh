@@ -44,6 +44,7 @@ jobs:
       - name: Package allowlisted binaries and launchers
         run: node scripts/package-runtime.mjs --out target/bundles
       - name: Unpack and run with no Rust or Node on the child PATH
+        timeout-minutes: 4
         run: node scripts/package-smoke.mjs --archive-dir target/bundles
       - name: Native backup and disposable login registration lifecycle
         run: node scripts/maintenance-smoke.mjs --binary target/release/hmesh${{ runner.os == 'Windows' && '.exe' || '' }} --startup-install

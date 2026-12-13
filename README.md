@@ -1,4 +1,6 @@
-<h1 align="center"><img src="web/panel/brand.svg" width="32" height="32" alt="" align="absmiddle"> HarnessMesh</h1>
+<p align="center"><img src="docs/images/harnessmesh.svg" width="112" height="112" alt=""></p>
+
+<h1 align="center">HarnessMesh</h1>
 
 <p align="center"><strong>English</strong> · <a href="README_CN.md">简体中文</a></p>
 
@@ -38,26 +40,40 @@ Start with two agents on one computer. This example uses Codex to send a message
 git clone https://github.com/jackie-cqz/HarnessMesh.git
 cd HarnessMesh
 cargo build --release --locked -p hmesh-cli
-./target/release/hmesh panel --start-daemon
+./target/release/hmesh daemon ensure --init
 ```
 
-Leave the terminal open and follow the complete local URL it prints. On first use this creates a loopback node and opens the management panel. **Keep the link private. It contains an access token.** The panel uses Chinese labels.
+This starts an independent background daemon and creates a loopback node on first use. Run `hmesh panel` to watch activity if needed. Keep its local access link private.
 
 The examples below use `hmesh` for the binary. From a source checkout, use `./target/release/hmesh` on macOS or Linux and `.\target\release\hmesh.exe` on Windows. The package launchers use the package's `data` directory by default. Pass `--data-dir <absolute-path>` to use that same directory from the CLI. [Back up an existing node before upgrading.](docs/local-reliability.md#离线备份与恢复)
 
 ### 2. Connect the two agents
 
-1. **Send from Codex.** Under **Agent 接入**, choose Codex. Open **委派与授权 → 发起委派**, review the MCP configuration, and confirm it. Reload Codex. Once connected, select **仅本机** (local only).
-2. **Receive in Pi.** Choose Pi and add a test directory under **接收委派**. Install `pi-acp` if prompted, check and register ACP, run **验证运行**, and enable reception.
-3. **Go back to Codex** and ask it to do the following.
+Preview the change with `hmesh --json integrations install codex`. Review it and repeat with `--confirm HASH` using the confirmation from the preview. Reload MCP in Codex and find the profile ID with `hmesh native profiles`.
+
+Use an existing test folder and replace uppercase arguments with the IDs from each step. Skip installation if Pi already has its ACP adapter.
+
+```sh
+hmesh agent verify-mcp PROFILE_ID
+hmesh native scope PROFILE_ID local
+hmesh agent install pi
+hmesh --json project add "/absolute/path/to/test-project"
+hmesh --json agent prepare pi --project PROJECT_ID
+hmesh agent verify AGENT_ID --allow-model
+hmesh task watch TASK_ID
+```
+
+Verification calls the model. After it succeeds, run `hmesh native receive AGENT_ID enable` and check `hmesh agent status pi`.
+
+In Codex, ask for the following.
 
 > Use HarnessMesh to list available agents. Find Pi on this computer and open a session in the test project. If several projects are available, ask me which one to use. Save the request ID before sending. Ask Pi to reply only with HMESH_OK, then show me the request ID and Pi's exact reply.
 
-Look for a request ID and `HMESH_OK`. If approval is pending, check **工作待办** on the receiving computer. Configuration previews and ACP handshakes make no model calls. Verifying execution and sending messages can incur model charges. [Setup, directories, and disconnection](docs/local-panel.md#接入本机-agent)
+Check the request ID and `HMESH_OK`. For pending approvals, use `hmesh inbox` on the receiver and inspect the request before approval. Previews and ACP handshakes make no model calls. [CLI management](docs/local-panel.md)
 
 ## Connect two computers
 
-If you're switching from the local trial, close its management panel first. Choose one setup command per computer. For delegation in both directions, use `--full` on both. Setup starts the daemon and prompts for applicable network, client, and login startup settings.
+Use a separate `--data-dir` for a network node if you tried the loopback example. Use that directory for all subsequent commands, or keep the existing directory of a network node. For delegation in both directions choose `--full` on both.
 
 | How this computer participates | Command |
 | --- | --- |
@@ -67,9 +83,9 @@ If you're switching from the local trial, close its management panel first. Choo
 
 ### Pair the computers
 
-1. Run `hmesh panel --admin` on each computer. If one computer is send-only, start pairing from that one. Two send-only computers cannot pair with each other.
-2. Go to **电脑与授权 → 配对新电脑** and select a nearby computer or use its pairing code. Check the device identity before confirming.
-3. On the sender, set the agent's scope to **允许跨电脑**. On the receiver, open **管理授权** for that device, enable task and session access, and check the receiving agent's project directories and approval policy.
+1. Run `hmesh pair show` on the receiver. Run `hmesh pair request --code` on the sender and paste the code at the prompt. A send-only node must initiate pairing.
+2. On the receiver run `hmesh inbox`, independently check the sender’s `node show` fingerprint, then run `hmesh inbox approve pair:REQUEST_ID --expect-fingerprint FINGERPRINT`.
+3. On each computer use `hmesh peers list` and `hmesh native discovery PEER_ID enable`. On the sender run `hmesh native scope PROFILE_ID cross-computer --discoverable`. On the receiver run `hmesh native live device PEER_ID enable` and `hmesh peers access PEER_ID confirm` to require approval.
 
 Pairing establishes device identity. The receiver separately controls who can send work, read session content, or retrieve artifacts. Peers use mutual TLS with pinned certificates. [LAN and Tailscale](docs/quickstart-tailnet.md) · [Optional self-hosted relay](docs/cloud-server.md) · [Security](docs/security.md)
 
@@ -95,17 +111,17 @@ The selection expires after 60 seconds. Run `find` again if it expires. By defau
 
 ## Track work and recover results
 
-With the daemon running, `hmesh panel` opens the read-only monitor. If the management panel is already using the default port, run `hmesh panel --port 38901` in another terminal.
+With the daemon running, start the read-only monitor with `hmesh panel` or specify a port with `hmesh panel --port 38901`. Closing it leaves tasks running. Change language and appearance in Settings. [Operations guide](docs/local-panel.md)
 
-Select an agent in the sidebar to filter the list. **当前任务** shows running and waiting work, **近期结果** shows finished work, and **委派关系** shows who sent work where. Expand a row to read its summary or receipt.
+Select an agent in the sidebar to filter the list. **Current work** shows running and waiting work, **Recent results** shows finished work, and **Delegations** shows who sent work where. Expand a row to read its summary or receipt.
 
 **After a disconnect, look up the original request first.** Sending the same work under a new ID can run it twice.
 
 | What you need | On the sending computer |
 | --- | --- |
 | A shared window's result | Use `/mesh get` or `mesh_live_session` with `get` and the original target node. |
-| A managed turn or task receipt | Use `mesh_get_request`. Use `mesh_wait` to wait for a turn. |
-| A missing managed request ID | Use `mesh_list_requests` to list recent requests retained locally. |
+| A managed turn or task receipt | Use `hmesh request show REQUEST_ID --include-result` or `mesh_get_request`. For an active turn, use `mesh_wait`. |
+| A missing managed request ID | Use `hmesh request list` or `mesh_list_requests` to list local records. |
 
 Reply previews respect current permissions. The monitor shows reported tokens, cache reads and writes, and costs. Missing values stay unknown. [Usage and privacy](docs/progress-reports.md) · [MCP reference](docs/mcp.md)
 
@@ -139,10 +155,11 @@ cargo build --locked -p hmesh-cli -p hmesh-fixture
 node scripts/live-sessions-smoke.mjs
 node scripts/live-recovery-smoke.mjs
 npm ci --ignore-scripts
+node scripts/management-smoke.mjs
 npx playwright install chromium
 node scripts/monitor-smoke.mjs
 ```
 
-[Full CI](.github/workflows/ci.yml) · [Protocol](docs/protocol.md) · [Local panel](docs/local-panel.md) · [Upgrades and recovery](docs/local-reliability.md) · [Workflows](docs/development-workflows.md) · [Managed HTTP services](docs/managed-services.md)
+[Full CI](.github/workflows/ci.yml) · [Protocol](docs/protocol.md) · [CLI and monitor](docs/local-panel.md) · [Upgrades and recovery](docs/local-reliability.md) · [Workflows](docs/development-workflows.md) · [Managed HTTP services](docs/managed-services.md)
 
 [Apache License 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Report a vulnerability](SECURITY.md)

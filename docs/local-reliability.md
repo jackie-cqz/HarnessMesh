@@ -41,7 +41,7 @@ git_executable = "/absolute/git"
 
 根目录必须是干净、已有 commit 的 Git 仓库根。每个 attempt 在 Node 的 `runs` 下面建立 detached worktree，原仓库工作文件不变。Mesh 的 Git 操作关闭 hooks、交互提示与外部 diff，单次有 30 秒 / 4 MiB 输出边界；超限后保留工作目录供 owner 检查。隔离是代码工作目录隔离，不是 OS 文件系统沙箱。
 
-任务完成后保存相对于起始 commit 的二进制 diff 及 SHA-256。面板按 UTF-8 字节游标每次读取最多 64 KiB diff，显示进度并继续加载；常规轮询只返回摘要。每页核对同一修改 hash，完整 diff 也可通过 CLI 查看。应用修改是离线 owner 操作：
+任务完成后保存相对于起始 commit 的二进制 diff 及 SHA-256。本机接口按 UTF-8 字节游标每次读取最多 64 KiB diff。每页核对同一修改 hash，完整 diff 也可通过 CLI 查看。应用修改是离线 owner 操作：
 
 ```sh
 hmesh --data-dir NODE daemon stop
@@ -105,15 +105,15 @@ max_concurrent_runs = 2
 max_queue_depth = 15
 ```
 
-并发范围 1–16，容量 1–1000。共享目录互斥继续优先于更大的并发配置；并行写代码应使用独立 worktree。调度按项目最近一次实际派发轮转，并把次序保存在数据库中，重启不会丢失公平性记录。面板显示全局、项目、Agent 或共享目录等待原因。
+并发范围 1–16，容量 1–1000。共享目录互斥继续优先于更大的并发配置；并行写代码应使用独立 worktree。调度按项目最近一次实际派发轮转，并把次序保存在数据库中，重启不会丢失公平性记录。任务记录包含全局、项目、Agent 或共享目录等待原因。
 
-## Agent 接入向导
+## 从 CLI 接入
 
-在面板的 Agents 页面选择「接入 Agent」，选择产品、启动命令和已有的本机项目。可在高级设置中指定工具和工件路径。凭据只接受本地文件或环境变量**引用**。检查步骤验证引用存在/格式，不把密钥返回浏览器，不调用模型。
+在 `hmesh agent status` 查看当前配置，按[本机接入步骤](local-panel.md#接入本机-agent)预览 MCP 写入，确认产品和目标配置文件。通过 `project add` 登记项目，用 `agent prepare` 完成 ACP 握手。
 
-审阅步骤展示固定 Agent ID、配置摘要以及可选可信 peer 的精确 `agent.read` / `task.submit` grant，固定要求审批。确认登记只运行 Harness 版本探测；Agent 仍然未验证。确认丢失后复用同一登记 ID，配置相同则返回原 Agent；不同配置拒绝。
+握手不调用模型。运行 `agent verify AGENT_ID --allow-model` 会实际调用模型，验证通过再用 `native receive AGENT_ID enable` 开启接单。
 
-向导不会应用策略、配对新 peer 或执行模型验证。需要远端访问时，把预览中的 grant 合并进当前策略，经 owner 检查后通过 `hmesh policy --file FILE` 应用；不要直接用预览覆盖其他项目的授权。模型验证仍须 CLI 的 `--allow-model`。
+跨机访问需要另行配对和授权。需要自定义策略时先将授权合并到现有策略，核对后用 `hmesh policy --file FILE` 应用。
 
 ## 版本化运行包与升级
 
@@ -188,4 +188,4 @@ hmesh --data-dir NODE startup uninstall
 
 普通 workspace tests 覆盖快照写失败/SQLite FULL 的回滚、迁移中断的原子性、并发容量、项目轮转、同目录互斥、80 个并发任务的单 attempt 与连续事件、实际 Git worktree/diff/应用，以及备份身份/历史恢复、篡改拒绝和自启配置转义。
 
-浏览器脚本使用两个隔离 TLS Node 和明确的 fixture，覆盖后续文件编辑仍核验原快照、接入预览、确认丢失后幂等登记、不修改策略、不调用模型与手机端向导。现有创建/审批/恢复/撤权/核验流程继续执行。这些不是新的物理两机或真实模型验收。
+`npm run test:management` 通过隔离节点和测试夹具验证接入、审批、重试及历史会话交还。`npm run test:panel` 检查只读监控、语言和撤权。物理双机及真实模型需要另外验收。

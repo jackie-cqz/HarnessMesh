@@ -1,4 +1,4 @@
-/* Read-only monitor. The admin progress view keeps its own controls. */
+/* Read-only activity and receipts. */
 .sidebar{background:var(--background);padding:10px 12px;gap:4px}
 .sidebar-heading{padding-inline:2px}
 .theme-options,.theme-options label:hover .theme-button,.theme-options input:checked+.theme-button,

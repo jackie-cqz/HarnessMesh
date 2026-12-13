@@ -1,0 +1,32 @@
+/* Shared monitor layout and theme tokens. */
+.sidebar .sidebar-bottom{display:grid;gap:8px;padding:10px 0 0;margin-top:auto;flex-shrink:0}
+#preferences-open{width:100%;gap:9px;justify-content:flex-start;min-height:34px}
+#preferences-open svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round}
+.monitor-settings-title{font-size:24px;letter-spacing:-.025em;margin:0 0 21px}
+#preferences-view{max-width:760px;min-width:0;margin:0;gap:0}
+#preferences-view:not([hidden]){display:block}
+.pref-group{display:block;margin:0 0 23px;min-width:0}
+.pref-group h2{margin:0;padding:0 0 8px;border-bottom:1px solid var(--border);font-size:14px;line-height:22px;letter-spacing:0;font-weight:600;color:var(--foreground)}
+.pref-row{display:flex;gap:12px;align-items:center;justify-content:space-between;min-height:42px;padding-block:5px;font-size:13px;color:var(--foreground-soft)}
+.pref-fields{display:flex;min-width:0;gap:10px;align-items:center;justify-content:flex-end;overflow-wrap:anywhere;text-align:right}
+.pref-fields>.button,.pref-fields input,.pref-fields select{box-sizing:border-box;min-height:30px;height:30px;padding:0 10px;border-radius:7px;font-size:13px;line-height:normal}
+.pref-fields select{padding-right:30px;width:180px}
+.pref-fields .button{white-space:nowrap}
+.pref-fields code,.pref-version,.pref-daemon{font:12px/1.5 ui-monospace,monospace;color:var(--foreground-soft);background:none;border:0;padding:0;user-select:all}
+.pref-label{min-width:0;overflow-wrap:anywhere}
+.pref-message{display:block;color:var(--muted);text-align:right;font-size:12px;line-height:20px;overflow-wrap:anywhere}
+.pref-message:empty{display:none}
+.pref-link{color:var(--foreground);font-size:13px;text-decoration:none}
+.pref-link:hover{text-decoration:underline;text-underline-offset:3px}
+html:lang(en) .progress-state,html:lang(en) .row-action{white-space:normal}
+@media(max-width:700px) {
+  .sidebar .sidebar-bottom{padding:0;margin:0;border:0}
+  #preferences-open{width:auto}
+  .pref-row{flex-wrap:wrap;gap:7px}
+  .pref-fields{max-width:100%;margin-left:auto;flex-wrap:wrap}
+  .pref-group{margin-bottom:17px}
+}
+@media(prefers-reduced-motion:no-preference) {
+  #preferences-view:not([hidden]){animation:pref-appear .16s ease-out}
+  @keyframes pref-appear{from{opacity:.65;transform:translateY(3px)}}
+}

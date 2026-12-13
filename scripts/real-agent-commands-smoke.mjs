@@ -49,7 +49,7 @@ async function serveModel(req, res, calls) {
   res.end('data: [DONE]\n\n');
 }
 
-// Pass env and project as the daemon's environment and project if testing through the panel.
+// Pass env and project as the daemon's environment and project when testing a managed agent.
 export async function makeAgentFixture() {
   const root = await mkdtemp(join(tmpdir(), 'hmesh-real-commands-'));
   const project = join(root, 'project');

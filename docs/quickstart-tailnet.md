@@ -14,17 +14,17 @@ cargo build --release --locked -p hmesh-cli
 ./target/release/hmesh setup --mcp-only    # 只装 MCP：本机 agent 调用别的电脑，不接受任何连入
 ```
 
-setup 从 Tailscale 取本机 IP（Mac App Store 版的 CLI 位置同下文；也可 `--tailnet-address`），在 `~/.harnessmesh` 建节点，在后台启动 daemon（日志在节点目录的 `daemon.log`）。`--full` 还会登记本机已装的每个 ACP agent，选项 `--agents`、`--project` 和下面脚本的同名选项含义相同。开机自启和接入 Claude Code、Codex 都先问你，细节见 [MCP 说明](mcp.md#用-hmesh-setup-安装)。之后用 `hmesh panel --admin` 配对与授权，用 `hmesh panel` 查看只读进展。
+setup 从 Tailscale 取本机 IP（Mac App Store 版的 CLI 位置同下文；也可 `--tailnet-address`），在 `~/.harnessmesh` 建节点，在后台启动 daemon（日志在节点目录的 `daemon.log`）。`--full` 还会登记本机已装的每个 ACP agent，选项 `--agents`、`--project` 和下面脚本的同名选项含义相同。开机自启和接入 Claude Code、Codex 都先问你，细节见 [MCP 说明](mcp.md#用-hmesh-setup-安装)。之后按[电脑与授权](local-panel.md#电脑与授权)配对与授权，用 `hmesh panel` 查看只读进展。
 
-只装 MCP 的电脑不开 Tailnet 监听，所以不需要防火墙放行，但配对只能从它发起：在它的面板里粘贴完整安装那台电脑的配对码。两台只装 MCP 的电脑之间不能配对。
+只装 MCP 的电脑无需 Tailnet 入站端口。请从它主动运行 `hmesh pair request --code` 并输入对端配对码。两台仅装 MCP 的电脑之间不能配对。
 
-不用 Tailscale 也行：在同一个局域网里，或者已经用着 ZeroTier、WireGuard 之类的网络时，用 `hmesh setup --full --network direct`。它在所有网卡上监听，但只对你认过的网络开门：它会列出本机所在的网络让你选（有默认路由的那个是默认选项；`--listen 192.168.1.20` 表示认这个地址所在的网络，`--trust 10.0.0.0/24` 再认一个），Tailscale 在运行时还会问是否也接受 Tailnet 里的电脑；没有终端可问时只认这些参数写明的。局域网地址变了不用重跑 setup，配对的电脑几秒内就知道；到了没认过的网络，别的电脑连不进来，用 `hmesh networks trust <子网>` 或面板「信任这个网络」认下它。Windows 防火墙问的时候只勾「专用网络」。直连网络里，配对码只在打开「配对新电脑」之后的 10 分钟内有效；「附近的电脑」里没列出对方时（比如在另一个网段），在「按地址配对」填它的 IP 或主机名和它屏幕上的口令。配对后对方的地址变了，已知地址都连不上时会在局域网里按对方的标记找回它。macOS 上，开机自启的 daemon 第一次连局域网里的电脑时，可能要在「系统设置 → 隐私与安全性 → 本地网络」里允许 hmesh。细节见 [MCP 说明](mcp.md#用-hmesh-setup-安装) 和 [安全说明](security.md)。
+不用 Tailscale 也行：在同一个局域网里，或者已经用着 ZeroTier、WireGuard 之类的网络时，用 `hmesh setup --full --network direct`。它在所有网卡上监听，但只对你认过的网络开门：它会列出本机所在的网络让你选（有默认路由的那个是默认选项；`--listen 192.168.1.20` 表示认这个地址所在的网络，`--trust 10.0.0.0/24` 再认一个），Tailscale 在运行时还会问是否也接受 Tailnet 里的电脑；没有终端可问时只认这些参数写明的。局域网地址变了不用重跑 setup，配对的电脑几秒内就知道；到了没认过的网络，别的电脑连不进来，用 `hmesh networks trust <子网>` 认下它。Windows 防火墙问的时候只勾「专用网络」。直连网络里，配对码只在运行 `hmesh pair show`之后的 10 分钟内有效；`hmesh pair nearby` 没列出对方时，可用 `hmesh pair join ADDRESS` 输入对端的六位口令。配对后对方的地址变了，已知地址都连不上时会在局域网里按对方的标记找回它。macOS 上，开机自启的 daemon 第一次连局域网里的电脑时，可能要在「系统设置 → 隐私与安全性 → 本地网络」里允许 hmesh。细节见 [MCP 说明](mcp.md#用-hmesh-setup-安装) 和 [安全说明](security.md)。
 
 两台电脑都在 NAT 后面（比如一台在家、一台在公司），或者公司 Wi-Fi 开了客户端隔离、互相连不到时，可以用一台有公网 IP 的云服务器搭桥：自建 Tailscale 中继、让它当 WireGuard 中心，或者在上面跑 HarnessMesh 自带的中继（`hmesh relay serve`），见 [经一台云服务器连](cloud-server.md)。
 
 ## 从源码在前台启动（开发时用；Mac、Windows、Linux 相同）
 
-需要 Node.js 20+、通过 rustup 安装的 Rust stable >= 1.90、已登录的 Tailscale，以及你自己装好并登录过的 ACP agent（任选：`opencode`、`claude-agent-acp`、`codex-acp`、`pi-acp`、`dsh`）。DSH 0.2.2-rc.5 需要 Node.js 24.9 或更高版本。启动脚本仅登记已经可用的 ACP 命令。需要 Codex、Claude Code、Pi 或 DSH 时，可以在执行端面板中安装推荐版本并登记。
+需要 Node.js 20+、通过 rustup 安装的 Rust stable >= 1.90、已登录的 Tailscale，以及你自己装好并登录过的 ACP agent（任选：`opencode`、`claude-agent-acp`、`codex-acp`、`pi-acp`、`dsh`）。DSH 0.2.2-rc.5 需要 Node.js 24.9 或更高版本。启动脚本仅登记已经可用的 ACP 命令。需要安装适配器时见 [CLI 接入步骤](local-panel.md#安装-acp-适配器)。
 
 ```sh
 git clone https://github.com/jackie-cqz/HarnessMesh.git
@@ -40,10 +40,10 @@ node scripts/start-tailnet.mjs --name mac-a
 - `--project /absolute/dir`：agent 工作的项目目录（默认 `<root>/project`）。
 - `--root`、`--port`（默认 39880）、`--tailscale-executable`、`--skip-build`，完整说明见 `--help`。
 
-默认 Node 目录是仓库内 `.hmesh-v0/tailnet-<平台>/node`。启动后可按以下方式打开管理面板。
+默认 Node 目录是仓库内 `.hmesh-v0/tailnet-<平台>/node`。启动后可按以下方式打开只读监控。
 
 ```sh
-./target/debug/hmesh --data-dir "$PWD/.hmesh-v0/tailnet-darwin/node" panel --admin
+./target/debug/hmesh --data-dir "$PWD/.hmesh-v0/tailnet-darwin/node" panel
 ```
 
 Tailscale CLI 自动发现常规位置。Mac App Store 版使用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale` 并设置 `TAILSCALE_BE_CLI=1`；也可传 `--tailscale-executable /absolute/path`。
@@ -68,23 +68,28 @@ node .\scripts\start-tailnet.mjs
 
 ## 配对和首条任务
 
-在 Mac 打开「电脑与授权 → 配对新电脑」，复制本机配对码。在 Windows 的同一个弹窗粘贴该配对码并提交。到 Mac 的「工作待办」打开配对申请，输入 Windows 显示的校验码后批准。申请过期时，重新发起即可。
+以下命令适用于上面的开发脚本目录。使用 `setup` 的节点请换成原数据目录。
 
-只用命令行时，先在 Mac 本机取配对码（`pair show` 的 `pair_code`，形如 `hmesh://100.80.20.12:39880/<Mac指纹>`），Windows 请求 Mac：
+在 Mac 执行下面的命令，保留 `pair_code`。在 Windows 运行 `pair request --code` 后按提示粘贴。直连配对窗口过期时重新执行 `pair show`。
+```sh
+HM=./target/debug/hmesh
+MAC_NODE="$PWD/.hmesh-v0/tailnet-darwin/node"
+"$HM" --data-dir "$MAC_NODE" pair show
+```
 
 ```powershell
 $hmesh = '.\target\debug\hmesh.exe'
 $node = '.\.hmesh-v0\tailnet-win32\node'
-& $hmesh --data-dir $node pair request --code hmesh://100.80.20.12:39880/<Mac指纹>
+& $hmesh --data-dir $node pair request --code
 ```
 
 Mac 核对 Windows 的完整指纹后批准，Windows 不需要再批准：
 
 ```sh
-"$HM" --data-dir "$MAC_NODE" pair approve <Windows请求ID> --expect-fingerprint <Windows指纹>
+"$HM" --data-dir "$MAC_NODE" pair approve REQUEST_ID --expect-fingerprint WINDOWS_FINGERPRINT
 ```
 
-在 Mac 的「Agent 接入」配置接单 Agent、验证运行并开启接单。然后在「电脑与授权 → 管理授权」为 Windows 开启任务与会话访问。在 Windows 上给发起端接入 MCP，把委派范围设为「允许跨电脑」，再用原生客户端调用 `mesh_list_agents`、`mesh_send` 和 `mesh_wait`。需要执行端处理的工具权限在 Mac 的「工作待办」里。
+在 Mac 用 `agent status` 核对接收端，完成[运行验证与接单设置](local-panel.md#安装-acp-适配器)。双方开启 `native discovery PEER_ID enable`，Mac 执行 `native live device WINDOWS_NODE_ID enable`。在 Windows 接入 MCP，运行 `native scope PROFILE_ID cross-computer --discoverable` 后，用原生客户端调用 `mesh_list_agents`、`mesh_send` 和 `mesh_wait`。工具授权请在执行端运行 `hmesh inbox` 处理。
 
 维护或诊断时也可用 CLI 直接查看 Agent 和开会话。以下命令使用本机 owner 身份，仍需目标项目的相应权限：
 
@@ -94,7 +99,7 @@ Mac 核对 Windows 的完整指纹后批准，Windows 不需要再批准：
 & $hmesh --data-dir $node session events <Session-ID> --wait 10
 ```
 
-要先由 Mac 批准，在「管理授权」开启远端任务审批，或运行 `hmesh peers access <Windows节点> confirm`。Windows 开的会话会等待批准，Mac owner 可在「工作待办」或用 `hmesh session approve <Session-ID>` 批准。开始执行会调用模型并可能产生费用。
+需要每次审批时，在 Mac 执行 `hmesh peers access WINDOWS_NODE_ID confirm`。用 `hmesh inbox` 查看待办，确认请求后用 `hmesh inbox approve session:SESSION_ID` 批准。开始执行会调用模型并可能产生费用。
 
 受管服务复用 [HTTP 配置](managed-services.md)，**Tailnet 路径跳过 tunnel add**；后端继续仅在 Mac 回环监听，经 HarnessMesh mTLS 转发到 Windows 的回环 endpoint。服务租约和重启/修复预算不变。
 

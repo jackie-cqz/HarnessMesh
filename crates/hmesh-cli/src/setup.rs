@@ -145,7 +145,7 @@ pub async fn run(dir: &Path, options: Options, json_output: bool) -> Result<Valu
         }
         Place::Networks(trusted) if trusted.is_empty() => report.step(
             false,
-            "Listens on every network interface, but trusts no network yet, so no other computer can connect: trust one with `hmesh networks trust <subnet>` (`hmesh networks list` shows them) or in the panel (配对节点 → 信任这个网络)",
+            "Listens on every network interface, but trusts no network yet, so no other computer can connect: trust one with `hmesh networks trust <subnet>` (`hmesh networks list` shows them) before pairing",
         ),
         Place::Networks(trusted) => {
             report.step(
@@ -252,10 +252,7 @@ pub async fn run(dir: &Path, options: Options, json_output: bool) -> Result<Valu
     }
     let instance = Instance::load(dir)?;
     // `hmesh mcp` starts the daemon on demand for nodes set up here.
-    atomic_write(
-        &dir.join("setup.json"),
-        &serde_json::to_vec_pretty(&json!({"mode": mode.name(), "start_daemon_on_demand": true}))?,
-    )?;
+    crate::startup::configure(&instance.dir, Some(mode.name()), None)?;
 
     // Start at login (Mac, Windows), and now.
     let binary = std::env::current_exe()?;
@@ -274,7 +271,7 @@ pub async fn run(dir: &Path, options: Options, json_output: bool) -> Result<Valu
                     startup = crate::startup::execute(dir, &crate::StartupCommand::Install)?;
                     report.step(true, "Starts at login from now on");
                 } else {
-                    report.step(false, "Does not start at login; to add it later: hmesh startup install (`hmesh mcp` starts the daemon when it is needed)");
+                    report.step(false, "Does not start at login; to add it later: hmesh startup install (check MCP on-demand startup with `hmesh startup status`)");
                 }
             }
             _ => report.step(false, "Login startup is not available on this system; `hmesh mcp` starts the daemon when it is needed"),
@@ -315,15 +312,12 @@ pub async fn run(dir: &Path, options: Options, json_output: bool) -> Result<Valu
     if matches!(place, Place::Direct(_) | Place::Networks(_)) {
         direct_notes(mode, &mut report);
     }
-    let next = match (mode, &place) {
-        (Mode::McpOnly, _) => {
-            "Next: run `hmesh panel --admin`, open 配对节点 → 配对新电脑 and paste another computer's pairing code. This computer only connects out, so pairing starts here."
+    let next = match mode {
+        Mode::McpOnly => {
+            "Next: use `hmesh pair request --code` here with the other computer’s pairing code."
         }
-        (Mode::Full, Place::Direct(_) | Place::Networks(_)) => {
-            "Next: run `hmesh panel --admin` and open 配对节点 → 配对新电脑: for 10 minutes, other computers can pair with the code it shows (`hmesh pair show` does the same)."
-        }
-        (Mode::Full, _) => {
-            "Next: run `hmesh panel --admin` to pair with other computers and manage agents. Others can pair with this computer's code (`hmesh pair show`)."
+        Mode::Full => {
+            "Next: run `hmesh pair show` here and `hmesh pair request --code` on the other computer. Check incoming requests with `hmesh inbox`."
         }
     };
     if !json_output {
@@ -896,7 +890,7 @@ pub fn switch(config: &mut NodeConfig, target: &NodeConfig) -> Result<bool> {
 
 /// The daemon's owner client: started in the background if it is not
 /// running, or restarted when its configuration changed.
-async fn ensure_daemon(
+pub(super) async fn ensure_daemon(
     dir: &Path,
     binary: &Path,
     restart: bool,

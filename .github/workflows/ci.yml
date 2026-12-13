@@ -19,7 +19,7 @@ jobs:
         shell: bash
         run: for f in scripts/*.mjs scripts/*/*.mjs; do node --check "$f"; done
       - name: Tailnet startup configuration tests
-        run: node --test scripts/tailnet-config.test.mjs scripts/acceptance/protocol.test.mjs scripts/inbox.test.mjs scripts/progress.test.mjs scripts/native-hosts.test.mjs
+        run: node --test scripts/tailnet-config.test.mjs scripts/acceptance/protocol.test.mjs scripts/native-hosts.test.mjs
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -52,55 +52,19 @@ jobs:
       - name: Install pinned browser regression tools
         if: runner.os == 'Linux'
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check panel translation coverage and placeholders
+        if: runner.os == 'Linux'
+        run: node --test scripts/panel-i18n.test.mjs
       - name: Install headless Chromium
         if: runner.os == 'Linux'
         run: npx playwright install --with-deps chromium
-      - name: Panel create, recover and artifact verification without models
+      - name: Read-only monitor, isolation, withdrawal and language switching
         if: runner.os == 'Linux'
-        run: npm run test:panel
-      - name: Panel templates, workflows, diagnostics and budgets without models
-        if: runner.os == 'Linux'
-        run: npm run test:development-panel
-      - name: Delegation preflight, approvals, results and compatibility without models
-        if: runner.os == 'Linux'
-        run: npm run test:delegation-ux
-      - name: Project discovery, pinned session tasks and recovery without models
-        if: runner.os == 'Linux'
-        run: npm run test:project-work
-      - name: Sessions, settings and model service across two computers without models
-        if: runner.os == 'Linux'
-        run: npm run test:sessions-panel
-      - name: One conversation stream for every agent family's updates, without models
-        if: runner.os == 'Linux'
-        run: npm run test:session-stream
-      - name: Projects, earlier sessions and shared folders across two computers without models
-        if: runner.os == 'Linux'
-        run: npm run test:projects-panel
-      - name: Pairing from the panel with one approval, without models
-        if: runner.os == 'Linux'
-        run: npm run test:pairing-panel
-      - name: Pairing at an address typed by hand, and how a paired computer is reached, without models
-        if: runner.os == 'Linux'
-        run: npm run test:pairing-address
-      - name: Progress of every agent on this and paired computers, without models
-        if: runner.os == 'Linux'
-        run: npm run test:progress-panel
-      - name: Read-only monitor and permission withdrawal without models
-        if: runner.os == 'Linux'
-        run: node scripts/monitor-smoke.mjs
-      - name: Independent native Agent profiles and onboarding without models
-        if: runner.os == 'Linux'
-        run: npm run test:guided-onboarding
-      # Computers nearby are found over mDNS, which reaches loopback on macOS.
-      - name: Install pinned browser regression tools (macOS)
-        if: runner.os == 'macOS'
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Install headless Chromium (macOS)
-        if: runner.os == 'macOS'
-        run: npx playwright install chromium
-      - name: Pairing with a computer nearby by its passcode, without models
-        if: runner.os == 'macOS'
-        run: npm run test:pairing-nearby
+        run: |
+          node scripts/preferences-smoke.mjs
+          node scripts/monitor-smoke.mjs
+      - name: CLI management and migration without the browser
+        run: node scripts/management-smoke.mjs
   dependency-audit:
     runs-on: ubuntu-latest
     steps:

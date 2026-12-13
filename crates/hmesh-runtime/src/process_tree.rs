@@ -5,6 +5,38 @@ use anyhow::{Context, Result, bail};
 #[cfg(windows)]
 use tokio::process::{Child, Command};
 
+/// Keep a detached daemon from retaining the caller's redirected streams.
+/// Windows can pass extra inheritable handles to a child even when its
+/// standard streams are explicitly redirected. A client waiting for EOF
+/// would then block until the daemon stopped.
+#[cfg(windows)]
+pub fn exclude_stdio_pipes_from_children() -> Result<()> {
+    use std::{io, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    };
+    for pipe in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // SAFETY: these are borrowed process standard handles. We only clear
+        // the inheritance flag on pipes, without closing or redirecting them.
+        unsafe {
+            if GetFileType(pipe) == FILE_TYPE_PIPE
+                && SetHandleInformation(pipe, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(io::Error::last_os_error()).context("isolate daemon from caller pipes");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;

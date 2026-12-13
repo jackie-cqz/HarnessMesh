@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="112" height="112" role="img" aria-labelledby="logo">
+  <title id="logo">HarnessMesh</title>
+  <style>
+    path { fill: #0a0a0a }
+    @media (prefers-color-scheme: dark) { path { fill: #fafafa } }
+    @media (prefers-reduced-motion: no-preference) {
+      path { animation: join 940ms cubic-bezier(.22,.85,.25,1) }
+      #right { animation-name: join-right }
+    }
+    @keyframes join {
+      from { opacity: 0; transform: translate(-26px,15px) }
+      70% { opacity: 1; transform: translate(2px,-1px) }
+      to { transform: translate(0,0) }
+    }
+    @keyframes join-right {
+      from { opacity: 0; transform: translate(26px,-15px) }
+      70% { opacity: 1; transform: translate(-2px,1px) }
+      to { transform: translate(0,0) }
+    }
+  </style>
+  <path d="M3 18 25 6v43l21-12v22L25 71v15L3 98Z"/>
+  <path id="right" d="M54 32l21-12v-7L97 1v78L75 91V42L54 54Z"/>
+</svg>

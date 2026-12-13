@@ -298,6 +298,12 @@ enum Admin {
     Release {
         session_ref: Uuid,
     },
+    Inspect {
+        request_id: Uuid,
+    },
+    Reject {
+        request_id: Uuid,
+    },
     Approve {
         request_id: Uuid,
     },
@@ -400,6 +406,8 @@ async fn manage(
                 db.remove_host(session_ref)?;
             }
             Admin::Approve { request_id }
+            | Admin::Inspect { request_id }
+            | Admin::Reject { request_id }
             | Admin::Stop { request_id }
             | Admin::Reconcile { request_id } => {
                 let mut o = db.find::<Order>(Orders, request_id)?.ok_or_else(unknown)?;
@@ -413,6 +421,15 @@ async fn manage(
                         o.status = Queued;
                         o.save(db)?;
                     }
+                    Admin::Inspect { .. } if o.status == PendingApproval && !o.revoked => {
+                        // Owner-only review. Never include incoming prompts in monitor snapshots.
+                        let mut detail = o.receipt(Some(&host), local);
+                        detail["message"] = json!(o.message);
+                        detail["source_profile"] = json!(o.origin.profile_id);
+                        detail["expires_at"] = json!(o.approval_deadline);
+                        return Ok(detail);
+                    }
+                    Admin::Reject { .. } if o.status == PendingApproval => o.stop(db, false)?,
                     Admin::Stop { .. } => o.stop(db, false)?,
                     Admin::Reconcile { .. } if o.status.active() => {
                         bridge::reconcile(db, &s, &host, &mut o)?

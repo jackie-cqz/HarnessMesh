@@ -1,5 +1,5 @@
 'use strict';
-// Set the palette before rendering. Only the appearance preference is persisted.
+// Set the palette before rendering. Appearance is a browser preference.
 (() => {
   const key = 'hmesh.panel.appearance.v1';
   let theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';

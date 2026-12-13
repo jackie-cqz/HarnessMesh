@@ -71,8 +71,35 @@ fn native_argument(path: &Path) -> Result<String> {
     }
     Ok(value.to_owned())
 }
+pub(super) fn configure(dir: &Path, mode: Option<&str>, on_demand: Option<bool>) -> Result<Value> {
+    let path = dir.join("setup.json");
+    let mut record: Value = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.into()),
+    };
+    let fields = record.as_object_mut().context("invalid setup record")?;
+    if let Some(mode) = mode {
+        fields.insert("mode".into(), json!(mode));
+    }
+    if let Some(enabled) = on_demand {
+        fields.insert("start_daemon_on_demand".into(), json!(enabled));
+    } else if mode.is_some() {
+        fields
+            .entry("start_daemon_on_demand")
+            .or_insert(json!(true));
+    }
+    if mode.is_some() || on_demand.is_some() {
+        atomic_write(&path, &serde_json::to_vec_pretty(&record)?)?;
+    }
+    Ok(json!(record["start_daemon_on_demand"] == true))
+}
 pub fn execute(node: &Path, command: &StartupCommand) -> Result<Value> {
     let instance = Instance::load(node)?;
+    if let StartupCommand::OnDemand { action } = command {
+        let enabled = configure(&instance.dir, None, Some(action == "enable"))?;
+        return Ok(json!({"on_demand":enabled}));
+    }
     let executable = std::env::current_exe()?;
     let executable_argument = native_argument(&executable)?;
     let node_argument = native_argument(&instance.dir)?;
@@ -122,7 +149,7 @@ pub fn execute(node: &Path, command: &StartupCommand) -> Result<Value> {
                     .is_ok_and(|digest| digest == *expected)
             });
         return Ok(
-            json!({"installed":installed,"record_exists":existing.is_some(),"registration":existing.map(|r|json!({"name":r["name"],"node_id":r["node_id"],"path":r["path"],"binary":r["binary"],"sha256":r["sha256"],"starts":r["starts"]})),"daemon_checked":false,"registered_binary_matches_selection":build_matches_selection}),
+            json!({"on_demand":configure(&instance.dir,None,None)?,"installed":installed,"record_exists":existing.is_some(),"registration":existing.map(|r|json!({"name":r["name"],"node_id":r["node_id"],"path":r["path"],"binary":r["binary"],"sha256":r["sha256"],"starts":r["starts"]})),"daemon_checked":false,"registered_binary_matches_selection":build_matches_selection}),
         );
     }
     if matches!(command, StartupCommand::Uninstall) {

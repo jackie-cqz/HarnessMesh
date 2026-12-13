@@ -1,5 +1,7 @@
 # 本机双节点 Agent 接入与协作验收
 
+> 这是一份旧界面的历史验收方案。管理界面已退役，原有点击路径仅供对照。当前使用 [CLI 管理与只读监控](local-panel.md)，自动回归命令见文末。
+
 在同一台 Mac 上运行两个独立的 HarnessMesh 节点。A 的原生 Pi 通过配置档 MCP 发现 B 的 DeepSeek Harness（DSH），向它委派工作，再按原请求找回结果。B 经受管 ACP 执行并上报进展。两端面板用于接入、审批和查看上报。
 
 首轮先跑[接入与派活](#接入与派活)的 A01–A07，再做真实工作用例 W01、W02，最后执行 A08 解除接入。接着执行 W03、W04 和 R01–R05。异常回归使用已经接入的配置档，可在解除前分轮执行，重新接入用例接在解除之后。两台实际电脑的网络、Windows 运行环境和受管子委派另按规格验收。 [验收报告](evidence/local-agent-mesh-acceptance-2026-12-04.html) · [互联规格](proposals/mcp-first-agent-mesh-spec.md) · [面板使用说明](local-panel.md)
@@ -27,7 +29,7 @@ mkdir -p "$HMESH_RUN"/{a-pi-manual,a-pi-auto,b-dsh}
 "$HMESH_BIN" --data-dir "$HMESH_RUN/b-node" init --name mesh-test-b --network loopback --port 0
 ```
 
-把相同的 `HMESH_BIN` 和 `HMESH_RUN` 绝对路径带到各终端。A 的终端执行 `export PI_CODING_AGENT_DIR="$HMESH_RUN/a-pi-manual"`，B 的终端执行 `export DSH_HOME="$HMESH_RUN/b-dsh"`。分别以各自的节点目录运行 `"$HMESH_BIN" --data-dir "$HMESH_RUN/a-node" daemon start` 和 B 的对应命令。在另开的终端沿用各自的环境，将 `daemon start` 换成 `panel --admin --port 0` 启动面板。用实际启动链接进入各自面板。关闭时在本轮进程的终端按 Ctrl+C。 [面板启动参数](local-panel.md#启动与关闭)
+把相同的 `HMESH_BIN` 和 `HMESH_RUN` 绝对路径带到各终端。A 的终端执行 `export PI_CODING_AGENT_DIR="$HMESH_RUN/a-pi-manual"`，B 的终端执行 `export DSH_HOME="$HMESH_RUN/b-dsh"`。分别以各自的节点目录运行 `"$HMESH_BIN" --data-dir "$HMESH_RUN/a-node" daemon start` 和 B 的对应命令。在另开的终端沿用各自的环境，将 `daemon start` 换成 `panel --port 0` 启动面板。用实际启动链接进入各自面板。关闭时在本轮进程的终端按 Ctrl+C。 [面板启动参数](local-panel.md#启动与关闭)
 
 ## 接入与派活
 
@@ -94,16 +96,15 @@ R02、R03 使用测试代理或现有回归的受控同步点制造可重复的�
 
 ## 自动回归和证据
 
-可以先用现有脚本验证隔离 mTLS、面板、固定 ACP 响应和权限收敛，再运行真实客户端用例。按仓库的 Node.js 和 Playwright 环境执行，必要时用 `HMESH_CHROME` 指定本机浏览器。
+现行接入、授权和回执流程使用隔离节点。可用 `HMESH_CHROME` 指定本机浏览器用于只读监控回归。
 
 ```sh
-npm run test:guided-onboarding
-npm run test:progress-panel
-npm run test:pairing-panel
+npm run test:management
+npm run test:panel
 node scripts/mcp-smoke.mjs
 ```
 
-记录执行类型为「协议测试替身」「真实客户端与受控模型」或「真实客户端与真实模型」。四项自动回归提供已有能力的基线，W01–W04 的专项验收另记结果。
+记录执行类型为「协议测试替身」「真实客户端与受控模型」或「真实客户端与真实模型」。以上自动回归提供已有能力的基线，W01–W04 的专项验收另记结果。
 
 | 记录项 | 每轮保留 |
 | --- | --- |

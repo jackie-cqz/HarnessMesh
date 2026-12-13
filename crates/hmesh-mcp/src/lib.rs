@@ -8,7 +8,7 @@
 //!
 //! Started without `--session` (added by hand to any MCP client), the tools
 //! act for this node's owner: sessions they open count as the owner's own, so
-//! their permission requests wait for an answer in the HarnessMesh panel.
+//! their permission requests appear in the local owner’s `hmesh inbox`.
 mod agent_network;
 mod tasks;
 
@@ -494,7 +494,7 @@ pub fn tools() -> Value {
         ),
         (
             "mesh_report",
-            "Tell your owner where your work stands; they see it on the 进展 (progress) page of the HarnessMesh panel, next to every other agent on their computers. Call it when you finish a piece of work, when you are blocked, or when you need the person. One plain sentence; no secrets.",
+            "Tell your owner where your work stands; they see it on the read-only HarnessMesh monitor, next to every other agent on their computers. Call it when you finish a piece of work, when you are blocked, or when you need the person. One plain sentence; no secrets.",
             json!({
                 "state":{"type":"string","enum":["working","waiting","blocked","done"],"description":"working: still at it; waiting: you need the person (an answer, a decision); blocked: you cannot go on (an error, missing access); done: finished what was asked."},
                 "summary":{"type":"string","minLength":1,"maxLength":MAX_REPORT_TEXT_BYTES,"description":"One sentence: what is done, what is next, or what is in the way. The first 400 characters are kept."},
@@ -1260,7 +1260,7 @@ impl OwnerBackend {
                     "thread_id":thread.thread_id,
                     "state":thread.state,
                     "summary":thread.summary,
-                    "next":"Shown on the HarnessMesh panel's 进展 page. Report again when the state changes.",
+                    "next":"Shown on the read-only HarnessMesh monitor. Report again when the state changes.",
                 }))
             }
         }
@@ -1439,14 +1439,14 @@ fn session_path(session: Uuid, node: Option<Uuid>) -> String {
 fn next_step(record: &SessionRecord) -> &'static str {
     match record.status {
         SessionStatus::PendingApproval => {
-            "The agent's computer asks its owner to approve sessions from this computer. The first message runs after approval there; call mesh_wait to follow it."
+            "The agent's computer asks its owner to approve sessions from this computer. The owner can review it with hmesh inbox there. Call mesh_wait to follow it."
         }
         SessionStatus::WaitingPermission => match record.approver {
             hmesh_core::sessions::Approver::Origin => {
-                "The agent is waiting for a permission answer from the person who opened this session, in the HarnessMesh panel. Call mesh_wait again."
+                "The person who opened this session can review the permission request with hmesh inbox on the originating computer. Call mesh_wait again."
             }
             _ => {
-                "The agent is waiting for its computer's owner to answer a permission request. Call mesh_wait again."
+                "The agent is waiting for its computer's owner to review a permission request with hmesh inbox. Call mesh_wait again."
             }
         },
         SessionStatus::Running => "Still working. Call mesh_wait with this session_id.",

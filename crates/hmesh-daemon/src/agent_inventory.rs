@@ -448,6 +448,7 @@ async fn preview_detach(
         .map(|error| &error.message);
     Ok(Json(json!({
         "paths": paths.map_or(&[][..], Vec::as_slice),
+        "standalone":standalone,
         "mcp_problem": problem,
         "confirm": confirm,
         "cleanup": profile.detach_cleanup,

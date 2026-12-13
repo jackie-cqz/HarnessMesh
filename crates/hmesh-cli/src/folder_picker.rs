@@ -1,8 +1,4 @@
-//! This computer's own folder dialog, shown for the panel. The panel listens
-//! only on loopback, so the browser asking for it is on this computer too.
-//! The daemon never shows one: it may run in the background and also serves
-//! paired computers.
-
+//! Native folder selection for the local project add command.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -39,11 +35,6 @@ pub enum PickError {
     Unavailable,
     TimedOut,
     Failed(String),
-}
-
-/// What this computer offers, if anything.
-pub fn picker(start: Option<&Path>) -> Option<Picker> {
-    picker_for(start, false)
 }
 
 fn picker_for(start: Option<&Path>, multiple: bool) -> Option<Picker> {
@@ -272,9 +263,7 @@ fn chosen_folders(
     text.split('\0').map(absolute_folder).collect()
 }
 
-/// The open dialog. However `pick` ends (answered, timed out, or dropped
-/// because the browser stopped waiting), the dialog is killed and waited
-/// for, so it neither keeps running nor lingers as a zombie of the panel.
+/// Kill and reap the native dialog if its future is dropped or times out.
 struct Dialog(Option<tokio::process::Child>);
 impl Drop for Dialog {
     fn drop(&mut self) {
