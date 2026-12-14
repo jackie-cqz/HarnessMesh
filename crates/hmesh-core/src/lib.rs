@@ -17,6 +17,7 @@ pub mod progress;
 pub mod projects;
 pub mod recent_requests;
 mod relay;
+pub mod request_events;
 pub use relay::{
     MAX_RELAYS, RELAY_SCHEME, RELAY_TOKEN_BYTES, RelayAddress, RelayHost, is_relay_address,
     parse_relay_pair_code, relay_pair_code, shown_address,

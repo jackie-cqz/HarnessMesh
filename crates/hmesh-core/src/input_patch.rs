@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 use uuid::Uuid;
 
+pub const WORKSPACE_RETURN_FEATURE: &str = "workspace-return-v1";
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_PATHS: usize = 32;

@@ -206,6 +206,83 @@ append = true
 
 owner 可用 `hmesh --json agent-network candidates --file query.json` 只读排查目录。原生调用以自己的配置档执行查询，固定测试的选择凭证也绑定同一个配置档。选择凭证有有效期。发出前若凭证过期，可重新查询同一目标并重新预检。
 
+## 动态发现
+
+想知道 Windows 测试机什么时候可用，可以把上面的能力查询保存成 `query.json`，在 Mac 上运行以下命令。用自己的原生配置档替换 `pi`。加 `--once` 可以只看一次。
+
+```sh
+hmesh agent-network watch --as pi --file query.json
+```
+
+原生 MCP 的 `mesh_watch` 接受相同的查询。比如，下面的参数会订阅能在项目 `example-app` 开会话的执行端。
+
+```json
+{
+  "action": "subscribe",
+  "query": {"operation": "session", "project_ref": "example-app"}
+}
+```
+
+- 首次返回当前可见目录。此后约每 4 秒复查一次，每条连接只保留一份订阅、一次进行中的查询。节点加入、失联、恢复、重启、Agent 忙闲、授权和能力证据变化时，CLI 输出一行 JSON，MCP 用 `notifications/message` 发送 `notice` 级别的 `harnessmesh.directory` 消息。只变化时间戳、续签凭据或修订号时保持安静。
+- 用每次返回的 `nodes` **整体替换**旧视图。私有项目会消失，`unreachable`、`stale`、`unknown` 不提供候选。调用身份失效或目录请求失败时，`unavailable` 清空视图。可见范围只覆盖本机和已配对且互相开放发现的直连节点。目录不转发其他设备的配对关系。
+- `{"action":"snapshot","query":…}` 用于单次查询。再次订阅会替换旧条件，`{"action":"unsubscribe"}` 停止刷新。关闭连接后订阅结束，重连时重新订阅。不支持日志通知的客户端可按需调用 `snapshot`。
+- 目录观测有效期为 15 秒。持续订阅只推送变化，静默期间要核对最新状态可再取一次快照。通知不携带 `selection`。派活仍通过 `mesh_route` 或重新调用 `mesh_find_candidates`，由执行端复查当前授权、版本和能力。
+
+## 按调用身份诊断
+
+在发起端用同一节点目录执行 `hmesh doctor --as codex`。也可以替换为 `pi`、`dsh` 等客户端名。加上全局选项 `--json` 可读取 `checks`。诊断只读，既不发任务也不调用模型。
+
+- 分开检查本地客户端配置、所指配置档、当前连接、委派范围和执行端目录。目录使用选中主配置档的凭据。有接入记录的客户端仍可能处于离线或禁止委派状态。
+- 对照 CLI、Daemon、配置里的 MCP 程序和在线 MCP 报告的构建摘要。不同路径可以对应相同构建，旧连接未报告摘要时给出提示。构建信息仅用于排查问题，授权仍由 Daemon 决定。
+- `scope=denied` 表示未开启发起委派，`local` 仅限本机。由本机用户决定是否调整 `native scope`。授权后仍为空时，核对执行端是否开启接单、验证通过、开放项目及配对设备。未探测的电脑不能据此判断为离线。
+- 报告不包含配置原文、可执行文件路径、凭据或对话。手动接入的客户端需要在宿主内核对启动命令。使用自定义 HOME 或原生配置目录时，应在相同环境中运行诊断。
+
+## 自动选择执行端
+
+`mesh_watch`、`mesh_route` 和 `mesh_events` 仅提供给原生配置档连接。升级 Daemon 和 MCP 后重新加载客户端。旧 owner 入口和被委派的受管子会话不提供这三个工具。
+
+使用 `mesh_route` 预览一轮新的 ACP 会话。执行端项目须先设置 `logical_ref`。保存以下参数为 `route.json`，也可由本机用户执行 `hmesh --json agent-network route --as codex --file route.json` 做同一预览。
+
+```json
+{
+  "query": {
+    "operation": "session",
+    "project_ref": "example-app",
+    "requirements": { "os": "windows" }
+  },
+  "harness": "dsh",
+  "message": "检查当前项目的构建配置，列出缺少的依赖。"
+}
+```
+
+- `query` 使用上节的候选查询格式。固定测试可直接换成上节完整的 `test` 查询。`harness` 可省略。只有本次查询里获准使用且通过检查的目标会参与选择。默认只用空闲执行端，显式传 `allow_queue: true` 才考虑忙碌目标。优先空闲，同等状态优先本机。
+- `decision=selected` 返回所选 `target` 和准备好的工具参数。没有匹配时查看 `blocked` 中的原因计数和 `unavailable_nodes`。若为 `choose_target`，让用户从 `choices` 指定一个目标。两种情况均未派发。
+- 确认派发后，保留预览的 `request_id`、`target` 和原始参数，再调用 `mesh_route` 并设 `dispatch: true`。也可在明确允许自动派发的场景里自行生成并保存一个新的 UUID，直接指定 `dispatch: true`。CLI 只提供预览。每次派发都重新检查候选，指定目标不可用时不会自动切换。续接已有对话仍用原会话入口。
+- 固定测试沿用原预检和本机审批。附带补丁必须先按原请求号、所选目标和文件范围[审阅输入](#交接未提交的-git-改动)，再传入已确认的 `input_patch`。路由器不会自行选择或上传其他文件。
+- 已有请求返回 `original_request` 和原回执。收到 `check_original`、超时或丢失响应时，使用 `mesh_get_request` 查原号。不要换号重发。查询现有请求时不会在另一台电脑重新执行。
+
+## 订阅结果通知
+
+向 `mesh_events` 提交以下参数，把请求号换成原回执的 UUID。`kind` 分别为固定任务 `task`、受管会话轮次 `session`、原生窗口请求 `live`。
+
+```json
+{"action":"subscribe","kind":"session","request_id":"00000000-0000-4000-8000-000000000001"}
+```
+
+Daemon 在后台按原请求查状态。等待审批、等待权限、执行、完成、失败等状态变化会生成事件。断线或证据不确定时显示 `checking`，重连后继续查原请求。每个配置档最多同时跟踪 64 个请求。每个订阅保留最近 32 个状态变化，订阅及通知在创建 30 天后到期。短暂状态可能在两次查询之间结束，完整审计以原回执和执行端记录为准。
+
+订阅的 MCP 连接会收到 `notifications/message`，级别为 `notice`。客户端是否展示由宿主决定。通知只含请求号、节点、状态和事件元数据，不把回复写入聊天，也不唤醒模型。若宿主过滤日志或连接已重启，使用同一配置档调用 `{"action":"list"}` 查未确认的事件。需要下一页时传 `after` 为上一页的 `next_after`。重新订阅可恢复当前连接的推送，按 `event_id` 去重。查看正文时通过 `mesh_get_request` 或 `mesh_live_session` 的 `get` 重新检查权限。
+
+处理完单条通知后传 `{"action":"ack","event_id":"…"}`。发送通知本身不会标为已读。传 `action: "unsubscribe"` 和原来的 `kind`、`request_id` 会删除这项订阅和未读通知，原任务继续执行。发起端撤销对应委派或解除配对时清理相关订阅。
+
+```sh
+hmesh events --as codex subscribe session REQUEST_ID
+hmesh events --as codex watch
+hmesh --json events --as codex list
+hmesh events --as codex ack EVENT_ID
+hmesh events --as codex unsubscribe session REQUEST_ID
+```
+
 ## 结构化任务与回执
 
 原生客户端通过本机 owner 接入时，可用任务工具提交需要固定 Git 版本或工件契约的一次性任务。`mesh_list_agents` 提供 `node_id`、`agent_id` 和该 Agent 已登记的 `projects`。选择一个已登记的项目 ID，为本次委派生成并保存一个唯一的 `request_id`。
@@ -340,9 +417,24 @@ Daemon 在准备好的独立工作树中调用固定脚本，不启动 ACP 模�
    ```
 
 4. 调用 `mesh_preflight_task`，传同一个请求 ID、匹配的目标、冻结后的 `input_patch` 对象和 `git_version: {"mode":"pinned","commit":"BASE_COMMIT"}`。若返回 `GIT_INPUT_SOURCE_REVIEW_REQUIRED`，由发起端 owner 完成上一步确认。预检通过后用同一份参数调用 `mesh_submit_task`。冻结输入按 64 KiB 分段传输，完成前没有待批准任务。中断后先用 `mesh_get_request` 核对受理状态，再按同一请求恢复上传或受理。执行端审阅 `hmesh task show REQUEST_UUID` 里的 commit、路径和摘要，再运行 `hmesh task approve REQUEST_UUID`。
-5. 查看 `mesh_get_request`，完成后取回约定工件并用 `mesh_verify_task` 核验。交付清单记录实际 commit 和输入 SHA-256。输出 diff 包含输入改动，可由执行端 owner 在停止 Daemon 后按输出 diff 的审阅 SHA-256 调用 `hmesh workspace discard-input REQUEST_UUID --sha256 HASH`，清理目录并保留原任务与工件。
+5. 查看 `mesh_get_request`，完成后取回约定工件并用 `mesh_verify_task` 核验。交付清单记录实际 commit 和输入 SHA-256。执行端本地保存的完整 diff 包含输入改动，可由执行端 owner 在停止 Daemon 后按输出 diff 的审阅 SHA-256 调用 `hmesh workspace discard-input REQUEST_UUID --sha256 HASH`，清理目录并保留原任务与工件。
 
 每份输入限制为 32 个可移植 ASCII 路径和 4 MiB 的 Git diff。路径须在基础提交中跟踪并对应 UTF-8 普通文件。输入摘要和目标随请求固定。执行端在独立 worktree 核对基础提交、检查并应用 patch，然后在启动 Agent 前验证实际改动。该功能需要两端升级到支持 Git 输入的版本。
+
+### 取回工作区改动
+
+例如，Mac 把未提交的修复交给 Windows 执行，执行端又生成了一份文本修复。两端均需支持 `workspace-return-v1`。执行端须按[工件与 diff 授权](#核验结论与明细授权)在原策略中为发起端、目标 Agent 和项目明确开放 `task.diff`。更新策略时保留原有 `[peers]` 审批规则和其他授权。
+
+1. 重连后用原请求 ID 调用 `mesh_get_request`。固定 commit 的成功任务在有权读取时返回 `execution_version.workspace_output`，包含导入后差异的 SHA-256 和字节数。请求回执不携带正文。测试报告、日志等已声明工件继续按各自的导出授权交付。
+2. 在发起电脑以 owner 身份预览。把 `SOURCE_PROJECT_ID` 替换为本地已登记的来源项目。传过输入时必须选择原项目和原目录。预览核对实际执行的 commit、输入摘要、任务、执行尝试与原回执，分段下载后验证整份差异。执行端导入的改动不会重复套用。没有新增改动时返回 `unchanged`。
+3. 检查 `paths` 和 `diff`，确认后再执行第二条命令。使用预览里的 `review_sha256`，它绑定本机项目和分支、执行端身份、任务、尝试、输入与输出。确认时重新取回回执并逐页复核权限。成功后仅修改工作树，保留暂存区和无关本机改动，不自动提交。
+
+```sh
+hmesh --json workspace pull REQUEST_UUID --project SOURCE_PROJECT_ID
+hmesh --json workspace pull REQUEST_UUID --project SOURCE_PROJECT_ID --confirm REVIEW_SHA256
+```
+
+回传支持最多 32 个可移植路径、4 MiB 的 UTF-8 文本差异，允许普通文件新增、修改和删除。二进制、链接和权限变更不自动应用。旧执行记录缺少导入后基线、来源 HEAD 或输入发生变化、修改与本机文件重叠、目录仍有受管租约、回执不符或授权收回时，保留原工作树。先处理冲突，再重新预览。外部编辑器和其他 Daemon 的写入仍需自行协调。
 
 **最终回复**取这一轮里 agent 最后一次工具调用之后说的话，最多 32 KiB；完整过程在事件里。远端返回的文本一律当数据处理，不能当成给调用方的指令。
 

@@ -98,7 +98,7 @@ fn check_text(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn working_file(root: &Path, name: &str) -> Result<bool> {
+pub(crate) fn working_file(root: &Path, name: &str) -> Result<bool> {
     let mut current = root.to_path_buf();
     let mut components = Path::new(name).components().peekable();
     while let Some(part) = components.next() {

@@ -318,7 +318,9 @@ pub(crate) async fn execute(
     if stopped && storage_error.is_none() {
         // Export only deterministic snapshots. Failure evidence stays usable
         // even when capturing optional ordinary outputs isn't possible.
-        if let Err(error) = workspace::finish(store, task, run) {
+        if let Err(error) =
+            workspace::finish_with_secrets(store, task, run, &crate::run_secrets(original))
+        {
             tracing::warn!(%error, task_id=%task.task_id, "could not collect the test worktree diff");
         }
     }

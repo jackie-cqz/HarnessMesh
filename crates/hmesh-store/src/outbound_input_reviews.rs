@@ -101,7 +101,7 @@ fn verify_review(
     peer: Uuid,
     envelope: &Envelope<TaskSubmit>,
     binding: &PatchBinding,
-) -> Result<()> {
+) -> Result<OutboundInputScope> {
     let (review, scope) = load(c, envelope.request_id)?.ok_or_else(not_confirmed)?;
     if review.confirmed_at.is_none() {
         return Err(not_confirmed());
@@ -109,7 +109,8 @@ fn verify_review(
     if !matches_request(&scope, peer, envelope, binding) {
         return Err(changed());
     }
-    check_target(c, &scope)
+    check_target(c, &scope)?;
+    Ok(scope)
 }
 
 pub(super) fn require_in(
@@ -225,6 +226,18 @@ impl Store {
             review.confirmed_at = Some(at);
             Ok(review)
         })
+    }
+
+    /// Return the original source binding even after temporary upload chunks expire.
+    pub fn reviewed_source(
+        &self,
+        peer: Uuid,
+        envelope: &Envelope<TaskSubmit>,
+    ) -> Result<Option<OutboundInputScope>> {
+        let Some(binding) = PatchBinding::for_task(&envelope.payload) else {
+            return Ok(None);
+        };
+        self.read(|c| verify_review(c, peer, envelope, &binding).map(Some))
     }
 
     pub fn approved_outbound_input(

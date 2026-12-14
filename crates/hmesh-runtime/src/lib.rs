@@ -15,6 +15,7 @@ pub mod task_approval;
 pub mod test_recipe;
 pub mod verification;
 pub mod workspace;
+pub mod workspace_return;
 use hmesh_adapters::{JsonlDecoder, ObservedEvent, native_record_limit};
 use hmesh_core::*;
 use hmesh_store::Store;

@@ -18,6 +18,7 @@ pub(super) fn routes() -> Router<AppState> {
             post(set_usage_scope),
         )
         .route("/local/native/connect", post(connect))
+        .route("/local/native/self", get(self_scope))
         .route(
             "/local/native/receivers/{id}",
             get(receiver_settings).post(set_receiver),
@@ -234,16 +235,26 @@ pub(super) fn check_execution(
     Ok(())
 }
 
+async fn self_scope(
+    State(s): State<AppState>,
+    Extension(c): Extension<ConnectionIdentity>,
+    h: HeaderMap,
+) -> ApiResult<Value> {
+    let profile = caller(&s, &h, &c)?.ok_or_else(unauthorized)?;
+    let p = s.store.native_profile(profile)?;
+    Ok(Json(json!({"scope":p.scope,"harness":p.harness})))
+}
+
 async fn profiles(
     State(s): State<AppState>,
     Extension(c): Extension<ConnectionIdentity>,
     h: HeaderMap,
 ) -> ApiResult<Vec<Value>> {
     s.owner(&h, &c)?;
-    let online: std::collections::HashSet<_> = {
+    let online = {
         let mut connections = s.native_connections.lock().unwrap();
         expire_connections(&mut connections);
-        connections.keys().map(|(id, _)| *id).collect()
+        connections.clone()
     };
     let mut profiles = Vec::new();
     for profile in s.store.native_profiles()? {
@@ -263,13 +274,30 @@ async fn profiles(
             .is_none()
         {
             "not_configured"
-        } else if online.contains(&profile.profile_id) {
+        } else if online.keys().any(|(id, _)| *id == profile.profile_id) {
             "online"
         } else if profile.registered_at.is_some() {
             "disconnected"
         } else {
             "awaiting_connection"
         });
+        let digests = online
+            .iter()
+            .filter(|((id, _), _)| *id == profile.profile_id)
+            .map(|(_, (_, hash))| hash.as_deref())
+            .collect::<Vec<_>>();
+        if !digests.is_empty() {
+            let build = maintenance::running_build().map_err(internal)?;
+            value["mcp_build"] = json!(
+                if digests.iter().flatten().any(|sha| **sha != build.sha256) {
+                    "different"
+                } else if digests.contains(&None) {
+                    "unknown"
+                } else {
+                    "match"
+                }
+            );
+        }
         profiles.push(value);
     }
     Ok(Json(profiles))
@@ -482,14 +510,15 @@ async fn set_profile(
     Ok(Json(profile))
 }
 
-pub(super) type NativeConnections = HashMap<(Uuid, Uuid), std::time::Instant>;
+pub(super) type NativeConnections = HashMap<(Uuid, Uuid), (std::time::Instant, Option<String>)>;
 
 fn expire_connections(connections: &mut NativeConnections) {
-    connections.retain(|_, last_seen| last_seen.elapsed().as_secs() < 45);
+    connections.retain(|_, (last_seen, _)| last_seen.elapsed().as_secs() < 45);
 }
 
 #[derive(Deserialize)]
 struct ConnectionUpdate {
+    build_sha256: Option<String>,
     connection_id: Option<Uuid>,
     #[serde(default)]
     disconnected: bool,
@@ -528,7 +557,10 @@ async fn connect(
         s.agent_network.changed.notify_one();
         value
     };
-    connections.insert(key, std::time::Instant::now());
+    let hash = update
+        .build_sha256
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
+    connections.insert(key, (std::time::Instant::now(), hash));
     let mut reply = json!(value);
     reply["connection_leases"] = json!(true);
     Ok(Json(reply))

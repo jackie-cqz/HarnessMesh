@@ -71,6 +71,8 @@ In Codex, ask for the following.
 
 Check the request ID and `HMESH_OK`. For pending approvals, use `hmesh inbox` on the receiver and inspect the request before approval. Previews and ACP handshakes make no model calls. [CLI management](docs/local-panel.md)
 
+If Codex connects but cannot delegate, run [`hmesh doctor --as codex`](docs/mcp.md#按调用身份诊断) to check the client binding, running builds and delegation scope.
+
 ## Connect two computers
 
 Use a separate `--data-dir` for a network node if you tried the loopback example. Use that directory for all subsequent commands, or keep the existing directory of a network node. For delegation in both directions choose `--full` on both.
@@ -94,6 +96,10 @@ Pairing establishes device identity. The receiver separately controls who can se
 Register the project and a [fixed test recipe](docs/mcp.md#固定测试配方) on Windows. Authorize the required inputs and artifact paths. On the Mac, [find a candidate](docs/mcp.md#按项目和能力发现-agent) by project, OS, SDK, and Git commit.
 
 Review the selected files and patch digest before submission. The receiver applies the approved input in an isolated worktree and runs its local recipe. Use `mesh_verify_task` to check the outcome and `mesh_get_artifacts` to retrieve the authorized report. [Patch handoff](docs/mcp.md#交接未提交的-git-改动) · [Three-node test evidence](docs/evidence/agent-network-mac-2026-12-12/README.md)
+
+Native profiles can use [`mesh_route`](docs/mcp.md#自动选择执行端) to select a qualified executor. It previews by default and asks you to choose between equally suitable targets. After dispatch, subscribe to status changes with [`mesh_events`](docs/mcp.md#订阅结果通知). Use `hmesh events --as codex list` to catch up on unread notifications after reconnecting.
+
+Follow availability and capability changes with [`mesh_watch`](docs/mcp.md#动态发现) or `hmesh agent-network watch --as pi --file query.json`. After a pinned task succeeds, [`hmesh workspace pull`](docs/mcp.md#取回工作区改动) previews the executor’s changes against the approved input. Applying them requires the local owner's confirmation and a current `task.diff` grant.
 
 ## Use an open session
 

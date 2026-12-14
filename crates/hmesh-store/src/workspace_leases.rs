@@ -277,21 +277,59 @@ pub(super) fn finish_in(c: &Connection, task: &TaskRecord) -> Result<()> {
 impl Store {
     pub fn require_unoccupied_workspace(&self, path: &Path) -> Result<()> {
         let key = root_key(path)?;
-        self.read(|c| {
-            let occupied: bool = c
+        self.read(|c| Self::require_free_in(c, &key))
+    }
+
+    fn require_free_in(c: &Connection, key: &str) -> Result<()> {
+        let occupied: bool = c
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM workspace_leases WHERE root=?1 UNION ALL SELECT 1 FROM session_workspace_leases WHERE root=?1)",
-                    [&key],
+                    [key],
                     |row| row.get(0),
                 )
                 .map_err(internal)?;
-            if occupied {
-                return Err(MeshError::new(
-                    ErrorCode::TaskConflict,
-                    "this repository still has a held workspace",
-                ));
+        if occupied {
+            return Err(MeshError::new(
+                ErrorCode::TaskConflict,
+                "this repository still has a held workspace",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Serialize the final owner write with local task/session claims and revocation.
+    /// Network transfer and human review must finish before this short fence.
+    pub fn apply_workspace_return(
+        &self,
+        project: &hmesh_core::projects::Project,
+        target: &NodeCard,
+        envelope: &Envelope<TaskSubmit>,
+        review: &str,
+        apply: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let key = root_key(&project.path)?;
+        let peer = target.node_id;
+        self.transaction(|tx| {
+            Self::require_free_in(tx,&key)?;
+            let active:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE project_id=?1 AND path=?2 AND hidden=0)
+                AND (?3=?4 OR EXISTS(SELECT 1 FROM trusted_peers WHERE peer_node_id=?3 AND public_key_fingerprint=?5 AND status='trusted'))",
+                params![project.project_id,project.path.to_str(),peer.to_string(),envelope.sender_node_id.to_string(),target.fingerprint],
+                |row|row.get(0)).map_err(internal)?;
+            if !active {
+                return Err(MeshError::new(ErrorCode::PermissionDenied,"workspace source or peer changed"));
             }
-            Ok(())
+            if let Some(origin)=envelope.origin_authorization
+                && native_delegation::origin_in(tx,origin.profile_id,peer!=envelope.sender_node_id)? != origin {
+                return Err(MeshError::new(ErrorCode::PermissionDenied,"original delegation changed"));
+            }
+            let target=format!("{}:{review}",envelope.request_id);
+            let replay:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM audit_records WHERE action='workspace.pull.apply' AND target=?1)",[&target],|row|row.get(0)).map_err(internal)?;
+            if replay {
+                return Err(MeshError::new(ErrorCode::TaskConflict,"workspace output already applied"));
+            }
+            audit_in(tx,None,"workspace.pull.apply",&target,"owner-confirmed",envelope.request_id)?;
+            apply()
         })
     }
     pub fn workspace_leases(&self) -> Result<Vec<WorkspaceLease>> {
