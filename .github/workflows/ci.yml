@@ -25,9 +25,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests without model credentials
-        # These tests start multiple OS processes per case. Bound concurrent
-        # cases on hosted Windows runners to avoid unrelated startup timeouts.
-        run: cargo test --locked --workspace ${{ runner.os == 'Windows' && '-- --test-threads=4' || '' }}
+        # Pairing and session tests spawn several daemons and adapters per
+        # case. Limit concurrent cases on Windows without changing RPC deadlines.
+        run: cargo test --locked --workspace ${{ runner.os == 'Windows' && '-- --test-threads=2' || '' }}
       - name: Build model-free acceptance binaries
         run: cargo build --locked -p hmesh-cli -p hmesh-fixture
       - name: Native session delivery and recovery without models
