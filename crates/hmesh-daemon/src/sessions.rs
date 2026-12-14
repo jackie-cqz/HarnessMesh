@@ -33,7 +33,7 @@ pub(crate) mod mcp_access;
 mod projects;
 pub(crate) use projects::visible_shared_projects;
 pub(crate) mod sharing;
-mod turns;
+pub(super) mod turns;
 mod workspace;
 use workspace::TurnWorkspace;
 

@@ -224,7 +224,7 @@ fn authorized_origin_profile(c: &Connection, id: Uuid, cross: bool) -> Result<Na
     Ok(profile)
 }
 
-fn origin_in(c: &Connection, id: Uuid, cross: bool) -> Result<OriginAuthorization> {
+pub(super) fn origin_in(c: &Connection, id: Uuid, cross: bool) -> Result<OriginAuthorization> {
     let profile = authorized_origin_profile(c, id, cross)?;
     Ok(OriginAuthorization {
         profile_id: id,

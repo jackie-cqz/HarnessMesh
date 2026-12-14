@@ -664,6 +664,7 @@ fn recent_requests_upgrade_preserves_a_legacy_turn_without_inventing_times() {
     let legacy = rusqlite::Connection::open(&path).unwrap();
     legacy
         .execute_batch(concat!(
+            include_str!("fixtures/drop_request_events.sql"),
             include_str!("fixtures/drop_live_sessions.sql"),
             include_str!("fixtures/drop_write_grants.sql")
         ))
@@ -717,6 +718,7 @@ fn upgrading_preserves_each_legacy_active_session_on_a_shared_directory() {
 
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(concat!(
+        include_str!("fixtures/drop_request_events.sql"),
         include_str!("fixtures/drop_live_sessions.sql"),
         include_str!("fixtures/drop_write_grants.sql")
     ))
@@ -784,6 +786,7 @@ fn migration_requires_review_for_preexisting_owner_approval_only() {
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(concat!(
+        include_str!("fixtures/drop_request_events.sql"),
         include_str!("fixtures/drop_live_sessions.sql"),
         include_str!("fixtures/drop_write_grants.sql")
     ))
@@ -1108,8 +1111,11 @@ fn schema_31_duplicate_native_profiles_require_owner_selection() {
     drop(Store::open(&path).unwrap());
     {
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(include_str!("fixtures/drop_live_sessions.sql"))
-            .unwrap();
+        db.execute_batch(concat!(
+            include_str!("fixtures/drop_request_events.sql"),
+            include_str!("fixtures/drop_live_sessions.sql")
+        ))
+        .unwrap();
         db.execute_batch("DROP VIEW native_device_projects; DROP TABLE device_grants; DROP TABLE native_agent_primary; PRAGMA user_version=31;")
             .unwrap();
         for (id, harness) in [
@@ -1371,5 +1377,59 @@ fn native_revocation_survives_disconnect_and_fences_approval_queue_and_running()
         executor
             .admit(target, &attempted_resurrection, false, 20)
             .is_err()
+    );
+}
+
+#[test]
+fn workspace_return_fences_running_tasks_and_rolls_back_failed_owner_reviews() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("state")).unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    let id = agent(&store, "repo", &path);
+    let project = store
+        .add_project(&projects::Project {
+            project_id: "repo".into(),
+            path,
+            name: "Fixture".into(),
+            source: projects::ProjectSource::Agent,
+            pinned: false,
+            hidden: false,
+            shared: false,
+            position: 0,
+            created_at: now(),
+            agent_ids: vec![id],
+        })
+        .unwrap();
+    let envelope = request("repo", id);
+    let target = NodeCard {
+        node_id: envelope.sender_node_id,
+        version: "1".into(),
+        display_name: "test".into(),
+        certificate_pem: String::new(),
+        fingerprint: String::new(),
+        endpoint: String::new(),
+    };
+    let apply = |review: &str| {
+        store.apply_workspace_return(&project, &target, &envelope, review, || Ok(()))
+    };
+    assert!(
+        store
+            .apply_workspace_return(&project, &target, &envelope, "one", || Err(
+                MeshError::input("failed write")
+            ))
+            .is_err()
+    );
+    apply("one").unwrap();
+    assert_eq!(apply("one").unwrap_err().code, ErrorCode::TaskConflict);
+    store.admit(target.node_id, &envelope, false, 10).unwrap();
+    store.claim_next().unwrap().unwrap();
+    assert_eq!(
+        store
+            .apply_workspace_return(&project, &target, &envelope, "two", || panic!(
+                "attempt owns this directory"
+            ))
+            .unwrap_err()
+            .code,
+        ErrorCode::TaskConflict
     );
 }

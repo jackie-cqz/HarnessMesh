@@ -10,6 +10,29 @@ mod route;
 use bridge::bridge;
 use route::{forward, permit, route};
 
+pub(super) async fn observe_event(
+    s: &AppState,
+    profile: Uuid,
+    node_id: Uuid,
+    request_id: Uuid,
+) -> Result<(String, bool)> {
+    let req = route::Route {
+        profile: None,
+        node_id,
+        op: route::Op::Get { request_id },
+    };
+    let result = route::dispatch(s, profile, req, None)
+        .await
+        .map_err(|e| e.0)?
+        .0;
+    let status: Status =
+        serde_json::from_value(result["status"].clone()).map_err(|_| conflict())?;
+    Ok((
+        result["status"].as_str().unwrap_or("checking").to_owned(),
+        status.done(),
+    ))
+}
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/local/native-sessions/monitor", get(monitor))

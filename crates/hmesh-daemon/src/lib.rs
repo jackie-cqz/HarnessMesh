@@ -10,6 +10,7 @@ mod artifact_delivery;
 mod capabilities;
 mod development;
 mod discovery;
+mod events;
 mod executor_capability;
 pub mod finding;
 mod input_patches;
@@ -756,6 +757,7 @@ pub fn router(state: AppState) -> Router {
         .route("/local/tasks", get(local_tasks))
         .route("/local/tasks/submit", post(outgoing_task))
         .route("/local/tasks/{id}", get(owner_task))
+        .route("/local/request-events", post(events::command))
         .route("/local/recent-requests", get(list_recent_requests))
         .route("/local/requests/{id}", get(read_task_request))
         .route("/local/requests/{id}/recover", post(recover_request))
@@ -993,6 +995,7 @@ pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
     ));
     let managed = tokio::spawn(services::run(state.clone(), shutdown.subscribe()));
     let workflows = tokio::spawn(development::run(state.clone(), shutdown.subscribe()));
+    let event_worker = tokio::spawn(events::run(state.clone(), shutdown.subscribe()));
     let session_manager = tokio::spawn(sessions::run(state.clone(), shutdown.subscribe()));
     let announce = tokio::spawn(pairing::announce(state.clone(), shutdown.subscribe()));
     let nearby = tokio::spawn(nearby::run(state.clone(), shutdown.subscribe()));
@@ -1059,6 +1062,8 @@ pub async fn run(dir: &FilePath) -> anyhow::Result<()> {
     let _ = runtime.await;
     let _ = managed.await;
     let _ = workflows.await;
+    event_worker.abort();
+    let _ = event_worker.await;
     let _ = session_manager.await;
     announce.abort();
     let _ = nearby.await;
@@ -1203,7 +1208,7 @@ async fn status(
         "tailscale":match (s.instance.config.node.network.as_str(), s.instance.config.outbound_only()) {("tailscale", true) => "not_checked", ("tailscale", false) => "verified_at_startup", _ => "not_required"},
         "allowed_sources":(s.instance.config.node.network == "direct" && !s.instance.config.outbound_only()).then(|| s.instance.config.allowed_sources()),
         "pairing_window":s.pairing_window(),
-        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":["panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::agent_inventory::MCP_VERIFY_FEATURE,hmesh_core::agent_inventory::MCP_DETACH_FEATURE,hmesh_core::agent_inventory::DETACH_CLEANUP_FEATURE,hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE,hmesh_core::agent_inventory::GUIDED_FEATURE,hmesh_core::agent_inventory::SINGLE_AGENT_FEATURE,hmesh_core::native_delegation::FEATURE,hmesh_core::native_delegation::DEVICE_PERMISSIONS_FEATURE,hmesh_core::native_delegation::DEVICE_GRANT_FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1","native-panel-controls-v1","native-history-handback-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
+        "running":true,"daemon_version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"tasks":s.store.task_count()?,"api_features":[hmesh_core::input_patch::WORKSPACE_RETURN_FEATURE,"panel-task-workflow-v1","reliability-v2","development-workflows-v1","task-preflight-v1","acp-sessions-v1","project-collaboration-v1","task-git-version-v1","agent-settings-v1","agent-service-test-v1","agent-own-login-v1","session-commands-v1","agent-service-relay-v1","pairing-auto-complete-v1","direct-network-v1","agent-projects-v1",capabilities::AGENT_PROJECT_ACCESS,capabilities::TASK_REPLACEMENT,recent_requests::FEATURE,"request-events-v1",hmesh_core::agent_network::FEATURE,capabilities::LIVE_SESSIONS,capabilities::SNAPSHOT_DELIVERY,hmesh_core::agent_inventory::FEATURE,hmesh_core::agent_inventory::MCP_INSTALL_FEATURE,hmesh_core::agent_inventory::MCP_VERIFY_FEATURE,hmesh_core::agent_inventory::MCP_DETACH_FEATURE,hmesh_core::agent_inventory::DETACH_CLEANUP_FEATURE,hmesh_core::agent_inventory::LEGACY_MCP_DETACH_FEATURE,hmesh_core::agent_inventory::GUIDED_FEATURE,hmesh_core::agent_inventory::SINGLE_AGENT_FEATURE,hmesh_core::native_delegation::FEATURE,hmesh_core::native_delegation::DEVICE_PERMISSIONS_FEATURE,hmesh_core::native_delegation::DEVICE_GRANT_FEATURE,"pairing-nearby-v1","peer-addresses-v1","trusted-networks-v1","peer-finding-v1","relay-v1","progress-v1","native-panel-controls-v1","native-history-handback-v1"],"schema_version":hmesh_store::SCHEMA_VERSION,"pair_code":hmesh_security::pair_code(&s.card()),"outbound_only":s.instance.config.outbound_only(),"addresses":s.addresses().addresses.iter().map(|a| shown_address(a)).collect::<Vec<_>>(),"networks":s.networks_view(),"relays":s.relays_view()}),
     ))
 }
 async fn stop(
@@ -2626,7 +2631,22 @@ async fn read_task_request(
     } else {
         None
     };
+    let workspace_output = workspace
+        .as_ref()
+        .filter(|_| {
+            record
+                .as_ref()
+                .is_some_and(|t| t.status == TaskStatus::Succeeded)
+        })
+        .filter(|value| {
+            client.is_some()
+                || record
+                    .as_ref()
+                    .is_some_and(|task| require_diff_export(&s, task, value, true).is_ok())
+        })
+        .and_then(output_manifest);
     let execution_version = json!({
+        "workspace_output":workspace_output,
         "requested": envelope.payload.git_version,
         "requested_input_sha256": envelope.payload.input_patch.as_ref().map(|patch| &patch.sha256),
         "actual_commit": workspace.as_ref().and_then(|value| value.pointer("/actual_git/commit")),
@@ -3406,6 +3426,8 @@ fn check_workspace_process_stopped(runtime_pid: Option<u32>) -> std::result::Res
 #[derive(Deserialize, Default)]
 struct WorkspaceQuery {
     #[serde(default)]
+    output_only: bool,
+    #[serde(default)]
     diff: bool,
     #[serde(default)]
     offset: usize,
@@ -3421,16 +3443,73 @@ async fn task_workspace(
 ) -> ApiResult<Value> {
     s.owner(&headers, &c)?;
     if let Some(client) = outbound_client(&s, id)? {
-        return Ok(Json(
-            client
-                .get(&format!(
-                    "/hmesh/v1/tasks/{id}/workspace?diff={}&offset={}",
-                    query.diff, query.offset
-                ))
-                .await?,
-        ));
+        let mut path = format!(
+            "/hmesh/v1/tasks/{id}/workspace?diff={}&offset={}",
+            query.diff, query.offset
+        );
+        if query.output_only {
+            if query.offset == 0 {
+                let peer = s
+                    .store
+                    .outbound_peer(id)?
+                    .ok_or_else(|| MeshError::input("missing workspace target"))?;
+                capabilities::require(
+                    &client,
+                    peer,
+                    &[hmesh_core::input_patch::WORKSPACE_RETURN_FEATURE],
+                )
+                .await?;
+            }
+            path.push_str("&output_only=true");
+        }
+        return Ok(Json(client.get(&path).await?));
     }
     Ok(Json(workspace_page(s.store.workspace(id)?, query)?))
+}
+
+fn require_diff_export(
+    s: &AppState,
+    task: &TaskRecord,
+    record: &Value,
+    output_only: bool,
+) -> Result<()> {
+    native_delegation::check_execution(
+        s,
+        hmesh_core::native_delegation::DelegationKind::Task,
+        task.task_id,
+        task.origin_node_id,
+        task.agent_id,
+        &task.project_id,
+    )?;
+    let (key, flag) = if output_only {
+        ("output_patch", "output_contains_credential")
+    } else {
+        ("patch", "patch_contains_credential")
+    };
+    if let Some(patch) = record[key].as_str() {
+        let (_, config) = s.store.agent(task.agent_id)?;
+        if record[flag] == true
+            || patch.contains(s.instance.owner_token())
+            || hmesh_runtime::run_secrets(&config)
+                .iter()
+                .any(|secret| patch.contains(secret))
+        {
+            return Err(MeshError::new(
+                ErrorCode::PermissionDenied,
+                "the diff contains a local credential reference; review it on the execution node",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn output_manifest(value: &Value) -> Option<Value> {
+    let sha = value["output_sha256"].as_str()?;
+    let size = value["output_size_bytes"].as_u64()?;
+    (sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        && size <= hmesh_core::input_patch::MAX_BYTES as u64)
+        .then(|| json!({"basis":"after_input","sha256":sha,"size_bytes":size}))
 }
 
 async fn peer_task_workspace(
@@ -3442,15 +3521,29 @@ async fn peer_task_workspace(
 ) -> ApiResult<Value> {
     let actor = s.actor(&headers, &c)?;
     let task = s.task_access(actor, id)?;
+    let can_diff = actor.owner
+        || s.current_policy()
+            .decide(actor.node_id, &task.project_id, task.agent_id, "task.diff")
+            != Decision::Denied;
+    let workspace = s.store.workspace(id)?;
     if query.execution_metadata {
-        let evidence = s
-            .store
-            .workspace(id)?
-            .filter(|value| value["attempt_id"] == json!(task.last_attempt_id));
-        return Ok(Json(evidence.map_or(Value::Null, |value| json!({
+        let Some(value) = workspace.filter(|v| v["attempt_id"] == json!(task.last_attempt_id))
+        else {
+            return Ok(Json(Value::Null));
+        };
+        let mut metadata = json!({
             "attempt_id":value["attempt_id"],"state":value["state"],"actual_git":{"commit":value["actual_git"]["commit"]},
             "input_patch_sha256":value["input_patch_sha256"],
-        }))));
+        });
+        if can_diff
+            && task.status == TaskStatus::Succeeded
+            && value["output_patch"].is_string()
+            && require_diff_export(&s, &task, &value, true).is_ok()
+        {
+            metadata["output_sha256"] = value["output_sha256"].clone();
+            metadata["output_size_bytes"] = value["output_size_bytes"].clone();
+        }
+        return Ok(Json(metadata));
     }
     // Share only requested collaboration results, with the original sender.
     if task.request.source_session_id.is_none() && task.request.git_version.is_none() {
@@ -3460,35 +3553,25 @@ async fn peer_task_workspace(
         )
         .into());
     }
-    let workspace = s.store.workspace(id)?;
-    let can_diff = actor.owner
-        || s.current_policy()
-            .decide(actor.node_id, &task.project_id, task.agent_id, "task.diff")
-            != Decision::Denied;
-    if query.diff && !can_diff {
+    if query.output_only
+        && (task.status != TaskStatus::Succeeded
+            || !workspace
+                .as_ref()
+                .is_some_and(|w| w["attempt_id"] == json!(task.last_attempt_id)))
+    {
+        return Err(MeshError::input("workspace output requires the successful attempt").into());
+    }
+    if (query.diff || query.output_only) && !can_diff {
         return Err(MeshError::new(
             ErrorCode::PermissionDenied,
             "workspace diff export requires a current task.diff grant",
         )
         .into());
     }
-    if query.diff
+    if (query.diff || query.output_only)
         && let Some(record) = &workspace
-        && let Some(patch) = record["patch"].as_str()
     {
-        let (_, config) = s.store.agent(task.agent_id)?;
-        if record["patch_contains_credential"] == true
-            || patch.contains(s.instance.owner_token())
-            || hmesh_runtime::run_secrets(&config)
-                .iter()
-                .any(|secret| patch.contains(secret))
-        {
-            return Err(MeshError::new(
-                ErrorCode::PermissionDenied,
-                "the diff contains a local credential reference; review it on the execution node",
-            )
-            .into());
-        }
+        require_diff_export(&s, &task, record, query.output_only)?;
     }
     let mut value = workspace_page(workspace, query)?;
     if let Some(fields) = value.as_object_mut() {
@@ -3497,6 +3580,8 @@ async fn peer_task_workspace(
                 && matches!(
                     name.as_str(),
                     "state"
+                        | "task_id"
+                        | "patch_basis"
                         | "attempt_id"
                         | "base_commit"
                         | "actual_git"
@@ -3519,6 +3604,25 @@ fn workspace_page(
     query: WorkspaceQuery,
 ) -> std::result::Result<Value, ApiError> {
     let mut value = value.unwrap_or(json!({"state":"shared"}));
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("input_tree");
+        fields.remove("output_contains_credential");
+        fields.remove("output_size_bytes");
+        let output = fields.remove("output_patch");
+        let digest = fields.remove("output_sha256");
+        if query.output_only {
+            let (Some(delta), Some(sha)) = (output, digest) else {
+                return Err(MeshError::input(
+                    "output-only workspace diff unavailable for this attempt",
+                )
+                .into());
+            };
+            fields.insert("patch".into(), delta);
+            fields.insert("patch_sha256".into(), sha);
+            fields.insert("patch_basis".into(), json!("after_input"));
+            fields.insert("patch_includes_input".into(), json!(false));
+        }
+    }
     if let Some(patch) = value.get("patch").and_then(Value::as_str) {
         let length = patch.len();
         if query.offset > length || !patch.is_char_boundary(query.offset) {
@@ -4056,6 +4160,38 @@ mod local_client_tests {
     /// Setup switched this node to only MCP while its daemon still listens
     /// for other computers: the owner reaches that daemon on loopback, the
     /// same port, to stop it.
+    #[test]
+    fn output_only_workspace_does_not_fall_back_or_leak_into_ordinary_pages() {
+        let query = || WorkspaceQuery {
+            output_only: true,
+            diff: true,
+            ..Default::default()
+        };
+        assert!(workspace_page(Some(json!({"patch":"old input"})), query()).is_err());
+        let delta = format!("{}多字节", "x".repeat(65535));
+        let record = json!({"patch":"combined","input_tree":"tree","output_patch":delta,
+            "output_sha256":"delta-sha","output_size_bytes":delta.len(),"output_contains_credential":false});
+        let summary = workspace_page(Some(record.clone()), WorkspaceQuery::default()).unwrap();
+        assert!(
+            summary.get("patch").is_none()
+                && !summary.to_string().contains("output_")
+                && summary.get("input_tree").is_none()
+        );
+        let first = workspace_page(Some(record.clone()), query()).unwrap();
+        assert_eq!(first["patch_next_offset"], 65535);
+        assert_eq!(first["patch_sha256"], "delta-sha");
+        let tail = workspace_page(
+            Some(record),
+            WorkspaceQuery {
+                offset: 65535,
+                ..query()
+            },
+        )
+        .unwrap();
+        assert_eq!(tail["patch"], "多字节");
+        assert!(tail["patch_next_offset"].is_null());
+    }
+
     #[test]
     fn the_owner_reaches_a_daemon_on_loopback_whatever_the_configuration_says() {
         let root = tempfile::tempdir().unwrap();

@@ -12,6 +12,8 @@
 
 ## 已有验收记录
 
+[2026-12-15 的 Mac 隔离回归报告](evidence/agent-network-mac-2026-12-15.json)包含 T01–T09、W10 和 D11，11 项通过。W10 使用 T06 的同一请求和执行尝试，校验了 90,215 字节的 UTF-8 差异。D11 在同一条 MCP 连接上验证了项目撤回、恢复可见、断线与重连。T07 另启一个旧版节点验证兼容性。全程使用测试替身，没有调用模型。
+
 [2026-12-12 的 Mac 三节点验收](evidence/agent-network-mac-2026-12-12/README.md)分两轮记录。真实 Pi 和 DSH 使用 DeepSeek V4 Flash 跑完 M1–M7。另一次单机 T01–T09 回归使用替身和故障注入。两轮都在一台 Mac 上运行，独立 Windows 主机和 Windows SDK 正向验证仍待完成。
 
 ## 单机回归
@@ -22,6 +24,13 @@
 cargo build --locked -p hmesh-cli -p hmesh-fixture --features hmesh-cli/acceptance-faults
 node scripts/architecture-acceptance/local-smoke.mjs
 ```
+
+脚本在 T01–T09 外增加两项本机回归，沿用三个隔离节点，结果写入同一份 `report.json`。
+
+| 用例 | 核对内容 |
+| --- | --- |
+| W10 工作区回传 | 在 T06 断线期间向 B 的隔离工作树写入跨页 UTF-8 文件。A 重连后核对原尝试和差异摘要。验证未授权、错误确认值、预览后撤权、来源输入变化、同名文件和重复确认都会被拒绝。确认成功后验证工作树内容、原始输入和暂存区。 |
+| D11 动态目录 | 在 A 保持同一条原生 MCP 连接。将 C 的 Agent 设为私有后再开放，隔离并恢复 B，最后停止 C。核对变化通知、权限收回、剩余候选与退订。目录中不能出现选择凭据。 |
 
 ## 真机准备
 

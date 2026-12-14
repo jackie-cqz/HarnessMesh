@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::{fs, path::PathBuf, process::ExitCode};
 use uuid::Uuid;
 mod artifact_download;
+mod doctor;
+mod events;
 mod folder_picker;
 mod inbox;
 mod integrations;
@@ -25,6 +27,7 @@ mod report;
 mod setup;
 mod startup;
 mod storage;
+mod workspace_pull;
 
 fn parse_provider_protocol(value: &str) -> serde_json::Result<hmesh_core::service::Protocol> {
     serde_json::from_value(json!(value))
@@ -147,6 +150,13 @@ enum Commands {
         /// Explicit alias for the default read-only mode.
         #[arg(long)]
         monitor: bool,
+    },
+    /// Status-only notifications for original outbound requests.
+    Events {
+        #[arg(long = "as")]
+        caller: String,
+        #[command(subcommand)]
+        command: events::Action,
     },
     /// Local approvals, tool permissions and artifact verification.
     Inbox {
@@ -323,6 +333,9 @@ enum Commands {
         agents: Option<Vec<String>>,
     },
     Doctor {
+        /// Diagnose a single native MCP caller without modifying its configuration.
+        #[arg(long="as", conflicts_with_all=["report","peer"])]
+        caller: Option<String>,
         #[arg(long)]
         peer: Option<Uuid>,
         #[arg(long)]
@@ -417,6 +430,22 @@ enum TestRecipeCommand {
 }
 #[derive(Subcommand)]
 enum AgentNetworkCommand {
+    /// Follow directly paired nodes and candidates as one native profile (JSON lines).
+    Watch {
+        #[arg(long = "as")]
+        caller: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Preview a capability route with the selected native identity. Never sends work.
+    Route {
+        #[arg(long = "as")]
+        caller: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
     Candidates {
         #[arg(long)]
         file: PathBuf,
@@ -570,6 +599,15 @@ enum StartupCommand {
 }
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// Preview a pinned task's output on its source checkout. Confirm to apply unstaged.
+    Pull {
+        request_id: Uuid,
+        #[arg(long)]
+        project: String,
+        /// Exact review_sha256 from this source node's preview.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// List task and session workspace leases, including leases awaiting owner review.
     Leases,
     /// Release a reviewed workspace after verifying the affected process tree stopped.
@@ -1901,6 +1939,16 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
         Commands::Workspace { command } => {
             let instance = Instance::load(&dir)?;
             match command {
+                WorkspaceCommand::Pull {
+                    request_id,
+                    project,
+                    confirm,
+                } => {
+                    return Ok(Some(
+                        workspace_pull::run(&instance, *request_id, project, confirm.as_deref())
+                            .await?,
+                    ));
+                }
                 WorkspaceCommand::Leases => {
                     return Ok(Some(
                         local_client(&instance)?
@@ -2043,6 +2091,7 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
             let store = hmesh_store::Store::open(&instance.dir.join("state.sqlite3"))?;
             return Ok(Some(match command {
                 WorkspaceCommand::Input { .. }
+                | WorkspaceCommand::Pull { .. }
                 | WorkspaceCommand::Leases
                 | WorkspaceCommand::Release { .. } => unreachable!(),
                 WorkspaceCommand::Prune { task_id, sha256 } => {
@@ -2070,7 +2119,16 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
         _ => {}
     }
     let instance = Instance::load(&dir)?;
-    if let Commands::Doctor { peer, report, out } = &cli.command {
+    if let Commands::Doctor {
+        peer,
+        report,
+        out,
+        caller,
+    } = &cli.command
+    {
+        if let Some(name) = caller {
+            return Ok(Some(doctor::run(&instance, name).await?));
+        }
         if *report {
             let value: Value = local_client(&instance)?.get("/local/diagnostics").await?;
             if let Some(path) = out {
@@ -2276,10 +2334,44 @@ async fn execute(cli: Cli) -> Result<Option<Value>> {
         Commands::Request { command } => manage::request(&client, command).await?,
         Commands::Progress { command } => manage::progress(&client, command).await?,
         Commands::Project { command } => manage::project(&client, command).await?,
+        Commands::Events { caller, command } => {
+            let (_, scoped) = doctor::profile(&dir, &client, doctor::kind(&caller)?).await?;
+            return events::run(&scoped, command).await;
+        }
         Commands::Inbox { command } => return inbox::run(&client, command, cli.json).await,
         Commands::Agent {
             command: AgentCommand::Manage(command),
         } => manage::agent(&client, command).await?,
+        Commands::AgentNetwork {
+            command: AgentNetworkCommand::Watch { caller, file, once },
+        } => {
+            use hmesh_mcp::mesh_watch;
+            let query = read_spec::<hmesh_core::agent_network::CandidateQuery>(&file)?;
+            let (_, scoped) = doctor::profile(&dir, &client, doctor::kind(&caller)?).await?;
+            let mut view = mesh_watch::snapshot(&scoped, &query).await?;
+            if once {
+                return Ok(Some(view));
+            }
+            println!("{view}");
+            loop {
+                tokio::time::sleep(mesh_watch::INTERVAL).await;
+                let next = mesh_watch::snapshot(&scoped, &query).await;
+                if let Some(changed) = mesh_watch::update(&mut view, next) {
+                    println!("{changed}");
+                }
+            }
+        }
+        Commands::AgentNetwork {
+            command: AgentNetworkCommand::Route { caller, file },
+        } => {
+            let route = read_spec::<hmesh_mcp::routing::Route>(&file)?;
+            anyhow::ensure!(
+                !route.dispatch,
+                "CLI route only previews. Use the native client to dispatch."
+            );
+            let (_, scoped) = doctor::profile(&dir, &client, doctor::kind(&caller)?).await?;
+            hmesh_mcp::routing::preview(&scoped, instance.card.node_id, &route).await?
+        }
         Commands::AgentNetwork {
             command: AgentNetworkCommand::Candidates { file },
         } => {
@@ -3431,6 +3523,15 @@ fn read_json(path: &std::path::Path) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 fn human_output(value: &Value) -> String {
+    if value["diagnostic"] == "caller"
+        && let Some(rows) = value["checks"].as_array()
+    {
+        return rows
+            .iter()
+            .map(|r| format!("[{}] {}", cell(r, "state"), cell(r, "hint")))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     fn cell(v: &Value, key: &str) -> String {
         v.get(key)
             .filter(|v| !v.is_null())

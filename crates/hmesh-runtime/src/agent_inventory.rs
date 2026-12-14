@@ -5,6 +5,7 @@ mod mcp_detach;
 mod mcp_install;
 
 pub use codex_notify::enable_codex_notifications;
+pub use mcp::diagnostic_binding;
 pub use mcp_detach::{disconnect_mcp, legacy_mcp_clients};
 pub use mcp_install::{NativeMcpBinding, connect_mcp};
 

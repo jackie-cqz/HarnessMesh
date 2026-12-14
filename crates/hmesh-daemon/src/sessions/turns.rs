@@ -550,23 +550,26 @@ async fn owner_get(
     Query(query): Query<ObservationQuery>,
 ) -> ApiResult<Value> {
     native_delegation::require_request(&s, &headers, &c, DelegationKind::Session, id)?;
+    read_origin(&s, id, query.include_result).await
+}
+pub(crate) async fn read_origin(s: &AppState, id: Uuid, include_result: bool) -> ApiResult<Value> {
     let (body, last) = s.store.outbound_session_request(id)?.ok_or_else(unknown)?;
     let observed = if body.node_id == s.instance.card.node_id {
         Ok((
             lookup(
-                &s,
+                s,
                 Actor {
                     node_id: s.card().node_id,
                     owner: true,
                 },
                 id,
             ),
-            local_ledger_matches(&s, &body)?,
+            local_ledger_matches(s, &body)?,
         ))
     } else {
-        remote_operation(&s, &body, RemoteOperation::Read).await
+        remote_operation(s, &body, RemoteOperation::Read).await
     };
-    let mut receipt = observe(&s, &body, last, observed, query.include_result)?;
+    let mut receipt = observe(s, &body, last, observed, include_result)?;
     if body.origin_authorization.is_some() {
         receipt["revocation_delivery"] = json!(s.store.native_delivery_state(
             s.card().node_id,
@@ -577,14 +580,14 @@ async fn owner_get(
     if receipt["observation"] == "confirmed" && receipt["status"] == "running" {
         let wait = if body.node_id == s.instance.card.node_id {
             workspace_wait(
-                &s,
+                s,
                 Actor {
                     node_id: s.card().node_id,
                     owner: true,
                 },
                 id,
             )?
-        } else if let Ok(client) = peer_client(&s, body.node_id) {
+        } else if let Ok(client) = peer_client(s, body.node_id) {
             if body.origin_authorization.is_some()
                 && native_delegation::remote_waiting_origin(&client, DelegationKind::Session, id)
                     .await

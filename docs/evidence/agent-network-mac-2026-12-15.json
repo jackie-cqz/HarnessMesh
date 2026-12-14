@@ -1,0 +1,208 @@
+{
+  "schema": 1,
+  "mode": "single_host_fixture",
+  "model_calls": 0,
+  "scenarios": {
+    "T01": {
+      "state": "passed_fixture",
+      "source_node": "03226de7-a096-46da-99fc-fbdd9adf58c7",
+      "ready": {
+        "state": "ready",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797264875,
+            "passed": true
+          },
+          {
+            "code": "ARTIFACT_KIND_UNSUPPORTED",
+            "observed_at": 1797264875,
+            "passed": true
+          },
+          {
+            "code": "EVIDENCE_NOT_AUTHORIZED",
+            "observed_at": 1797264875,
+            "passed": true
+          },
+          {
+            "code": "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+            "observed_at": 1797264875,
+            "passed": true
+          },
+          {
+            "code": "GIT_COMMIT_UNAVAILABLE",
+            "observed_at": 1797264876,
+            "passed": true
+          }
+        ]
+      },
+      "joined_c": {
+        "state": "blocked",
+        "checks": [
+          {
+            "code": "AUTHORIZED",
+            "passed": true
+          },
+          {
+            "code": "AGENT_AVAILABLE",
+            "passed": true
+          },
+          {
+            "code": "PROJECT_BINDING_CHANGED",
+            "observed_at": 1797264875,
+            "passed": true
+          },
+          {
+            "code": "ARTIFACT_KIND_UNSUPPORTED",
+            "observed_at": 1797264875,
+            "passed": true
+          },
+          {
+            "code": "EVIDENCE_NOT_AUTHORIZED",
+            "observed_at": 1797264875,
+            "passed": true
+          },
+          {
+            "code": "TEST_CHECKER_CHANGED_OR_UNAVAILABLE",
+            "observed_at": 1797264875,
+            "passed": true
+          },
+          {
+            "code": "GIT_COMMIT_UNAVAILABLE",
+            "observed_at": 1797264876,
+            "passed": false
+          }
+        ]
+      },
+      "joined_ms": 958,
+      "ttl_exercised_in": "T08"
+    },
+    "T02": {
+      "state": "passed_fixture",
+      "missing_git": true,
+      "discover_only": true,
+      "private_omitted": true,
+      "sdk_unavailable": true,
+      "positive_windows_sdk": "requires_windows"
+    },
+    "T03": {
+      "state": "passed_fixture",
+      "request_id": "b96bcf66-25c2-4065-ab61-93ef75730701",
+      "unreviewed": "preflight_blocked",
+      "c_staging_rows": 0,
+      "b_pending": "PENDING_APPROVAL",
+      "evidence": {
+        "attempt_id": "d836faaf-c224-4830-bd68-de907d406b2d",
+        "sha256": "b3d6e48aab06414e33853dacb6d755824566e341f098b4d740bae1536aa83db7",
+        "exit_code": 0,
+        "counts": {
+          "total": 3,
+          "failed": 0
+        }
+      }
+    },
+    "T04": {
+      "state": "passed_fixture",
+      "preflight_then_revoked": true,
+      "changed_checker_before_approval": "PENDING_APPROVAL",
+      "isolated_candidate": "unreachable",
+      "windows_toolchain_and_queued": "requires_extended_run"
+    },
+    "T05": {
+      "state": "passed_fixture",
+      "request_id": "d321794a-8600-4fd7-8528-f689f2472ba3",
+      "first_response": "PEER_UNREACHABLE",
+      "executor": "f34ccebb-df22-4cda-ae22-05edd2ddb2eb",
+      "executor_confirmed": "PENDING_APPROVAL",
+      "c_staging_rows": 0,
+      "evidence": {
+        "attempt_id": "7ac790ac-91ea-4c4e-8f8d-cb56dadea06d",
+        "sha256": "0f68de362d274024c714e130c4b3970f474b1b7378521765ce3a3e2b3f93d809",
+        "exit_code": 0,
+        "counts": {
+          "total": 3,
+          "failed": 0
+        }
+      }
+    },
+    "T06": {
+      "state": "passed_fixture",
+      "request_id": "c3bf0650-1b6d-4b8d-9206-9b9bb414fb69",
+      "offline_observation": "executor_unreachable",
+      "c_still_available": true,
+      "worktree": "git-worktree",
+      "evidence": {
+        "attempt_id": "1718aab1-fff3-4d2d-a5ae-383968b825dc",
+        "sha256": "25cee1ac24a9ee01b397d645f347684c0e57d8d30946593d73685fe26cf8cca6",
+        "exit_code": 0,
+        "counts": {
+          "total": 3,
+          "failed": 0
+        }
+      }
+    },
+    "W10": {
+      "state": "passed_fixture",
+      "request_id": "c3bf0650-1b6d-4b8d-9206-9b9bb414fb69",
+      "attempt_id": "1718aab1-fff3-4d2d-a5ae-383968b825dc",
+      "bytes": 90215,
+      "sha256": "331480d4b619816c46b4d89519cf117f2bad5cdc58ae5d34d416da070cadedd6",
+      "revoked": true,
+      "changed_input": true,
+      "collision": true,
+      "replay_blocked": true,
+      "unstaged": true
+    },
+    "T07": {
+      "state": "passed_fixture",
+      "receipt_error": "TASK_UNKNOWN",
+      "artifact_error": "TASK_UNKNOWN",
+      "mixed_version": {
+        "legacy_node": "4f1c2399-9e4d-410e-b408-e2ab2acf3dc3",
+        "candidate_status": "unknown",
+        "legacy_task_id": "847750a7-9cf5-48d0-b18e-957f12531d32",
+        "legacy_task_status": "SUCCEEDED"
+      }
+    },
+    "D11": {
+      "state": "passed_fixture",
+      "private_omitted": true,
+      "restored": true,
+      "offline": true,
+      "reconnected": true,
+      "unsubscribed": true
+    },
+    "T08": {
+      "state": "passed_fixture",
+      "c_status": "stale",
+      "request_id": "e963e73a-dffc-4949-b2e2-5bc4e7dec480",
+      "evidence": {
+        "attempt_id": "9a8f22bd-32a6-4fcf-808f-31298c73ec6c",
+        "sha256": "8b3e50958a1603b04f70411e3f5a3d552df6d02c5dc275ae40db0b732e1eb4bf",
+        "exit_code": 0,
+        "counts": {
+          "total": 3,
+          "failed": 0
+        }
+      }
+    },
+    "T09": {
+      "state": "passed_fixture",
+      "routing": true,
+      "persisted_events": true,
+      "request_id": "4cf17ee8-ae17-4af5-829c-0ba2541d3a3d",
+      "turn_id": "ad2702d3-89e5-4ea6-866d-245716a5ee02",
+      "executor": "f34ccebb-df22-4cda-ae22-05edd2ddb2eb",
+      "actual_model": false,
+      "reply_characters": 33
+    }
+  }
+}

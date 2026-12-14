@@ -120,6 +120,11 @@ pub fn prepare(
         record["input_patch_sha256"] = json!(patch.sha256);
         record["patch_includes_input"] = json!(true);
     }
+    // Preserve the exact index immediately after the approved input. The
+    // original base diff is still needed for executor review and cleanup.
+    if matches!(requested, Some(GitVersionRequirement::Pinned { .. })) {
+        record["input_tree"] = json!(text(git(&executable, &path, &["write-tree"], run)?)?);
+    }
     record["actual_git"] = serde_json::to_value(actual)?;
     record["state"] = json!("running");
     store.workspace_put(task.task_id, &record)?;
@@ -127,6 +132,44 @@ pub fn prepare(
     isolated.project.root = path;
     Ok(isolated)
 }
+fn output_delta(
+    executable: &Path,
+    root: &Path,
+    run: &Path,
+    tree: &str,
+    task: &TaskRecord,
+) -> Result<String> {
+    let excluded: Vec<_> = task
+        .request
+        .expected_artifacts
+        .iter()
+        .flatten()
+        .map(|p| {
+            format!(
+                ":(exclude,literal){}",
+                p.to_string_lossy().replace('\\', "/")
+            )
+        })
+        .collect();
+    let mut args = vec![
+        "diff",
+        "--cached",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        tree,
+        "--",
+        ".",
+    ];
+    args.extend(excluded.iter().map(String::as_str));
+    Ok(String::from_utf8(git(executable, root, &args, run)?)?)
+}
+
 pub fn finish(store: &Store, task: &TaskRecord, run: &Path) -> Result<()> {
     finish_with_secrets(store, task, run, &[])
 }
@@ -159,6 +202,18 @@ pub(crate) fn finish_with_secrets(
         ],
         run,
     )?;
+    // Artifacts have their own grants and delivery protocol. If the tree was
+    // lost or the delta exceeds the limit, never substitute the combined diff.
+    if let Some(tree) = record["input_tree"].as_str()
+        && let Ok(delta) = output_delta(executable, path, run, tree, task)
+    {
+        if run_secrets.iter().any(|secret| delta.contains(secret)) {
+            record["output_contains_credential"] = json!(true);
+        }
+        record["output_size_bytes"] = json!(delta.len());
+        record["output_sha256"] = json!(hmesh_security::sha256_hex(delta.as_bytes()));
+        record["output_patch"] = Value::String(delta);
+    }
     record["patch_sha256"] = json!(hmesh_security::sha256_hex(&patch));
     let patch = String::from_utf8(patch)?;
     // Keep the owner's patch intact. A peer must still be denied access if

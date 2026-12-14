@@ -71,6 +71,8 @@ hmesh task watch TASK_ID
 
 核对请求号与 `HMESH_OK`。待审批时在执行端运行 `hmesh inbox`，核对具体请求再批准。配置预览与 ACP 握手不调用模型。[接入、目录与解除](docs/local-panel.md#接入本机-agent)
 
+如果 Codex 已连接却看不到可用 Agent，运行 [`hmesh doctor --as codex`](docs/mcp.md#按调用身份诊断) 核对配置、运行版本和委派范围。
+
 ## 连接两台电脑
 
 本机试用的回环节点不能直接切换为联网节点。请给联网节点选择独立的 `--data-dir`，后续命令使用相同目录。已有联网节点可沿用原目录。需要双向派活时两端都选 `--full`。
@@ -94,6 +96,10 @@ hmesh task watch TASK_ID
 在执行端先登记项目和[固定测试配方](docs/mcp.md#固定测试配方)，授权所需的输入和工件路径。发起端可以按项目、操作系统、SDK 和 Git commit [查找满足条件的执行端](docs/mcp.md#按项目和能力发现-agent)。
 
 提交前审阅选中的文件和补丁摘要。执行端在独立工作树应用已确认的输入，按本机配方运行。完成后用 `mesh_verify_task` 核对结果，用 `mesh_get_artifacts` 取回已授权的报告。[交接未提交改动](docs/mcp.md#交接未提交的-git-改动) · [三节点验收记录](docs/evidence/agent-network-mac-2026-12-12/README.md)
+
+原生 Agent 可以通过 [`mesh_route`](docs/mcp.md#自动选择执行端) 自动选择满足条件的执行端。默认只预览，多个同等候选时由你选择。派发后用 [`mesh_events`](docs/mcp.md#订阅结果通知) 订阅原请求的状态，重连后可用 `hmesh events --as codex list` 查看未读通知。
+
+用 [`mesh_watch`](docs/mcp.md#动态发现) 或 `hmesh agent-network watch --as pi --file query.json` 跟踪节点上下线和 Agent 能力变化。固定提交的任务成功后，用 [`hmesh workspace pull`](docs/mcp.md#取回工作区改动) 预览执行端在输入基础上新增的改动。应用前需要本机用户确认和有效的 `task.diff` 授权。
 
 ## 使用已打开的会话
 

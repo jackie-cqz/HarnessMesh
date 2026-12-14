@@ -277,6 +277,32 @@ fn approved_input_applies_to_detached_base_without_touching_either_original() {
     );
     fs::write(prepared.project.root.join("file.txt"), "different\n").unwrap();
     assert!(workspace::enforce_prepared(&store, &task, &prepared).is_err());
+    workspace::finish(&store, &task, &temp.path().join("run")).unwrap();
+    let record = store.workspace(task.task_id).unwrap().unwrap();
+    let delta = record["output_patch"].as_str().unwrap();
+    assert!(delta.contains("-final é") && delta.contains("+different"));
+    assert!(!delta.contains("-still base"));
+    assert!(record["patch"].as_str().unwrap().contains("-still base"));
+    let plan = hmesh_runtime::workspace_return::ReturnPlan {
+        root: &source.project.root,
+        configured_git: None,
+        commit: &base,
+        input: Some(&binding.patch),
+        delta,
+    };
+    let (branch, files) = plan.check(None).unwrap();
+    assert_eq!(files, ["file.txt"]);
+    assert!(plan.check(Some(&Some("changed".into()))).is_err());
+    plan.check(Some(&branch)).unwrap();
+    assert_eq!(
+        fs::read_to_string(source.project.root.join("file.txt")).unwrap(),
+        "different\n"
+    );
+    assert_eq!(
+        git(&source.project.root, &["show", ":file.txt"]),
+        index_before
+    );
+    assert!(plan.check(Some(&branch)).is_err());
 }
 
 #[test]
@@ -511,4 +537,51 @@ fn pinned_checkout_disables_configured_filters_and_post_checkout_hooks() {
         fs::read_to_string(prepared.project.root.join("file.txt")).unwrap(),
         "first\n"
     );
+}
+
+#[test]
+fn returned_output_refuses_unsafe_files_and_preserves_local_edits() {
+    use hmesh_runtime::workspace_return::ReturnPlan;
+    let (_temp, config, base) = setup();
+    let root = &config.project.root;
+    let new_file = |name: &str, mode: &str| {
+        format!(
+            "diff --git a/{name} b/{name}\nnew file mode {mode}\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+text\n"
+        )
+    };
+    let check = |delta: &str| {
+        ReturnPlan {
+            root,
+            configured_git: None,
+            commit: &base,
+            input: None,
+            delta,
+        }
+        .check(None)
+    };
+    assert!(check(&new_file("new.txt", "100644")).is_ok());
+    for (path, mode) in [
+        ("src/link", "120000"),
+        ("binary", "100755"),
+        ("../outside", "100644"),
+        (".git/hooks/run", "100644"),
+        (".gitattributes", "100644"),
+        ("COM1", "100644"),
+    ] {
+        assert!(check(&new_file(path, mode)).is_err(), "{path}");
+    }
+    fs::write(root.join(".gitignore"), "secret.txt\n").unwrap();
+    fs::write(root.join("secret.txt"), "local\n").unwrap();
+    assert!(check(&new_file("secret.txt", "100644")).is_err());
+    let edit = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-first\n+changed\n";
+    assert!(check(edit).is_ok());
+    fs::write(root.join("file.txt"), "local change\n").unwrap();
+    git(root, &["add", "file.txt"]);
+    fs::write(root.join("file.txt"), "first\n").unwrap();
+    assert!(check(edit).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root, root.join("link")).unwrap();
+        assert!(check(&new_file("link/new.txt", "100644")).is_err());
+    }
 }

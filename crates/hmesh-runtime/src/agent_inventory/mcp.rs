@@ -76,17 +76,7 @@ pub(super) fn profile(kind: HarnessKind, home: Option<&Path>) -> Option<Profile>
 }
 
 impl Profile {
-    pub fn evidence(
-        &self,
-        node: &Path,
-        home: Option<&Path>,
-        search: Option<&OsStr>,
-    ) -> (
-        McpState,
-        Option<PathBuf>,
-        Option<uuid::Uuid>,
-        Option<uuid::Uuid>,
-    ) {
+    fn read_entry(&self) -> Result<(Option<Value>, Option<PathBuf>), Option<PathBuf>> {
         let mut entry = None;
         let mut source = self.sources.first().cloned();
         for file in &self.sources {
@@ -98,7 +88,7 @@ impl Profile {
                     source = Some(file.clone());
                 }
                 Ok(_) => {}
-                Err(()) => return (McpState::Unresolved, Some(file.clone()), None, None),
+                Err(()) => return Err(Some(file.clone())),
             }
         }
         if matches!(self.format, Format::OpenCode)
@@ -106,7 +96,7 @@ impl Profile {
             && !content.trim().is_empty()
         {
             if content.len() as u64 > LIMIT {
-                return (McpState::Unresolved, None, None, None);
+                return Err(None);
             }
             match self.format.entry(&content) {
                 Ok(Some(value)) => {
@@ -114,9 +104,27 @@ impl Profile {
                     source = None;
                 }
                 Ok(None) => {}
-                Err(()) => return (McpState::Unresolved, None, None, None),
+                Err(()) => return Err(None),
             }
         }
+        Ok((entry, source))
+    }
+
+    pub fn evidence(
+        &self,
+        node: &Path,
+        home: Option<&Path>,
+        search: Option<&OsStr>,
+    ) -> (
+        McpState,
+        Option<PathBuf>,
+        Option<uuid::Uuid>,
+        Option<uuid::Uuid>,
+    ) {
+        let (entry, source) = match self.read_entry() {
+            Ok(value) => value,
+            Err(file) => return (McpState::Unresolved, file, None, None),
+        };
         let state = entry.as_ref().map_or(McpState::NotConfigured, |entry| {
             target(entry, node, home, search)
         });
@@ -128,6 +136,49 @@ impl Profile {
             .and_then(|entry| uuid_arg(entry, "--installation"));
         (state, source, identity, installation)
     }
+}
+
+/// Diagnose a single launch entry. Never run an executable from a client config.
+pub fn diagnostic_binding(
+    node: &Path,
+    harness: HarnessKind,
+) -> (
+    McpState,
+    Option<uuid::Uuid>,
+    Option<uuid::Uuid>,
+    Option<PathBuf>,
+) {
+    let home = super::user_home();
+    let search = std::env::var_os("PATH");
+    let Some(profile) = profile(harness, home.as_deref()) else {
+        return (McpState::Manual, None, None, None);
+    };
+    let entry = match profile.read_entry() {
+        Ok((Some(entry), _)) => entry,
+        Ok((None, _)) => return (McpState::NotConfigured, None, None, None),
+        Err(_) => return (McpState::Unresolved, None, None, None),
+    };
+    let state = target(&entry, node, home.as_deref(), search.as_deref());
+    if state != McpState::Configured {
+        return (state, None, None, None);
+    }
+    let executable = entry["command"]
+        .as_str()
+        .or_else(|| entry["command"][0].as_str())
+        .and_then(|name| {
+            let path = Path::new(name);
+            if path.is_absolute() {
+                Some(path.to_owned())
+            } else {
+                super::on_path(name, search.as_deref())
+            }
+        });
+    (
+        state,
+        configured_profile_id(&entry),
+        uuid_arg(&entry, "--installation"),
+        executable,
+    )
 }
 
 pub(super) fn configured_profile_id(entry: &Value) -> Option<uuid::Uuid> {

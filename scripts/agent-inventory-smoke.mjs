@@ -167,6 +167,16 @@ try {
       'Configured native stdio entry failed to authenticate for '+name);
     const registered=localMesh.call(['native','profiles']).find(profile=>profile.profile_id===profileId);
     assert(registered?.registered_at&&registered.scope==='denied'&&registered.connection_state==='disconnected','Actual MCP connection did not register the native profile');
+    const report=spawnSync(binary,['--data-dir',local,'--json','doctor','--as',name],
+      {env,encoding:'utf8',windowsHide:true,timeout:15000});
+    assert(report.status===0,'Caller doctor failed for '+name);
+    const diagnosis=JSON.parse(report.stdout);
+    assert(!diagnosis.ok && diagnosis.scope==='denied' && diagnosis.connection==='disconnected'
+      && diagnosis.checks.some(row=>row.code==='binding' && row.state==='ok')
+      && diagnosis.checks.some(row=>row.code==='configured_build' && row.state==='ok'),
+      'Caller doctor lost client identity, binary or scope for '+name);
+    assert(!report.stdout.includes('fixture-secret') && !report.stdout.includes('UNRELATED_TEST_KEY')
+      && !report.stdout.includes('existing.invalid') && !report.stdout.includes(home),'Doctor exposed client configuration');
     const saved=readFileSync(path,'utf8');
     assert(saved.includes('harnessmesh')&&saved.includes(name==='dsh'?'!!js process.env.UNRELATED_TEST_KEY':'https://existing.invalid'),'An existing config entry was lost');
     if(name==='opencode')assert(saved.includes('// custom OpenCode configuration\r\n'),'JSONC comments or line endings changed');
